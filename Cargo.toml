@@ -3,6 +3,7 @@ members = [
     "rust/hpke-http",
     "python/native",
     "typescript/native",
+    "typescript/addon",
 ]
 resolver = "3"
 
@@ -28,7 +29,7 @@ wasm-bindgen = "=0.2.128"
 zeroize = { version = "1.9.0", features = ["derive"] }
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 missing_docs = "warn"
 
 [workspace.lints.clippy]
@@ -41,3 +42,14 @@ panic = "deny"
 # Tests compare two crypto libraries. Without this, P-384 alone makes them slow.
 [profile.dev.package."*"]
 opt-level = 3
+
+# The Node add-on. A panic must become a JavaScript error, so it does not abort.
+[profile.addon]
+inherits = "release"
+strip = true
+
+# The browser downloads this file, so it must be small.
+[profile.wasm]
+inherits = "release"
+codegen-units = 1
+lto = true

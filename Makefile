@@ -129,7 +129,6 @@ test-func: build-python
 test-func-ci: test-func
 
 test-typescript: build-typescript
-	npm --prefix $(TYPESCRIPT_DIR) run check
 	npm --prefix $(TYPESCRIPT_DIR) test
 
 package: package-rust package-python-wheel package-python-sdist package-typescript

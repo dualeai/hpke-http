@@ -1,14 +1,13 @@
-import { mkdir, rename } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const typescriptRoot = fileURLToPath(new URL("..", import.meta.url));
 const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
 const wasmInput = fileURLToPath(
-  new URL("../../target/wasm32-unknown-unknown/release/hpke_http_wasm.wasm", import.meta.url),
+  new URL("../../target/wasm32-unknown-unknown/wasm/hpke_http_wasm.wasm", import.meta.url),
 );
 const browserOutput = fileURLToPath(new URL("../_wasm/browser", import.meta.url));
-const nodeOutput = fileURLToPath(new URL("../_wasm/node", import.meta.url));
 
 run("wasm-bindgen", ["--version"], typescriptRoot, (output) => {
   if (!output.includes("0.2.128")) {
@@ -18,28 +17,17 @@ run("wasm-bindgen", ["--version"], typescriptRoot, (output) => {
 
 run(
   "cargo",
-  ["build", "--locked", "--release", "--target", "wasm32-unknown-unknown", "-p", "hpke-http-wasm"],
+  ["build", "--locked", "--profile", "wasm", "--target", "wasm32-unknown-unknown", "-p", "hpke-http-wasm"],
   repositoryRoot,
 );
 
-await Promise.all([
-  mkdir(browserOutput, { recursive: true }),
-  mkdir(nodeOutput, { recursive: true }),
-]);
+await mkdir(browserOutput, { recursive: true });
 
 run(
   "wasm-bindgen",
-  ["--target", "web", "--out-dir", browserOutput, "--out-name", "hpke_http_wasm", wasmInput],
+  ["--target", "web", "--out-dir", browserOutput, "--out-name", "hpke_http_wasm", "--remove-name-section", wasmInput],
   typescriptRoot,
 );
-run(
-  "wasm-bindgen",
-  ["--target", "nodejs", "--out-dir", nodeOutput, "--out-name", "hpke_http_wasm", wasmInput],
-  typescriptRoot,
-);
-
-await rename(`${nodeOutput}/hpke_http_wasm.js`, `${nodeOutput}/hpke_http_wasm.cjs`);
-
 function run(command, arguments_, cwd, inspectOutput) {
   const result = spawnSync(command, arguments_, {
     cwd,

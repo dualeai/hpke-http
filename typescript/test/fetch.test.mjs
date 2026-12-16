@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import test from "node:test";
 import { createHash } from "node:crypto";
@@ -12,24 +11,20 @@ import {
   REQUEST_MEDIA_TYPE,
   RESPONSE_MEDIA_TYPE,
   Server,
+  ServerKey,
   StateError,
   createHpkeFetch,
   generateKeyPair,
   initialize,
 } from "../dist/node.js";
+import { otherRoot, signedKey } from "./keys.mjs";
 
 const KEY_ID = new TextEncoder().encode("primary-2026-09");
 const PSK = new TextEncoder().encode("a 32-byte minimum test credential!");
 const PSK_ID = new TextEncoder().encode("tenant-42");
-const DISCOVERY_FIXTURE = JSON.parse(readFileSync(new URL("../../rust/hpke-http/tests/vectors/key-discovery-v2.json", import.meta.url)));
 
-function keyRecord(keyId, publicKey, useForS = 60) {
-  return new Uint8Array([0x48, 0x48, 0x4b, 0x44, 2, keyId.byteLength, ...keyId, ...publicKey,
-    (useForS >>> 24) & 255, (useForS >>> 16) & 255, (useForS >>> 8) & 255, useForS & 255]);
-}
-
-function createDiscoveredFetch({ endpoint, fetch, ...configuration }) {
-  const source = new DiscoveredEndpoint(endpoint, { fetch });
+function createDiscoveredFetch({ endpoint, fetch, trustedRoots = [signedKey.root], ...configuration }) {
+  const source = new DiscoveredEndpoint(endpoint, { fetch, trustedRoots });
   const client = createHpkeFetch({ ...configuration, key: source });
   const run = (input, init) => client(input, init);
   run.close = () => { client.close(); source.close(); };
@@ -37,50 +32,19 @@ function createDiscoveredFetch({ endpoint, fetch, ...configuration }) {
   return run;
 }
 
-test("Fetch accepts the fixed record and both legal record sizes", async () => {
+test("Fetch gives a body of the largest record size to the engine and stops a longer one", async () => {
   await initialize();
-  const fixtureBytes = Uint8Array.from(Buffer.from(DISCOVERY_FIXTURE.record, "hex"));
-  assert.deepEqual(fixtureBytes, keyRecord(
-    Uint8Array.from(Buffer.from(DISCOVERY_FIXTURE.key_id, "hex")),
-    Uint8Array.from(Buffer.from(DISCOVERY_FIXTURE.public_key, "hex")),
-  ));
-  const keys = generateKeyPair();
-  const oneByteId = Uint8Array.of(0x6b);
-  const maxId = new Uint8Array(255).fill(0x6b);
-  for (const { record, keyId, size } of [
-    { record: fixtureBytes, keyId: undefined, size: 57 },
-    { record: keyRecord(oneByteId, keys.publicKey), keyId: oneByteId, size: 43 },
-    { record: keyRecord(maxId, keys.publicKey), keyId: maxId, size: 297 },
-  ]) {
-    assert.equal(record.byteLength, size);
-    const server = keyId === undefined ? undefined : new Server(keys.privateKey, keyId);
-    const calls = [];
-    const client = createDiscoveredFetch({
-      endpoint: "https://api.example.test/protected",
-      psk: PSK, pskId: PSK_ID,
-      fetch: async (input, init) => {
-        const request = new Request(input, init);
-        calls.push(request.method);
-        if (request.method === "GET") {
-          return new Response(record, { status: 200, headers: { "content-type": "application/octet-stream" } });
-        }
-        if (server === undefined) return new Response(null, { status: 503 });
-        const opened = server.preparse(new Uint8Array(await request.arrayBuffer()))
-          .authenticate(PSK).admit({ accepted: true });
-        return new Response(opened.protectResponse({ status: 200, body: new TextEncoder().encode("ok") }), {
-          status: 200, headers: { "content-type": RESPONSE_MEDIA_TYPE },
-        });
-      },
+  // "Another version" comes from the engine, so the adapter passed the whole body on.
+  for (const [size, code] of [[6671, "unsupported_key_record"], [6672, "discovery_response"]]) {
+    const body = new Uint8Array(size);
+    body.set(signedKey.record.subarray(0, 4));
+    const source = new DiscoveredEndpoint("https://api.example.test/protected", {
+      trustedRoots: [signedKey.root],
+      fetch: async () => new Response(body, { headers: { "content-type": "application/octet-stream" } }),
     });
-    try {
-      if (server === undefined) {
-        await assert.rejects(client("https://api.example.test/items"),
-          (error) => error instanceof FetchTransportError && error.code === "outer_status");
-      } else {
-        assert.equal(await (await client("https://api.example.test/items")).text(), "ok");
-      }
-      assert.deepEqual(calls, ["GET", "POST"]);
-    } finally { client.close(); server?.close(); }
+    await assert.rejects(source.getKey(new AbortController().signal),
+      (error) => error instanceof FetchTransportError && error.code === code);
+    source.close();
   }
 });
 
@@ -89,13 +53,12 @@ test("Fetch reads the high byte of the key lifetime from fixed wire data", async
   let wallNow = Date.now();
   context.mock.method(Date, "now", () => wallNow);
   const calls = [];
-  const record = Uint8Array.from(Buffer.from(DISCOVERY_FIXTURE.long_record, "hex"));
-  assert.equal(DISCOVERY_FIXTURE.long_use_for_s, 257);
-  assert.deepEqual(record.subarray(-4), Uint8Array.of(0, 0, 1, 1));
+  assert.equal(signedKey.longUseForSeconds, 257);
   const source = new DiscoveredEndpoint("https://api.example.test/protected", {
+    trustedRoots: [signedKey.root],
     fetch: async (_input, init) => {
       calls.push(init.method);
-      return new Response(record, { headers: { "content-type": "application/octet-stream" } });
+      return new Response(signedKey.longRecord, { headers: { "content-type": "application/octet-stream" } });
     },
   });
   try {
@@ -109,8 +72,7 @@ test("Fetch reads the high byte of the key lifetime from fixed wire data", async
 
 test("Fetch shares a key across calls", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  const server = new Server(signedKey.privateKey, signedKey.publicKey);
   const calls = [];
   const client = createDiscoveredFetch({
     endpoint: "https://api.example.test/protected",
@@ -125,7 +87,7 @@ test("Fetch shares a key across calls", async () => {
         assert.equal(request.headers.get("accept"), "application/octet-stream");
         assert.equal(request.cache, "no-store");
         assert.equal(request.referrerPolicy, "no-referrer");
-        return new Response(keyRecord(KEY_ID, keys.publicKey), {
+        return new Response(signedKey.record, {
           status: 200, headers: { "content-type": "application/octet-stream" },
         });
       }
@@ -145,21 +107,21 @@ test("Fetch shares a key across calls", async () => {
 
 test("concurrent clients share one key GET and keep credentials in protected POST", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  const server = new Server(signedKey.privateKey, signedKey.publicKey);
   const token = new TextEncoder().encode("a complete API token with more than 32 bytes");
   const pskId = createHash("sha512").update(token).digest();
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
   const calls = [];
   const source = new DiscoveredEndpoint("https://api.example.test/libraries/v1/hpke", {
+    trustedRoots: [signedKey.root],
     fetch: async (input, init) => {
       const request = new Request(input, init);
       calls.push(request.method);
       if (request.method === "GET") {
         assert.equal(request.headers.get("authorization"), null);
         await gate;
-        return new Response(keyRecord(KEY_ID, keys.publicKey), {
+        return new Response(signedKey.record, {
           headers: { "content-type": "application/octet-stream" },
         });
       }
@@ -192,24 +154,16 @@ test("concurrent clients share one key GET and keep credentials in protected POS
   }
 });
 
-test("same-origin endpoints keep separate keys", async () => {
+test("same-origin endpoints keep separate leases", async () => {
   await initialize();
-  const bridgeKeys = generateKeyPair();
-  const libraryKeys = generateKeyPair();
-  const bridgeId = new TextEncoder().encode("bridge-key");
-  const libraryId = new TextEncoder().encode("library-key");
-  const bridgeServer = new Server(bridgeKeys.privateKey, bridgeId);
-  const libraryServer = new Server(libraryKeys.privateKey, libraryId);
+  const server = new Server(signedKey.privateKey, signedKey.publicKey);
   const calls = [];
   const fetch = async (input, init) => {
     const request = new Request(input, init);
     const library = request.url.endsWith("/libraries/v1/hpke");
-    const server = library ? libraryServer : bridgeServer;
-    const publicKey = library ? libraryKeys.publicKey : bridgeKeys.publicKey;
-    const id = library ? libraryId : bridgeId;
     calls.push([library ? "library" : "bridge", request.method]);
     if (request.method === "GET") {
-      return new Response(keyRecord(id, publicKey), {
+      return new Response(signedKey.record, {
         headers: { "content-type": "application/octet-stream" },
       });
     }
@@ -219,8 +173,8 @@ test("same-origin endpoints keep separate keys", async () => {
       headers: { "content-type": RESPONSE_MEDIA_TYPE },
     });
   };
-  const bridgeSource = new DiscoveredEndpoint("https://api.example.test/http-bridge/v1/hpke", { fetch });
-  const librarySource = new DiscoveredEndpoint("https://api.example.test/libraries/v1/hpke", { fetch });
+  const bridgeSource = new DiscoveredEndpoint("https://api.example.test/http-bridge/v1/hpke", { fetch, trustedRoots: [signedKey.root] });
+  const librarySource = new DiscoveredEndpoint("https://api.example.test/libraries/v1/hpke", { fetch, trustedRoots: [signedKey.root] });
   try {
     assert.throws(() => createHpkeFetch({
       key: bridgeSource, endpoint: bridgeSource.endpoint.href, psk: PSK, pskId: PSK_ID,
@@ -229,11 +183,8 @@ test("same-origin endpoints keep separate keys", async () => {
     endpointView.pathname = "/libraries/v1/hpke";
     assert.equal(bridgeSource.endpoint.pathname, "/http-bridge/v1/hpke");
     const keyView = await bridgeSource.getKey(new AbortController().signal);
-    keyView.keyId.fill(0);
-    keyView.publicKey.fill(0);
-    const nextView = await bridgeSource.getKey(new AbortController().signal);
-    assert.deepEqual(nextView.keyId, bridgeId);
-    assert.deepEqual(nextView.publicKey, bridgeKeys.publicKey);
+    assert.deepEqual(keyView.serverKey.keyId, signedKey.keyId);
+    keyView.serverKey.keyId.fill(0);
     for (const source of [bridgeSource, librarySource]) {
       for (let index = 0; index < 2; index += 1) {
         const client = createHpkeFetch({ key: source, psk: PSK, pskId: PSK_ID });
@@ -248,23 +199,26 @@ test("same-origin endpoints keep separate keys", async () => {
   } finally {
     bridgeSource.close();
     librarySource.close();
-    bridgeServer.close();
-    libraryServer.close();
+    server.close();
   }
 });
 
-test("an expired lease gets a new key and a lost reply never repeats POST", async () => {
+test("an expired lease gets a new key and a lost reply never repeats POST", async (context) => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  // Only the monotonic clock moves. The wall clock can stand still or go back.
+  const realNow = performance.now.bind(performance);
+  let passed = 0;
+  context.mock.method(performance, "now", () => realNow() + passed);
+  const server = new Server(signedKey.privateKey, signedKey.publicKey);
   const calls = [];
   let loseReply = true;
   const source = new DiscoveredEndpoint("https://api.example.test/protected", {
+    trustedRoots: [signedKey.root],
     fetch: async (input, init) => {
       const request = new Request(input, init);
       calls.push(request.method);
       if (request.method === "GET") {
-        return new Response(keyRecord(KEY_ID, keys.publicKey, 1), {
+        return new Response(signedKey.record, {
           headers: { "content-type": "application/octet-stream" },
         });
       }
@@ -280,24 +234,66 @@ test("an expired lease gets a new key and a lost reply never repeats POST", asyn
   try {
     await assert.rejects(client("https://api.example.test/items"), FetchTransportError);
     assert.deepEqual(calls, ["GET", "POST"]);
-    await new Promise((resolve) => setTimeout(resolve, 1100));
+    passed = signedKey.useForSeconds * 1000;
     assert.equal((await client("https://api.example.test/items")).status, 200);
     assert.deepEqual(calls, ["GET", "POST", "GET", "POST"]);
   } finally { client.close(); source.close(); server.close(); }
+});
+
+test("a key that ends while a slow body arrives gets a new key", async (context) => {
+  await initialize();
+  let wallNow = Date.now();
+  context.mock.method(Date, "now", () => wallNow);
+  const server = new Server(signedKey.privateKey, signedKey.publicKey);
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "process");
+  const calls = [];
+  const client = createDiscoveredFetch({
+    endpoint: "https://api.example.test/protected", psk: PSK, pskId: PSK_ID,
+    fetch: async (input, init) => {
+      const request = new Request(input, init);
+      calls.push(request.method);
+      if (request.method === "GET") {
+        return new Response(signedKey.record, { headers: { "content-type": "application/octet-stream" } });
+      }
+      const opened = server.preparse(new Uint8Array(await request.arrayBuffer()))
+        .authenticate(PSK).admit({ accepted: true });
+      return new Response(opened.protectResponse({ status: 200, body: opened.request.body }), {
+        headers: { "content-type": RESPONSE_MEDIA_TYPE },
+      });
+    },
+  });
+  const body = new ReadableStream({
+    pull(controller) {
+      wallNow += signedKey.useForSeconds * 1000;
+      controller.enqueue(new Uint8Array([7]));
+      controller.close();
+    },
+  }, { highWaterMark: 0 });
+  try {
+    // Only a browser waits for the body before it seals.
+    Object.defineProperty(globalThis, "process", { ...descriptor, get: () => undefined });
+    const response = await client("https://api.example.test/items", { method: "POST", body, duplex: "half" });
+    assert.deepEqual(new Uint8Array(await response.arrayBuffer()), new Uint8Array([7]));
+    assert.deepEqual(calls, ["GET", "GET", "POST"]);
+  } finally {
+    Object.defineProperty(globalThis, "process", descriptor);
+    client.close();
+    server.close();
+  }
 });
 
 test("Fetch stops a stream before POST START when its key lease ends", async (context) => {
   await initialize();
   let wallNow = Date.now();
   context.mock.method(Date, "now", () => wallNow);
-  const keys = generateKeyPair();
   const calls = [];
   let startChunks = 0;
   const source = new DiscoveredEndpoint("https://api.example.test/protected", {
+    trustedRoots: [signedKey.root],
     fetch: async (input, init) => {
       calls.push(init.method);
       if (init.method === "GET") {
-        return new Response(keyRecord(KEY_ID, keys.publicKey), {
+        return new Response(signedKey.record, {
           headers: { "content-type": "application/octet-stream" },
         });
       }
@@ -322,13 +318,47 @@ test("Fetch stops a stream before POST START when its key lease ends", async (co
   } finally { client.close(); source.close(); }
 });
 
-test("Fetch rejects bad key GET before any protected POST", async () => {
+test("Fetch cancels a one-use body with the lease error when the key ends at any point before POST", async (context) => {
   await initialize();
-  const valid = Uint8Array.from(Buffer.from(DISCOVERY_FIXTURE.record, "hex"));
-  for (const fault of ["status", "type", "coding", "size", "shape", "point", "network"]) {
-    const calls = [];
+  const start = Math.floor(Date.now() / 1000) * 1000;
+  let left = 0;
+  context.mock.method(Date, "now", () => (left -= 1) < 0 ? start + 61_000 : start);
+  const codes = [];
+  for (let reads = 1; reads <= 6; reads += 1) {
+    const reasons = [];
     const client = createDiscoveredFetch({
       endpoint: "https://api.example.test/protected", psk: PSK, pskId: PSK_ID,
+      fetch: async (_input, init) => {
+        if (init.method !== "GET") { left = 0; await init.body.getReader().read(); throw new Error("POST START was sent"); }
+        left = reads;
+        return new Response(signedKey.record, { headers: { "content-type": "application/octet-stream" } });
+      },
+    });
+    const body = new ReadableStream({ cancel: (reason) => { reasons.push(reason.code); } });
+    try {
+      await assert.rejects(client("https://api.example.test/items", { method: "POST", body, duplex: "half" }), (error) => {
+        codes.push(error.code);
+        assert.deepEqual(reasons, error.code === "discovery_expired" ? ["discovery_expired"] : []);
+        return true;
+      });
+    } finally { client.close(); }
+  }
+  assert.ok(codes.filter((code) => code === "discovery_expired").length >= 2, codes.join());
+});
+
+test("Fetch rejects bad key GET before any protected POST", async (context) => {
+  await initialize();
+  const valid = signedKey.record;
+  const codes = {
+    status: "discovery_status", network: "discovery_network", signature: "untrusted_key", root: "untrusted_key",
+    version: "unsupported_key_record", expired: "expired_key",
+  };
+  for (const fault of ["status", "type", "coding", "size", "cut", "longer", "signature", "root", "version", "network", "expired"]) {
+    const calls = [];
+    if (fault === "expired") { context.mock.method(Date, "now", () => signedKey.expiresAt * 1000); }
+    const client = createDiscoveredFetch({
+      endpoint: "https://api.example.test/protected", psk: PSK, pskId: PSK_ID,
+      ...(fault === "root" ? { trustedRoots: [otherRoot] } : {}),
       fetch: async (input, init) => {
         const request = new Request(input, init);
         calls.push(request.method);
@@ -336,16 +366,18 @@ test("Fetch rejects bad key GET before any protected POST", async () => {
         if (fault === "network") { throw new TypeError("key source unavailable"); }
         const headers = { "content-type": fault === "type" ? "text/plain" : "application/octet-stream" };
         if (fault === "coding") { headers["content-encoding"] = "gzip"; }
-        const record = fault === "size" ? new Uint8Array(298)
-          : fault === "shape" ? new Uint8Array([...valid, 0])
-          : fault === "point" ? keyRecord(KEY_ID, new Uint8Array(32)) : valid;
+        const record = fault === "size" ? new Uint8Array(6672)
+          : fault === "cut" ? valid.subarray(0, -1)
+          : fault === "longer" ? new Uint8Array([...valid, 10])
+          : fault === "signature" ? new Uint8Array([...valid.subarray(0, -1), valid.at(-1) ^ 1])
+          : fault === "version" ? new Uint8Array([...valid.subarray(0, 4), 2, ...valid.subarray(5)]) : valid;
         return new Response(record, { status: fault === "status" ? 503 : 200, headers });
       },
     });
     try {
       await assert.rejects(client("https://api.example.test/items"), (error) => {
         assert.ok(error instanceof FetchTransportError);
-        assert.equal(error.code, fault === "status" ? "discovery_status" : fault === "network" ? "discovery_network" : "discovery_response");
+        assert.equal(error.code, codes[fault] ?? "discovery_response");
         assert.equal(error.statusCode, fault === "status" ? 503 : undefined);
         return true;
       });
@@ -360,7 +392,7 @@ test("Fetch key errors settle when body cancellation stays pending", async () =>
     let cancels = 0;
     const body = new ReadableStream({
       start(controller) {
-        if (fault === "oversize") controller.enqueue(new Uint8Array(298));
+        if (fault === "oversize") controller.enqueue(new Uint8Array(6672));
       },
       cancel() {
         cancels += 1;
@@ -387,10 +419,10 @@ test("Fetch key errors settle when body cancellation stays pending", async () =>
 
 test("Fetch outer error settles when body cancellation stays pending", async () => {
   await initialize();
-  const keys = generateKeyPair();
+  const keys = generateKeyPair(KEY_ID);
   let cancels = 0;
   const client = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID }, psk: PSK, pskId: PSK_ID,
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: PSK, pskId: PSK_ID,
     fetch: async () => new Response(new ReadableStream({
       cancel() {
         cancels += 1;
@@ -415,7 +447,7 @@ test("Fetch checks origin before body read and close blocks a late key GET", asy
     fetch: async () => {
       calls += 1;
       await pending;
-      return new Response(keyRecord(KEY_ID, generateKeyPair().publicKey), {
+      return new Response(signedKey.record, {
         status: 200, headers: { "content-type": "application/octet-stream" },
       });
     },
@@ -442,8 +474,8 @@ test("Fetch checks origin before body read and close blocks a late key GET", asy
 
 test("Fetch normalizes DNS, IDNA, IPv6, and the default HTTPS port", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   const cases = [
     ["https://API.example.test:443", "https://api.example.test/items", "api.example.test"],
     ["https://bücher.example", "https://xn--bcher-kva.example:443/items", "xn--bcher-kva.example"],
@@ -455,7 +487,7 @@ test("Fetch normalizes DNS, IDNA, IPv6, and the default HTTPS port", async () =>
       const client = createHpkeFetch({
         endpoint: "https://api.example.test/protected",
         targetOrigin,
-        key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+        key: { kind: "pin", publicKey: keys.publicKey },
         psk: PSK,
         pskId: PSK_ID,
         fetch: async (outerInput, init) => {
@@ -498,7 +530,7 @@ test("Fetch caller abort during key GET sends no protected POST", async () => {
       calls.push(request.method);
       entered();
       await pendingGet;
-      return new Response(Uint8Array.from(Buffer.from(DISCOVERY_FIXTURE.record, "hex")), {
+      return new Response(signedKey.record, {
         status: 200, headers: { "content-type": "application/octet-stream" },
       });
     },
@@ -529,11 +561,11 @@ async function within(promise, milliseconds) {
 
 test("Fetch live body cancel settles when outer cancellation stays pending", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   let cancels = 0;
   const client = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID }, psk: PSK, pskId: PSK_ID,
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: PSK, pskId: PSK_ID,
     fetch: async (input, init) => {
       const request = new Request(input, init);
       const opened = server.preparse(new Uint8Array(await request.arrayBuffer())).authenticate(PSK).admit({ accepted: true });
@@ -562,8 +594,8 @@ test("Fetch live body cancel settles when outer cancellation stays pending", asy
 
 test("real Node Fetch yields each checked SSE block before server completion", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const serverEngine = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const serverEngine = new Server(keys.privateKey, keys.publicKey);
   const first = new TextEncoder().encode(": ready\n\n");
   const second = new TextEncoder().encode("data: two\n\n");
   let releaseSecond;
@@ -600,7 +632,7 @@ test("real Node Fetch yields each checked SSE block before server completion", a
   assert.ok(address && typeof address !== "string");
   const relay = `http://127.0.0.1:${address.port}/protected`;
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID }, psk: PSK, pskId: PSK_ID,
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: PSK, pskId: PSK_ID,
     fetch: (_input, init) => fetch(relay, init),
   });
   try {
@@ -629,10 +661,10 @@ test("real Node Fetch yields each checked SSE block before server completion", a
 
 test("Fetch keeps one checked block visible before a later bad record", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   const client = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID }, psk: PSK, pskId: PSK_ID,
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: PSK, pskId: PSK_ID,
     fetch: async (input, init) => {
       const request = new Request(input, init);
       const opened = server.preparse(new Uint8Array(await request.arrayBuffer())).authenticate(PSK).admit({ accepted: true });
@@ -661,11 +693,11 @@ test("Fetch keeps one checked block visible before a later bad record", async ()
 
 test("closing Fetch ends a pending live body read", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   let outerCancelled = false;
   const client = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID }, psk: PSK, pskId: PSK_ID,
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: PSK, pskId: PSK_ID,
     fetch: async (input, init) => {
       const request = new Request(input, init);
       const opened = server.preparse(new Uint8Array(await request.arrayBuffer())).authenticate(PSK).admit({ accepted: true });
@@ -694,8 +726,8 @@ test("closing Fetch ends a pending live body read", async () => {
 
 test("native Fetch adapter authenticates request and response before exposure", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   let observedOuter;
 
   const transport = async (input, init) => {
@@ -729,7 +761,7 @@ test("native Fetch adapter authenticates request and response before exposure", 
   };
 
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
     fetch: transport,
@@ -774,8 +806,8 @@ test("native Fetch adapter authenticates request and response before exposure", 
 
 test("Fetch uses the runtime transport when no transport is injected", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   const originalFetch = globalThis.fetch;
   let calls = 0;
   globalThis.fetch = async (input, init) => {
@@ -793,7 +825,7 @@ test("Fetch uses the runtime transport when no transport is injected", async () 
   };
   try {
     const hpkeFetch = createHpkeFetch({
-      endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+      endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
       psk: PSK,
       pskId: PSK_ID,
     });
@@ -812,8 +844,8 @@ test("Fetch uses the runtime transport when no transport is injected", async () 
 
 test("real Node Fetch sends checked upload data before its source ends", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const serverEngine = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const serverEngine = new Server(keys.privateKey, keys.publicKey);
   let releaseSource;
   const sourceGate = new Promise((resolve) => { releaseSource = resolve; });
   let sawData;
@@ -871,7 +903,7 @@ test("real Node Fetch sends checked upload data before its source ends", async (
   const relay = `http://127.0.0.1:${address.port}/protected`;
   const hpkeFetch = createHpkeFetch({
     endpoint: "https://api.example.test/protected",
-    key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK, pskId: PSK_ID,
     fetch: (_input, init) => fetch(relay, init),
   });
@@ -897,8 +929,8 @@ test("real Node Fetch sends checked upload data before its source ends", async (
 
 test("native Fetch uses Rust zstd body coding without HTTP content coding", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   const body = "a".repeat(16 * 1024);
   const transport = async (input, init) => {
     const outer = new Request(input, init);
@@ -917,7 +949,7 @@ test("native Fetch uses Rust zstd body coding without HTTP content coding", asyn
     });
   };
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
     fetch: transport,
@@ -933,10 +965,10 @@ test("native Fetch uses Rust zstd body coding without HTTP content coding", asyn
 
 test("Fetch adapter rejects method spellings that Fetch does not normalize", async () => {
   await initialize();
-  const keys = generateKeyPair();
+  const keys = generateKeyPair(KEY_ID);
   let transportCalled = false;
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
     fetch: async () => {
@@ -955,8 +987,8 @@ test("Fetch adapter rejects method spellings that Fetch does not normalize", asy
 
 test("Fetch adapter rejects bad outer protected reply headers", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   try {
     for (const { headers, code } of [
       { headers: { "content-type": "application/octet-stream" }, code: "outer_content_type" },
@@ -965,7 +997,7 @@ test("Fetch adapter rejects bad outer protected reply headers", async () => {
       let postCount = 0;
       const client = createHpkeFetch({
         endpoint: "https://api.example.test/protected",
-        key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+        key: { kind: "pin", publicKey: keys.publicKey },
         psk: PSK, pskId: PSK_ID,
         fetch: async (input, init) => {
           postCount += 1;
@@ -988,10 +1020,10 @@ test("Fetch adapter rejects bad outer protected reply headers", async () => {
 
 test("Fetch adapter rejects nonidentity logical content coding", async () => {
   await initialize();
-  const keys = generateKeyPair();
+  const keys = generateKeyPair(KEY_ID);
   let transportCalled = false;
   const requestClient = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
     fetch: async () => {
@@ -1010,9 +1042,9 @@ test("Fetch adapter rejects nonidentity logical content coding", async () => {
   assert.equal(transportCalled, false);
   requestClient.close();
 
-  const server = new Server(keys.privateKey, KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   const responseClient = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
     fetch: async (input, init) => {
@@ -1042,9 +1074,9 @@ test("Fetch adapter rejects nonidentity logical content coding", async () => {
 
 test("Fetch facade hides cookie fields without changing low-level responses", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
-  const client = new Client(keys.publicKey, KEY_ID, PSK, PSK_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
+  const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID);
   const cookieFields = [
     { name: "set-cookie", value: "session=one; Path=/; HttpOnly" },
     { name: "set-cookie", value: "theme=dark; Path=/" },
@@ -1069,7 +1101,7 @@ test("Fetch facade hides cookie fields without changing low-level responses", as
   client.close();
 
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
     fetch: async (input, init) => {
@@ -1101,8 +1133,8 @@ test("Fetch facade hides cookie fields without changing low-level responses", as
 
 test("each caller-approved Fetch attempt uses a fresh protected envelope", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   const envelopes = [];
   let attempt = 0;
   const transport = async (input, init) => {
@@ -1123,7 +1155,7 @@ test("each caller-approved Fetch attempt uses a fresh protected envelope", async
     });
   };
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
     fetch: transport,
@@ -1145,8 +1177,8 @@ test("each caller-approved Fetch attempt uses a fresh protected envelope", async
 
 test("Fetch adapter bounds bodies and never exposes a tampered response", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID, { maxBodyLength: 4 });
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey, { maxBodyLength: 4 });
   const transport = async (input, init) => {
     const request = new Request(input, init);
     const envelope = new Uint8Array(await request.arrayBuffer());
@@ -1165,7 +1197,7 @@ test("Fetch adapter bounds bodies and never exposes a tampered response", async 
     });
   };
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
     limits: { maxBodyLength: 4, maxRequestBytes: 4 },
@@ -1185,14 +1217,14 @@ test("Fetch adapter bounds bodies and never exposes a tampered response", async 
   server.close();
 });
 
-test("Fetch limits reject values that WebAssembly integer coercion could change", async () => {
+test("Fetch limits reject values that an integer conversion could change", async () => {
   await initialize();
-  const keys = generateKeyPair();
+  const keys = generateKeyPair(KEY_ID);
   for (const value of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5, 2 ** 32]) {
     assert.throws(
       () =>
         createHpkeFetch({
-          endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+          endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
           psk: PSK,
           pskId: PSK_ID,
           limits: { maxBodyLength: value },
@@ -1210,7 +1242,7 @@ test("Fetch limits reject values that WebAssembly integer coercion could change"
     assert.throws(
       () =>
         createHpkeFetch({
-          endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+          endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
           psk: PSK,
           pskId: PSK_ID,
           limits: { [name]: value },
@@ -1222,7 +1254,7 @@ test("Fetch limits reject values that WebAssembly integer coercion could change"
     assert.throws(
       () => createHpkeFetch({
         endpoint: "https://api.example.test/protected",
-        key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+        key: { kind: "pin", publicKey: keys.publicKey },
         psk: PSK, pskId: PSK_ID,
         limits: { maxRequestBytes: value },
       }),
@@ -1231,36 +1263,49 @@ test("Fetch limits reject values that WebAssembly integer coercion could change"
   }
 });
 
-test("Fetch adapter cancels rejected outer response bodies", async () => {
+test("Browser Fetch keeps the lock of a large body until the upload has read it", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  let canceled = false;
+  const keys = generateKeyPair(KEY_ID);
+  let index = 0;
   const body = new ReadableStream({
     pull(controller) {
-      controller.enqueue(new Uint8Array([1]));
+      if (index < 3) { controller.enqueue(new Uint8Array(10).fill(++index)); } else { controller.close(); }
     },
-    cancel() {
-      canceled = true;
-    },
-  });
+  }, { highWaterMark: 0 });
+  // Another reader tries to take the body while the call works.
+  const take = (round = 0) => {
+    try {
+      body.getReader();
+    } catch {
+      if (round < 20_000) { queueMicrotask(() => take(round + 1)); }
+    }
+  };
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
-    fetch: async () => new Response(body, { status: 503 }),
+    limits: { maxBodyLength: 16 },
+    fetch: async (_input, init) => {
+      for await (const _part of init.body) { /* Read the whole upload. */ }
+      return new Response(null, { status: 503 });
+    },
   });
-
-  await assert.rejects(
-    hpkeFetch("https://api.example.test/health"),
-    (error) => error instanceof FetchTransportError && error.code === "outer_status",
-  );
-  assert.equal(canceled, true);
-  hpkeFetch.close();
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "process");
+  try {
+    // Only a browser reads the body before it seals.
+    Object.defineProperty(globalThis, "process", { ...descriptor, get: () => undefined });
+    const pending = hpkeFetch("https://api.example.test/items", { method: "POST", body, duplex: "half" });
+    queueMicrotask(take);
+    await assert.rejects(pending, (error) => error instanceof FetchTransportError && error.code === "outer_status");
+  } finally {
+    Object.defineProperty(globalThis, "process", descriptor);
+    hpkeFetch.close();
+  }
 });
 
 test("Fetch abort cancels a pending outer response body", { timeout: 5000 }, async () => {
   await initialize();
-  const keys = generateKeyPair();
+  const keys = generateKeyPair(KEY_ID);
   const controller = new AbortController();
   const reason = new Error("caller aborted");
   let canceled = false;
@@ -1274,7 +1319,7 @@ test("Fetch abort cancels a pending outer response body", { timeout: 5000 }, asy
     },
   });
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
     fetch: async () => {
@@ -1301,10 +1346,10 @@ test("Fetch abort cancels a pending outer response body", { timeout: 5000 }, asy
 
 test("Fetch adapter bounds actual bytes instead of trusting declared length", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
     limits: { maxBodyLength: 1 },
@@ -1340,14 +1385,14 @@ test("Fetch adapter bounds actual bytes instead of trusting declared length", as
 
 test("Fetch waits for outer EOF before returning a finite response", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   let reachedEofRead;
   const eofRead = new Promise((resolve) => { reachedEofRead = resolve; });
   let releaseEof;
   const eofGate = new Promise((resolve) => { releaseEof = resolve; });
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
     fetch: async (input, init) => {
@@ -1399,7 +1444,7 @@ test("Fetch waits for outer EOF before returning a finite response", async () =>
 
 test("Fetch adapter rejects malformed record bytes and cancels the body", async () => {
   await initialize();
-  const keys = generateKeyPair();
+  const keys = generateKeyPair(KEY_ID);
   let canceled = false;
   const body = new ReadableStream({
     pull(controller) {
@@ -1410,7 +1455,7 @@ test("Fetch adapter rejects malformed record bytes and cancels the body", async 
     },
   });
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
     limits: { maxBodyLength: 1 },
@@ -1431,11 +1476,11 @@ test("Fetch adapter rejects malformed record bytes and cancels the body", async 
 
 test("Fetch adapter coalesces tiny and empty response chunks before authentication", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   const expected = new Uint8Array(2048).fill(7);
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
     fetch: async (input, init) => {
@@ -1473,7 +1518,7 @@ test("Fetch adapter coalesces tiny and empty response chunks before authenticati
 
 test("Fetch adapter maps response-stream failures to network errors", async () => {
   await initialize();
-  const keys = generateKeyPair();
+  const keys = generateKeyPair(KEY_ID);
   const body = new ReadableStream({
     start(controller) {
       controller.enqueue(new Uint8Array([1]));
@@ -1481,7 +1526,7 @@ test("Fetch adapter maps response-stream failures to network errors", async () =
     },
   });
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey, keyId: KEY_ID },
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK,
     pskId: PSK_ID,
     fetch: async () =>
@@ -1499,4 +1544,44 @@ test("Fetch adapter maps response-stream failures to network errors", async () =
       error.cause instanceof TypeError,
   );
   hpkeFetch.close();
+});
+
+test("an endpoint needs a valid root list before any key GET", async () => {
+  await initialize();
+  const endpoint = "https://api.example.test/protected";
+  const root = signedKey.root;
+  for (const options of [undefined, {}, { trustedRoots: [] }, { trustedRoots: root }, { trustedRoots: [undefined] }]) {
+    assert.throws(() => new DiscoveredEndpoint(endpoint, options), /trustedRoots must be a list/);
+  }
+  const source = new DiscoveredEndpoint(endpoint, {
+    trustedRoots: [root, signedKey.publicKey],
+    fetch: async () => assert.fail("a wrong root list must not reach the network"),
+  });
+  await assert.rejects(source.getKey(new AbortController().signal),
+    (error) => error instanceof ProtocolError && error.code === "invalid_configuration");
+  source.close();
+});
+
+test("a key stops at its end date inside its lease", async (context) => {
+  await initialize();
+  const end = signedKey.expiresAt;
+  const start = (end - 10) * 1000;
+  let now = start;
+  context.mock.method(Date, "now", () => now);
+  const source = new DiscoveredEndpoint("https://api.example.test/protected", {
+    trustedRoots: [signedKey.root],
+    fetch: async () => new Response(signedKey.record, { headers: { "content-type": "application/octet-stream" } }),
+  });
+  try {
+    const lease = await source.getKey(new AbortController().signal);
+    now = end * 1000 - 1;
+    assert.equal(lease.valid(), true);
+    now = end * 1000;
+    assert.equal(lease.valid(), false);
+    now = start;
+    assert.equal(lease.valid(), false);
+    now = end * 1000;
+    await assert.rejects(source.getKey(new AbortController().signal),
+      (error) => error instanceof FetchTransportError && error.code === "expired_key");
+  } finally { source.close(); }
 });

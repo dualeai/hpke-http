@@ -1,46 +1,6 @@
 import { InitializationError, installNative } from "./index.js";
-import type { NativeModule } from "./native.js";
 
-export {
-  BINDING_ABI_VERSION,
-  PACKAGE_VERSION,
-  PROTOCOL_ID,
-  AuthenticatedRequest,
-  AuthenticatedStreamRequest,
-  Client,
-  InitializationError,
-  OpenedRequest,
-  OpenedStreamRequest,
-  PreparsedRequest,
-  PreparsedStreamRequest,
-  ProtectedRequest,
-  ProtocolError,
-  ResponseOpener,
-  ResponseSealer,
-  Server,
-  StateError,
-  StreamFinishedRequest,
-  StreamRequestSealer,
-  StreamResponseRight,
-  generateKeyPair,
-  isInitialized,
-} from "./index.js";
-export type { CheckedRecord, CheckedRequestRecord, Header, KeyPair, Limits, Method, Request, RequestHead, Response } from "./index.js";
-export {
-  REQUEST_MEDIA_TYPE,
-  RESPONSE_MEDIA_TYPE,
-  DiscoveredEndpoint,
-  FetchTransportError,
-  createHpkeFetch,
-} from "./fetch.js";
-export type {
-  DiscoveredKeyLease,
-  FetchTransport,
-  FetchTransportErrorCode,
-  HpkeFetch,
-  HpkeFetchConfiguration,
-  HpkeKeySource,
-} from "./fetch.js";
+export * from "./api.js";
 
 /** Explicit browser WASM input accepted by `initialize`. */
 export type BrowserWasmInput =
@@ -75,9 +35,8 @@ export function initialize(input?: BrowserWasmInput): Promise<void> {
 }
 
 async function initializeOnce(input?: BrowserWasmInput): Promise<void> {
-  const bindings = (await import("../_wasm/browser/hpke_http_wasm.js")) as unknown as NativeModule & {
-    default(options?: { module_or_path: BrowserWasmInput }): Promise<unknown>;
-  };
+  // @ts-ignore The CI jobs of the Node add-on do not build the WASM files.
+  const bindings = await import("../_wasm/browser/hpke_http_wasm.js");
   if (input === undefined) {
     await bindings.default();
   } else {

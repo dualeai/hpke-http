@@ -4,9 +4,11 @@ import { constants } from "node:fs";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { delimiter, extname, join, resolve, sep } from "node:path";
+import { extname, join, resolve, sep } from "node:path";
 
 import { build, version as viteVersion } from "vite8";
+
+import { chromeArguments, findChrome, stop, withTimeout } from "./chrome.mjs";
 
 assert.equal(viteVersion, "8.2.2", "the artifact smoke test requires Vite 8.2.2");
 assert.equal(process.argv.length, 3, "pass exactly one npm tarball path");
@@ -58,11 +60,10 @@ try {
       '    throw new Error("unknown browser mode");',
       '  }',
       '  if (!isInitialized()) throw new Error("browser WASM did not initialize");',
-      '  const keys = generateKeyPair();',
-      '  if (keys.publicKey.byteLength !== 32 || keys.privateKey.byteLength !== 32) {',
+      '  const keys = generateKeyPair(new TextEncoder().encode("vite-key"));',
+      '  if (!keys.publicKey.includes("HPKE-HTTP SERVER PUBLIC KEY") || !keys.privateKey.includes("HPKE-HTTP SERVER PRIVATE KEY")) {',
       '    throw new Error("browser WASM returned invalid keys");',
       '  }',
-      '  keys.privateKey.fill(0);',
       '  await report("pass");',
       '} catch (error) {',
       '  await report("fail", String(error?.stack ?? error));',
@@ -177,19 +178,7 @@ async function runBrowser(chrome, port, mode) {
     pendingResult = { mode, resolve: resolveResult };
   });
   const url = `http://127.0.0.1:${port}/?mode=${mode}`;
-  const args = [
-    "--headless=new",
-    "--disable-gpu",
-    "--disable-dev-shm-usage",
-    "--no-default-browser-check",
-    "--no-first-run",
-    `--user-data-dir=${profile}`,
-    url,
-  ];
-  if (typeof process.getuid === "function" && process.getuid() === 0) {
-    args.unshift("--no-sandbox");
-  }
-  const child = spawn(chrome, args, { stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(chrome, chromeArguments(profile, url), { stdio: ["ignore", "pipe", "pipe"] });
   let stderr = "";
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (part) => { stderr += part; });
@@ -215,55 +204,7 @@ async function runBrowser(chrome, port, mode) {
     }
   } finally {
     pendingResult = undefined;
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGTERM");
-    }
-    try {
-      await withTimeout(exit, 5_000, "Chrome did not stop");
-    } catch {
-      child.kill("SIGKILL");
-      await exit;
-    }
+    await stop({ child, completion: exit });
     await rm(profile, { recursive: true, force: true });
-  }
-}
-
-async function findChrome() {
-  const candidates = [
-    process.env.CHROME_BIN,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ].filter(Boolean);
-  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
-    for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
-      candidates.push(join(directory, name));
-    }
-  }
-  for (const candidate of candidates) {
-    try {
-      await access(candidate, constants.X_OK);
-      return candidate;
-    } catch {
-      // Try the next Chrome path.
-    }
-  }
-  throw new Error("Chrome or Chromium is required; set CHROME_BIN");
-}
-
-async function withTimeout(promise, milliseconds, message) {
-  let timer;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), milliseconds);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
   }
 }

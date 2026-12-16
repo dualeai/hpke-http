@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
 import { X509Certificate, createHash } from "node:crypto";
-import { constants } from "node:fs";
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
-import { delimiter, extname, join, resolve, sep } from "node:path";
+import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { chromeArguments, findChrome, stop, withTimeout } from "../test/chrome.mjs";
 
 const packageRoot = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const repositoryRoot = resolve(packageRoot, "..");
@@ -42,23 +43,10 @@ if (address === null || typeof address === "string") {
   throw new Error("browser smoke server did not expose a TCP address");
 }
 
-const url = `https://127.0.0.1:${address.port}/test/browser-smoke.html?discovery_endpoint=${encodeURIComponent(discovery.endpoint)}`;
+const url = `https://127.0.0.1:${address.port}/test/browser-smoke.html?discovery_endpoint=${encodeURIComponent(discovery.endpoint)}&discovery_root=${encodeURIComponent(discovery.root)}`;
 let execution;
 try {
-  const args = [
-    "--headless=new",
-    "--disable-gpu",
-    "--disable-dev-shm-usage",
-    "--no-default-browser-check",
-    "--no-first-run",
-    `--ignore-certificate-errors-spki-list=${certificatePin}`,
-    `--user-data-dir=${profile}`,
-    url,
-  ];
-  if (typeof process.getuid === "function" && process.getuid() === 0) {
-    args.unshift("--no-sandbox");
-  }
-  execution = run(chrome, args);
+  execution = run(chrome, chromeArguments(profile, url, `--ignore-certificate-errors-spki-list=${certificatePin}`));
   const outcome = await withTimeout(
     Promise.race([
       browserResult.then((result) => ({ kind: "browser", result })),
@@ -159,8 +147,10 @@ async function serve(request, response) {
     pathname === "/test/browser-smoke.html" ||
     pathname.startsWith("/dist/") ||
     pathname.startsWith("/_wasm/browser/");
-  const path = resolve(packageRoot, `.${pathname}`);
-  if (!allowed || (path !== packageRoot && !path.startsWith(`${packageRoot}${sep}`))) {
+  const path = pathname === "/vectors/key-discovery-v3.json"
+    ? join(repositoryRoot, "rust/hpke-http/tests", pathname)
+    : resolve(packageRoot, `.${pathname}`);
+  if (!path.startsWith(`${repositoryRoot}${sep}rust${sep}`) && (!allowed || !path.startsWith(`${packageRoot}${sep}`))) {
     response.writeHead(404).end();
     return;
   }
@@ -177,6 +167,7 @@ async function serve(request, response) {
   const contentType = new Map([
     [".html", "text/html; charset=utf-8"],
     [".js", "text/javascript; charset=utf-8"],
+    [".json", "application/json"],
     [".wasm", "application/wasm"],
   ]).get(extname(path));
   response.writeHead(200, {
@@ -207,7 +198,8 @@ async function startDiscoveryHost(directory) {
           pending = pending.slice(index + 1);
           try {
             const info = JSON.parse(line);
-            if (typeof info.endpoint === "string" && typeof info.cert === "string" && typeof info.key === "string") {
+            if (typeof info.endpoint === "string" && typeof info.cert === "string" && typeof info.key === "string" &&
+                typeof info.root === "string") {
               resolveReady(info);
             }
           } catch { /* Wait for the host's JSON line. */ }
@@ -233,42 +225,6 @@ async function startDiscoveryHost(directory) {
   }
 }
 
-async function findChrome() {
-  const candidates = [
-    process.env.CHROME_BIN,
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    process.env.PROGRAMFILES &&
-      join(process.env.PROGRAMFILES, "Google/Chrome/Application/chrome.exe"),
-    process.env["PROGRAMFILES(X86)"] &&
-      join(process.env["PROGRAMFILES(X86)"], "Google/Chrome/Application/chrome.exe"),
-  ].filter(Boolean);
-  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
-    if (directory) {
-      candidates.push(
-        ...["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"].map(
-          (name) => join(directory, name),
-        ),
-      );
-    }
-  }
-  for (const candidate of candidates) {
-    try {
-      await access(candidate, constants.X_OK);
-      return candidate;
-    } catch {
-      // Continue to the next conventional installation path.
-    }
-  }
-  throw new Error(
-    "Chrome or Chromium is required for the browser smoke test; set CHROME_BIN explicitly",
-  );
-}
-
 function run(command, args, options = {}) {
   const child = spawn(command, args, { cwd: options.cwd, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
@@ -291,31 +247,4 @@ function run(command, args, options = {}) {
     });
   });
   return { child, completion };
-}
-
-async function stop(execution) {
-  if (execution.child.exitCode !== null || execution.child.signalCode !== null) {
-    return;
-  }
-  execution.child.kill("SIGTERM");
-  try {
-    await withTimeout(execution.completion, 5_000, "browser did not stop after SIGTERM");
-  } catch {
-    execution.child.kill("SIGKILL");
-    await execution.completion;
-  }
-}
-
-async function withTimeout(promise, milliseconds, message) {
-  let timeout;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise((_, reject) => {
-        timeout = setTimeout(() => reject(new Error(message)), milliseconds);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timeout);
-  }
 }
