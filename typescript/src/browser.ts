@@ -3,6 +3,10 @@ import { InitializationError, installNative } from "./index.js";
 export * from "./api.js";
 
 /** Explicit browser WASM input accepted by `initialize`. */
+// TODO: A project without the DOM lib gets type errors from this type in browser.d.ts. It is InitInput of the
+// wasm-bindgen glue: only the DOM and WebWorker libs declare RequestInfo, BufferSource, and WebAssembly. Write
+// `string | Request` and `ArrayBuffer | ArrayBufferView`; WebAssembly.Module still needs one of these libs.
+// Source: https://github.com/microsoft/TypeScript-DOM-lib-generator/blob/main/baselines/dom.generated.d.ts
 export type BrowserWasmInput =
   | RequestInfo
   | URL

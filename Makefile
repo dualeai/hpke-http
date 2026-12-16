@@ -178,6 +178,9 @@ package-typescript:
 	mkdir -p "$(ARTIFACT_DIR)/npm"
 	cd $(TYPESCRIPT_DIR) && npm pack --pack-destination "$(abspath $(ARTIFACT_DIR)/npm)"
 
+# TODO: A second run fails, because uv venv stops with an error when the folder is not empty.
+# This target has no --clear, but smoke-python-sdist has it. Add --clear here.
+# Source: https://docs.astral.sh/uv/reference/cli/#uv-venv--clear
 smoke-python-wheel:
 	uv venv $(PYTHON_SMOKE_DIR) --python "$(PYTHON_VERSION)"
 	@set -- $(PYTHON_WHEEL_INPUT); test "$$#" -eq 1 && \

@@ -234,6 +234,10 @@ class DiscoveredEndpoint:
                 raise_for_status=False,
                 timeout=self._http.timeout,
             )
+        # TODO: On Python 3.10 an aiohttp total timeout escapes this except and the one below as asyncio.TimeoutError.
+        # For it, aiohttp raises asyncio.TimeoutError, which on 3.10 is not the built-in TimeoutError.
+        # Catch asyncio.TimeoutError, which is the built-in TimeoutError from 3.11.
+        # Source: https://docs.aiohttp.org/en/stable/client_reference.html#aiohttp.ServerTimeoutError
         except (aiohttp.ClientError, TimeoutError) as error:
             raise TransportError("discovery_network", "key GET failed") from error
         try:
@@ -598,6 +602,10 @@ class HPKEClientSession:
                     raise_for_status=False,
                     timeout=chosen_timeout,
                 )
+            # TODO: On Python 3.10 an aiohttp total timeout escapes as asyncio.TimeoutError, not TransportError.
+            # For it, aiohttp raises asyncio.TimeoutError, which on 3.10 is not the built-in TimeoutError.
+            # Catch asyncio.TimeoutError, which is the built-in TimeoutError from 3.11.
+            # Source: https://docs.aiohttp.org/en/stable/client_reference.html#aiohttp.ServerTimeoutError
             except (aiohttp.ClientError, TimeoutError) as error:
                 # aiohttp wraps request-body errors in a connection error.
                 cause = error.__cause__
@@ -631,6 +639,10 @@ class HPKEClientSession:
                     outer.close()
                 raise
         finally:
+            # TODO: A cancel can raise "RuntimeError: Already borrowed", not CancelledError, and skip the cleanup below.
+            # aiohttp cancels its body writer task but does not wait, so sealer.push can still run in a worker thread.
+            # PyO3 then refuses this second borrow. Close the sealer only after the writer task ends.
+            # Source: https://pyo3.rs/v0.29.2/free-threading.html
             sealer.close()
             for right in response_right:
                 right.close()
@@ -785,6 +797,9 @@ def _encode_body(data: object, json: object) -> tuple[bytes, str | None]:
 def _charset(content_type: str | None) -> str | None:
     if content_type is None:
         return None
+    # TODO: text() gives the wrong charset for a quoted parameter such as note="a;charset=latin-1".
+    # This split on ";" ignores quoted strings, so it can read a charset from inside a quoted value.
+    # Parse the field with email.message, as HTTPX does. Source: https://www.rfc-editor.org/rfc/rfc9110#section-5.6.6
     for parameter in content_type.split(";")[1:]:
         name, separator, value = parameter.partition("=")
         if separator and name.strip().lower() == "charset":

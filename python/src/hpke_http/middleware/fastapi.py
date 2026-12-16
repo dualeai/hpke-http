@@ -278,6 +278,10 @@ class HPKEMiddleware:
         watcher = asyncio.create_task(_watch_disconnect(receive, ended))
         app = asyncio.ensure_future(self.app(inner_scope, _spooled_receive(spooled_body, ended), sink.send))
         try:
+            # TODO: A cancel of this call does not stop the app task, which runs on after the call ends.
+            # The cancel stops asyncio.wait, which does not cancel its tasks. The finally cancels only the watcher.
+            # In the finally, cancel app and wait for it if it is not done.
+            # Source: https://docs.python.org/3/library/asyncio-task.html#asyncio.wait
             await asyncio.wait((app, watcher), return_when=asyncio.FIRST_COMPLETED)
             if ended.is_set() and not sink.complete:
                 app.cancel()

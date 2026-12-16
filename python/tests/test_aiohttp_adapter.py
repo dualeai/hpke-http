@@ -145,6 +145,10 @@ async def test_aiohttp_adapter_protects_buffered_json_exchange() -> None:
         server.close()
 
 
+# TODO: No test in this file fails when a pinned or discovered client sends a wrong PSK ID.
+# The hosts here (lambda _id, open_stream_request) give the PSK for any ID. Both sides then use the same wrong ID.
+# Check the ID as test_upload_stream.py and test_discovery.py do for HTTPX.
+# Source: https://www.rfc-editor.org/rfc/rfc9180#section-5.1
 @pytest.mark.asyncio
 async def test_aiohttp_file_form_over_8_mib_over_tls(tmp_path: Path) -> None:
     keys = make_local_keys(KEY_ID)

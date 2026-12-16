@@ -306,6 +306,10 @@ export interface HpkeFetch {
    * that this function or its shared endpoint is closed. Before return these
    * reject the call; after return they fail a body read.
    */
+  // TODO: A project without the DOM lib gets a type error from RequestInfo in fetch.d.ts. Only the DOM and
+  // WebWorker libs declare RequestInfo, and tsconfig.json adds DOM, so the build shows no error. Write
+  // `string | URL | Request`, the input type of fetch in @types/node.
+  // Source: https://github.com/microsoft/TypeScript-DOM-lib-generator/blob/main/baselines/dom.generated.d.ts
   (input: RequestInfo | URL, init?: RequestInit): Promise<globalThis.Response>;
 
   /**
@@ -385,6 +389,10 @@ export function createHpkeFetch(configuration: HpkeFetchConfiguration): HpkeFetc
       throw new StateError();
     }
 
+    // TODO: A Request with a used body goes out with an empty body, but fetch() throws a TypeError for it.
+    // This shortcut skips the Request constructor and its check for a used body, and a used body with no
+    // lock reads as empty below. Throw a TypeError when request.bodyUsed is true.
+    // Source: https://fetch.spec.whatwg.org/#dom-request
     const request = input instanceof globalThis.Request && init === undefined
       ? input
       : new globalThis.Request(input, init);
@@ -747,6 +755,10 @@ function makeStreamEnvelope(
             continue;
           }
           const next = await reader.read();
+          // TODO: An abort during the upload can reject with StateError, not with the reason of the signal.
+          // onAbort closes this envelope, so this check throws StateError and failure() keeps it. The
+          // caller throws failure() first, because Fetch gives a body error only as a TypeError. Check
+          // the signal before this check. Source: https://fetch.spec.whatwg.org/#dom-global-fetch
           if (closed) { throw new StateError(); }
           throwIfAborted(signal);
           if (next.done) {

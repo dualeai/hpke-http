@@ -764,6 +764,10 @@ struct NativeSseSplitter {
 
 #[pymethods]
 impl NativeSseSplitter {
+    // TODO: A large `max_block_len`, such as 10**12, lets a block with no blank line fill memory.
+    // Unlike the other limits, no code checks it against the hard limits. The sealer rejects a long
+    // block only after the splitter holds all of it. Reject a value above `HARD_MAX_BODY_LEN` here.
+    // Source: https://doc.rust-lang.org/std/alloc/fn.handle_alloc_error.html
     #[new]
     fn new(max_block_len: usize) -> Self {
         Self {
