@@ -6,6 +6,7 @@ NPM_VERSION ?= 11.19.1
 WASM_BINDGEN_VERSION ?= 0.2.128
 MATURIN_VERSION ?= v1.15.0
 CODSPEED_VERSION ?= 5.0.2
+ZIGBUILD_VERSION ?= 0.25.0
 EXPECTED_VERSION ?=
 CARGO_PACKAGE_FLAGS ?=
 PYTHON_BUILD_FLAGS ?=
@@ -31,7 +32,7 @@ PYTHON_WHEEL_ARGS = --release --locked --compatibility pypi --out $(PYTHON_WHEEL
 	develop-python install install-ci install-ci-npm install-deps \
 	install-benchmark-python install-codspeed install-deps-python \
 	install-deps-python-ci install-deps-typescript \
-	install-wasm-bindgen lint \
+	install-wasm-bindgen install-zigbuild lint \
 	package package-python-sdist package-python-wheel package-rust \
 	package-typescript print-maturin-version print-python-wheel-args \
 	smoke-python-platform-wheel smoke-python-sdist smoke-python-wheel \
@@ -69,6 +70,9 @@ install-wasm-bindgen:
 
 install-codspeed:
 	cargo install cargo-codspeed --version $(CODSPEED_VERSION) --locked
+
+install-zigbuild:
+	cargo install cargo-zigbuild --version $(ZIGBUILD_VERSION) --locked
 
 install-ci-npm:
 	npm install --global "npm@$(NPM_VERSION)"

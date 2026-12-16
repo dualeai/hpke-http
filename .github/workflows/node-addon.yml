@@ -56,9 +56,7 @@ jobs:
 
       - name: Set up cargo-zigbuild
         if: contains(matrix.target, 'musl')
-        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
-        with:
-          tool: cargo-zigbuild@0.25.0
+        run: make install-zigbuild
 
       - name: Inject the exact tag version
         if: github.ref_type == 'tag'
