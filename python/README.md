@@ -18,28 +18,27 @@ client.get("https://api.example.test/items?limit=2")
        with the app method, path, query, headers, and body encrypted inside
 ```
 
-You choose the endpoint path; `/protected` and `/v1/hpke` are examples.
-Every app method travels inside a POST to that endpoint. The guides call this
-the **outer request**. Key discovery uses GET at the same endpoint.
-Your app receives the original request, and your client receives the decrypted app status.
+You choose the endpoint path. It takes one POST for each app call (the **outer
+request**) and a GET for the server key. Your app gets the original request, and
+your client gets the original reply.
 
 See [what observers can see](https://github.com/dualeai/hpke-http/blob/main/README.md#what-observers-can-see)
 and the [protection limits](https://github.com/dualeai/hpke-http/blob/main/README.md#protection-limits).
 
 ## Install the published package
 
-Install the v4 release with the HTTPX, aiohttp, and FastAPI adapters used below:
+Install the v5 release with the HTTPX, aiohttp, and FastAPI adapters used below:
 
 ```sh
-python -m pip install 'hpke-http[httpx,aiohttp,fastapi]~=4.0'
+python -m pip install 'hpke-http[httpx,aiohttp,fastapi]~=5.0'
 ```
 
 Select only the extras you need. The `fastapi` extra installs Starlette and
 multipart support. Install FastAPI and an ASGI server separately if you use
-them. A prebuilt package (wheel) includes the Rust engine and needs no Rust compiler.
+them. Most systems need no compiler: see [runtime support](#runtime-support).
 
-Before upgrading an existing service, check
-[HHKD v2 compatibility](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#hhkd-v2-key-record).
+Version 5 cannot talk to version 4. For an existing service, read
+[how to move](https://github.com/dualeai/hpke-http/blob/main/README.md#move-from-version-4).
 
 ## Run a local round trip
 
@@ -56,14 +55,14 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from hpke_http import generate_key_pair
 from hpke_http.middleware.fastapi import HPKEMiddleware
 from hpke_http.middleware.httpx import DiscoveredEndpoint, HPKEAsyncClient
+from hpke_http.testing import make_local_keys
 
 
 async def main():
-    keys = generate_key_pair()
-    psk = secrets.token_bytes(32)
+    keys = make_local_keys()
+    psk = secrets.token_bytes(48)
     psk_id = b"local-demo"
     seen = set()
 
@@ -84,13 +83,14 @@ async def main():
 
     app = Starlette(routes=[Route("/echo", echo, methods=["POST"])])
     protected_app = HPKEMiddleware(
-        app, keys.private_key, b"demo-key", resolve_psk, admit_replay,
-        transport_path="/protected", key_use_for_s=60,
+        app, keys.server_private_key, keys.key_record, resolve_psk, admit_replay,
+        transport_path="/protected",
     )
     try:
         transport = httpx.ASGITransport(app=protected_app)
         async with DiscoveredEndpoint(
-            "https://api.example.test/protected", transport=transport,
+            "https://api.example.test/protected",
+            trusted_roots=[keys.root_public_key], transport=transport,
         ) as key_source:
             async with HPKEAsyncClient(key_source, psk, psk_id) as client:
                 reply = await client.post(
@@ -105,9 +105,9 @@ async def main():
 asyncio.run(main())
 ```
 
-Expected output: `201 {'message': 'hello'}`. The in-memory replay set is for
-this one-process demo. Follow [server setup](#protect-an-asgi-app) for stable
-keys, HTTPS, and shared replay storage in a deployed service.
+Expected output: `201 {'message': 'hello'}`. `make_local_keys()` and the in-memory
+replay set are only for this demo. For a real service, follow
+[server setup](#protect-an-asgi-app).
 
 The remaining snippets use your app's config and callbacks. Run async
 client code inside an `async def` function, called with `asyncio.run()`.
@@ -115,81 +115,64 @@ The upload examples read `large.bin`; replace it with a file on your machine.
 
 ## Protect an ASGI app
 
-Store the server's recipient keys and pre-shared keys (PSKs) in your app's
-secret store. Load the same recipient keys in each worker. Discovery supplies
-only the recipient public key. Keep each PSK distinct from its public ID.
-
-| Value | Who needs it | Format |
-| --- | --- | --- |
-| Recipient private key | Server only | 32 raw bytes from `generate_key_pair()` |
-| Recipient public key and key ID | Client, by discovery or pin | 32 raw key bytes; public ID of 1..255 bytes |
-| PSK | Client and server | At least 32 bytes of entropy; use `secrets.token_bytes(32)` for a new PSK |
-| PSK ID | Client and server | The same public ID of 1..255 bytes on both sides |
-
-Decode stored hex or Base64 values to raw bytes. The PSK authenticates the
-protected message; your app still decides which actions to allow.
-Supply the keys and app, choose a key lease in seconds (`lease_seconds`),
-and implement the two callbacks below:
+First [make the keys](https://github.com/dualeai/hpke-http/blob/main/README.md#make-the-keys).
+Put the private key and the pre-shared keys (PSKs) in the secret store of your app.
+Load the same server keys in each worker. Pass a key file as its text, and a PSK as
+raw bytes: decode hex or Base64 first.
 
 ```python
 from hpke_http.middleware.fastapi import HPKEMiddleware
 
 protected_app = HPKEMiddleware(
     app,
-    recipient_private_key,
-    key_id,
+    server_private_key,  # text of api-2026.private.pem
+    key_record,  # text of api-2026.record.pem
     resolve_psk,
     admit_replay,
-    key_use_for_s=lease_seconds,
     transport_path="/protected",
 )
 ```
 
+Start `protected_app`, not `app`, in your ASGI server. It stops at start if the two
+files do not belong together. Clients accept only HTTPS URLs: use TLS in that server
+or in a proxy in front of it.
+
+A protected call reaches your app only after the whole request passed its checks.
+Calls to all other paths reach your app **without** HPKE: block them if your routes
+must require it. The PSK authenticates the client; your app still decides which
+actions to allow. Before production, read the [server duties](https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties).
+
+To make keys from code, use `generate_key_pair()` and the module `hpke_http.keys`.
+
 ### Callbacks
 
-- `resolve_psk(psk_id, scope)`: return the matching PSK, or raise `LookupError`
-  for an unknown ID. The ID is untrusted until authentication passes.
-- `admit_replay(replay_id, deadline, scope)`: atomically reserve the ID if
-  it is unused. Return `True` only for its first use. Keep it until `deadline`,
-  an exclusive Unix time in seconds, including across restarts.
-  Reject admission if the store fails or its result is uncertain.
+You supply two functions. Both can be async:
 
-Both callbacks can be async. Share replay state across all workers and
-endpoints that accept the same credentials. The deadline is exclusive:
-the host rejects requests at or after that time. Keep clocks in sync;
-requests have a five-minute lifetime with 30 seconds of allowed clock skew.
+- `resolve_psk(psk_id, scope)`: return the PSK for this ID, or raise `LookupError`.
+  The ID is untrusted at this point.
+- `admit_replay(replay_id, deadline, scope)`: reserve the ID in one atomic step, and
+  return `True` only for its first use. Keep it until `deadline`, a Unix time in
+  seconds. If the store fails, raise an error.
 
-### Routing and host setup
+### Routing and server setup
 
-- Match `transport_path` to the full ASGI path, including any mount prefix.
-  That path serves key GET and protected POST.
-- Enforce HTTPS. Other outer paths pass to the app; block ordinary calls if
-  those routes must require HPKE. Your app still checks route permissions.
-- Set `expected_authority` when the app host differs from outer `Host`.
-  For a gateway, pair client `target_origin="https://service.example.test:8443"`
-  with server `expected_authority="service.example.test:8443"` (no scheme or path).
-- Use distinct recipient keys for separate services. The outer endpoint path
-  does not bind a protected message to a service.
-- Disable app and outer HTTP compression. Adapters accept only absent or
-  identity `Content-Encoding`; internal zstd records are separate.
-- Set `key_use_for_s` and a maximum time to deliver and parse the first protected
-  request record (START). To change keys, follow the
-  [key switch order](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#hhkd-v2-key-record).
-  `accepted_keys` takes other `(private_key, key_id)` pairs.
-- Lifespan shutdown closes the native server. Without lifespan events, call
-  `protected_app.close()` at shutdown.
-
-Before it calls your app, the wrapper checks the full request and its END record.
-It also waits for the actual end of the HTTP request body (EOF).
-Set [upload and storage limits](#limits-and-payload-coding).
+- `transport_path`: the full ASGI path, including any mount prefix.
+- `expected_authority`: the host and port in the app URLs of your clients. Set it when a
+  proxy changes the `Host` header, or when the clients set `target_origin`. For
+  example, `target_origin="https://service.example.test:8443"` in the client needs
+  `expected_authority="service.example.test:8443"` here (no scheme or path).
+- `accepted_keys`: other pairs of a private key and its record or public key, for a
+  [key change](https://github.com/dualeai/hpke-http/blob/main/README.md#change-or-replace-a-key).
+- `limits`: see [limits and storage](#limits-and-payload-coding).
+- Shutdown: if your server sends no lifespan events, call `protected_app.close()`.
+- Compression: use no HTTP compression in the app or around the wrapper. The clients
+  refuse a reply with a `Content-Encoding` other than identity.
 
 ### Serve SSE
 
 Return status 200 and `Content-Type: text/event-stream`. End each block with
-a blank line; the wrapper drops an incomplete last block. Disable proxy
-response buffering for live delivery.
-
-Create the SSE route before wrapping the app:
+a blank line; the wrapper drops an incomplete last block. Create the route before
+you wrap the app:
 
 ```python
 from starlette.applications import Starlette
@@ -231,14 +214,14 @@ a proxy adds the field.
 
 ## Send requests with HTTPX
 
-Set `psk` to your app's shared secret bytes. This example uses `b"tenant-42"`
-as its public PSK ID.
+Set `psk` to your app's shared secret bytes and `root` to the text of the root
+public key file. This example uses `b"tenant-42"` as its public PSK ID.
 
 ```python
 from hpke_http.middleware.httpx import DiscoveredEndpoint, HPKEAsyncClient
 
 endpoint = "https://api.example.test/protected"
-async with DiscoveredEndpoint(endpoint) as key_source:
+async with DiscoveredEndpoint(endpoint, trusted_roots=[root]) as key_source:
     async with HPKEAsyncClient(key_source, psk, b"tenant-42") as client:
         response = await client.post(
             "https://api.example.test/items", json={"name": "Ada"}
@@ -254,15 +237,14 @@ async with DiscoveredEndpoint(endpoint) as key_source:
 
 `request()` waits for the full reply and returns a checked `httpx.Response`.
 Use HTTPX `content`, `data`, `json`, or `files`; `content` also accepts async
-byte sources. The writer sends DATA parts of at most 64 KiB as the transport
-reads the source.
-The shared [key source](#keys-and-transport) avoids a new GET while its key lease is valid.
+byte sources. Both clients above share one [key source](#keys-and-transport), so
+the second one needs no new GET.
 
 For an SSE reply, use `stream()` with an open client. Supply
 `handle_sse_block` to decode and process each block:
 
 ```python
-async with DiscoveredEndpoint(endpoint) as key_source:
+async with DiscoveredEndpoint(endpoint, trusted_roots=[root]) as key_source:
     async with HPKEAsyncClient(key_source, psk, b"tenant-42") as client:
         async with client.stream(
             "GET", "https://api.example.test/events", timeout=30.0,
@@ -279,7 +261,7 @@ The live reply is not an `httpx.Response`. See the
 
 ## Send requests with aiohttp
 
-Set `endpoint`, `logical_url`, `psk`, and `psk_id` from your app config.
+Set `endpoint`, `root`, `logical_url`, `psk`, and `psk_id` from your app config.
 
 ```python
 import aiohttp
@@ -288,7 +270,7 @@ from hpke_http.middleware.aiohttp import DiscoveredEndpoint, HPKEClientSession
 form = aiohttp.FormData()
 with open("large.bin", "rb") as source:
     form.add_field("upload", source, filename="large.bin")
-    async with DiscoveredEndpoint(endpoint) as key_source:
+    async with DiscoveredEndpoint(endpoint, trusted_roots=[root]) as key_source:
         async with HPKEClientSession(key_source, psk, psk_id) as session:
             async with session.post(logical_url, data=form) as response:
                 result = await response.read()
@@ -302,7 +284,7 @@ has no live `.content` reader.
 Use a live context for SSE; supply `handle_sse_block` as above:
 
 ```python
-async with DiscoveredEndpoint(endpoint) as key_source:
+async with DiscoveredEndpoint(endpoint, trusted_roots=[root]) as key_source:
     async with HPKEClientSession(key_source, psk, psk_id) as session:
         async with session.stream(
             "GET", "https://api.example.test/events",
@@ -317,89 +299,84 @@ async with DiscoveredEndpoint(endpoint) as key_source:
 
 ### SSE reader rules
 
-Both live replies expose `headers`, `mode`, `read()`, and `iter_sse()`.
+Both live replies have `headers`, `mode`, `read()`, and `iter_sse()`.
 HTTPX uses `status_code`; aiohttp uses `status`.
 
-Each reply allows one body reader. Check `mode`: use `iter_sse()` for SSE,
-or `await response.read()` for a **finite reply** (a response other than SSE).
-Each SSE block passes its checks before you receive it and uses line-feed (LF)
-line endings. Parse its bytes under the
-[SSE rules](https://html.spec.whatwg.org/multipage/server-sent-events.html#interpreting-an-event-stream).
-
-A later read can fail after earlier blocks reached your app. Reading to the
-end checks the END record and the end of the HTTP body (EOF).
-Leaving the context early cancels the stream.
-The clients do not parse SSE fields or reconnect. Reconnect with a fresh
-request. Ordinary finite request methods reject SSE with `StateError`.
+- Check `mode`, then read the body once: `iter_sse()` for SSE, or
+  `await response.read()` for a **finite reply** (any other reply).
+- Each block passed its checks before you receive it, and its lines end with a line
+  feed (LF). Parse it under the
+  [SSE rules](https://html.spec.whatwg.org/multipage/server-sent-events.html#interpreting-an-event-stream).
+- A later read can fail after earlier blocks reached your app. Only a read to the
+  end proves that the reply is complete.
+- If you leave the context early, the stream stops. The clients do not reconnect:
+  send a new request.
+- `request()`, `get()`, and the other finite methods raise `StateError` for SSE.
 
 ## Supported client options
 
-Both adapters support GET, POST, PUT, PATCH, DELETE, HEAD, and OPTIONS.
-Use absolute HTTPS app URLs on the configured origin (scheme, host, and port).
-URL fragments do not travel in the protected request. Neither adapter follows
-logical or outer redirects, and neither manages a login cookie jar.
+Both adapters support the [methods and replies](https://github.com/dualeai/hpke-http/blob/main/README.md#supported-http-behavior)
+of the protocol. Use absolute HTTPS app URLs on the configured origin (scheme, host,
+and port). A URL fragment is not sent.
 
 HTTPX accepts normal body options and per-request `headers`, `params`, and
 `timeout`. aiohttp's request options are `params`, `headers`, `data`,
 `json`, and `timeout`; its adapter exposes a subset of `ClientSession`.
-See [keys and transport](#keys-and-transport) for client defaults and pool setup.
 Pass bearer tokens in the app's protected `headers`. Default `auth`, cookie settings,
 and environment proxy credentials are disabled or rejected.
-Transport-only fields are removed before protection. Logical
-headers must satisfy the
-[protocol field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#data-coding-and-logical-http-checks).
+Transport-only fields are removed before protection. The other headers must obey the
+[field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#data-coding-and-logical-http-checks).
 
 ## Technical details
 
 ### Keys and transport
 
-Keep one `DiscoveredEndpoint(endpoint)` per full HTTPS endpoint URL. It owns
-the HTTP connection pool and shares discovery GETs and key leases across clients.
-Keep it open across calls, on one event loop.
+Keep one `DiscoveredEndpoint` for each endpoint URL, open across calls, on one event
+loop. It owns the HTTP connections. It also shares the server key between clients
+until the key's **lease** ends: the time that a client uses a key before a new GET,
+one hour by default.
 
-| Setting | Where to set it |
+| Option | Where to set it |
 | --- | --- |
-| HTTPX TLS and pool options | HTTPX source |
-| HTTPX logical `headers`, `params`, and `timeout` defaults | `HPKEAsyncClient` when it borrows a source |
-| aiohttp connector and session options | aiohttp source |
+| HTTPX TLS and pool options, aiohttp connector and session options | `DiscoveredEndpoint` |
+| HTTPX default `headers`, `params`, and `timeout` | `HPKEAsyncClient` |
+| All of them, with a [pinned key](#pinned-keys) | The client |
 
-Discovery trusts HTTPS; the key record has no separate signature. GET sends
-no bearer token, cookies, or PSK ID. If one caller cancels, the shared GET
+GET sends no bearer token, cookies, or PSK ID. If one caller cancels, the shared GET
 continues for other callers.
 
-`get_key()` returns a `hpke_http.middleware.KeyLease` with `key_id`,
-`public_key`, and `valid()`. A lease limits when you can start a POST with
-that key. Check `valid()` when you use it. See the
-[lease rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#hhkd-v2-key-record)
-and [gateway setup](#routing-and-host-setup).
+For your own transport, `get_key()` returns a `hpke_http.middleware.KeyLease` with
+`server_key` and `valid()`. Check `valid()` just before you start a POST; see the
+[lease rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#hhkd-v3-key-record).
 
 #### Timeouts
 
-`get_timeout_s` defaults to 10 seconds and limits only the discovery GET.
-For POST, set `timeout` on the HTTPX client or request, or on the aiohttp
-source session or request. Use a deadline in your app to limit the whole call,
-including GET and POST.
+| Limits | Setting |
+| --- | --- |
+| The key GET | `get_timeout_s` of `DiscoveredEndpoint`; 10 seconds by default. With HTTPX, the `timeout` of this source also applies: 5 seconds without data by default. |
+| The POST | `timeout` of the HTTPX client or request, or of the aiohttp source session or request |
+| The whole call | A deadline in your app, such as `asyncio.wait_for()` |
 
-Without an explicit per-request timeout, `stream()` disables HTTPX's read
-timeout, or aiohttp's total and socket-read timeouts. The SSE examples set
-an explicit idle bound.
+`stream()` has no read timeout, and with aiohttp no total timeout, unless you give
+`timeout=` in the call, as the SSE examples do.
 
 #### Pinned keys
 
-Use a pin when you already have the server's public key and matching key ID:
+Use a pin when you already have the server public key file (`api-2026.public.pem`).
+It also holds the key ID:
 
 ```python
 from hpke_http.middleware import PinnedKey
 from hpke_http.middleware.httpx import HPKEAsyncClient
 
-pin = PinnedKey(recipient_public_key, key_id)
+pin = PinnedKey(server_public_key)
 async with HPKEAsyncClient(pin, psk, psk_id, endpoint=endpoint) as client:
     response = await client.get("https://api.example.test/items")
     response.raise_for_status()
 ```
 
-`HPKEClientSession` accepts the same pin and `endpoint=` arguments. A pin
-skips GET and has no lease or automatic refresh; update it when keys change.
+`HPKEClientSession` accepts the same pin and `endpoint=`. A pin needs no GET and no
+root. It has no end date and no automatic refresh: update it when the key changes.
 
 #### Cleanup and retries
 
@@ -410,75 +387,55 @@ Use `async with` to close clients, sources, and live replies. For manual cleanup
 - Low-level engine objects: call synchronous `close()`.
 
 Keep secret copies to a minimum: Python cannot erase `bytes` in place.
-Keep keys and clear data out of logs.
 
 The clients never retry protected POSTs. See
 [retry safety](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety).
 
-### Transport errors
-
-`hpke_http.TransportError.code` tells callers why an adapter could not finish
-a protected call:
-
-| Discovery code | Meaning |
-| --- | --- |
-| `discovery_network` | GET failed or timed out. |
-| `discovery_status` | GET returned a status other than 200. |
-| `discovery_response` | GET headers or key record were invalid. |
-| `discovery_expired` | The lease ended before POST START. |
-
-`status_code` is set for `discovery_status` and `outer_status`.
-App HTTP errors return a normal response; call `raise_for_status()` to raise
-on them. Those exceptions can include the clear app URL and query.
-
-- `ProtocolError.code`: configuration, method, authentication, framing, time,
-  replay, or limit failure.
-- `StateError`: a `ProtocolError` with `state_consumed`, including closed
-  clients, consumed rights, or wrong body-reader use.
-- `TypeError` or `ValueError`: bad arguments or unsupported options.
-- `asyncio.CancelledError`: task cancellation.
-
 ### Troubleshooting
 
-| Failure | Check |
-| --- | --- |
-| `invalid_target` | Use an absolute HTTPS app URL on the allowed origin. Check `target_origin`. |
-| `discovery_status` or `discovery_response` | Check the full endpoint path, GET routing, HHKD v2 support, media type, and absence of outer compression. |
-| `discovery_expired` | Check the key lease and delay before POST START; do not replay a saved envelope. |
-| `outer_status` 400 | Check matching key/PSK IDs and raw key bytes, request limits, and host diagnostics. The generic fault does not identify one cause. |
-| `outer_status` 409 | Check clock skew and replay-store decisions. |
-| `outer_status` 421 | Match the logical authority with the host's `expected_authority` or outer Host. |
-| `outer_status` 500 or 503 | Check the app response, credential/replay store, host lifecycle, and temporary storage. |
-| `inner_content_encoding` or `outer_content_encoding` | Disable the relevant HTTP compression layer. |
-| `ProtocolError` with `limit_exceeded` | Set compatible message limits on both peers. |
-| `StateError` or `state_consumed` | Check object lifetime, stream mode, and whether a reader/right was already used. |
+Errors of the protected call have a stable `code`:
 
-These statuses describe the Python host; a proxy can return its own errors.
-Log codes without keys or clear request data. Follow the
-[retry rules](#cleanup-and-retries) after an uncertain result.
+- `TransportError`: the key GET, the POST, or the app URL is wrong. `status_code` is set
+  for `discovery_status` and `outer_status`.
+- `ProtocolError`: a check of the engine failed. `StateError` is a `ProtocolError` for a
+  closed or used object, or for the wrong body reader.
+
+Bad arguments raise `TypeError` or `ValueError`. A 4xx or 5xx reply of your app is a
+normal reply: call `raise_for_status()` to raise on it. That exception can hold the
+clear app URL.
+
+| `code` | Cause and check |
+| --- | --- |
+| `invalid_target` | The app URL is not HTTPS, or is on another origin. Check `target_origin`. |
+| `discovery_network` | The key GET failed or timed out. On Python 3.10 a timeout raises `asyncio.TimeoutError` instead. |
+| `discovery_status` | The key GET returned a status other than 200. Check the endpoint path and the GET route. |
+| `discovery_response` | The key record or its HTTP fields are not valid. Check the media type and outer compression. A field of the app request can also give this code, such as a path with `%2F`. |
+| `discovery_expired` | The lease ended before the POST started. Make a new call; do not send a saved message again. |
+| `untrusted_key` | No root of the client signed the record. Run `python -m hpke_http.keys show FILE --roots root-2026.public.pem` on the installed record and on the [saved body of GET](https://github.com/dualeai/hpke-http/blob/main/README.md#change-or-replace-a-key). Both pass: the client has another root. Only the saved body fails: a proxy changes or caches it. Both fail: the server has the wrong record. |
+| `expired_key` | The end date of the record passed. Check the client clock, then sign and install a new record. |
+| `unsupported_key_record` | The record has another version or key type. Check that the endpoint runs version 5. |
+| `network_error` | The POST or its reply failed. The app may have run: read [retry safety](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety) before a new call. |
+| `outer_status` 400 | The server does not say which check failed, and writes no log. Check the PSK and its ID, that the server still accepts the key, and the limits. |
+| `outer_status` 409 | The clock of the client or the server is wrong, or `admit_replay` did not return `True`. |
+| `outer_status` 415 | The POST lost its `Content-Type`, or a proxy added a content coding. |
+| `outer_status` 421 | The host and port of the app URL differ from `expected_authority`, or without it from the `Host` header that reaches the server. Check if a proxy changes `Host`. |
+| `outer_status` 500 | The app sent no valid reply. For example, the reply is over `max_body_len`, has a `Content-Encoding`, or is SSE with a status other than 200. |
+| `outer_status` 503 | A callback or the temporary storage failed, or the wrapper is closed. Log errors in your callbacks: the wrapper does not. |
+| `outer_content_type` | A proxy or another app answered the POST. Check the endpoint path. |
+| `inner_content_encoding` | The app request or reply has a `Content-Encoding`. Send the body without one. |
+| `outer_content_encoding` | Disable HTTP compression in the proxy. |
+| `invalid_configuration` | Pass the text of a key file, not its path. The two server files must belong together. Check the PSK, its ID, and the limits. With a pinned key, a field of the app request that is not valid also gives this code. |
+| `limit_exceeded` | Set compatible limits on both sides. |
+| `state_consumed` | The object is closed or already used, or the reader does not fit the reply. |
+
+The status values are those of the Python server; a proxy can return its own.
 
 ### Limits and payload coding
 
-Set compatible `Limits` on the client and server; they do not agree on limits
-automatically. See the
-[engine defaults and hard maxima](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits)
-for these Python fields:
-
-| Setting | Applies to |
-| --- | --- |
-| `max_request_bytes` | Every request body |
-| `max_body_len` | One-shot requests, finite replies, and each SSE block |
-| `max_header_bytes` | Sum of header name and value bytes |
-| `max_header_count` | Header pairs |
-| `max_target_len` | Authority plus path bytes |
-
-HTTPX and aiohttp use the streamed request limit. Calls that take a whole
-body in memory (the one-shot `Client.protect()` and server readers) check
-both body limits; the smaller applies.
-SSE has no total body cap.
-
-For example, create this value and pass `limits=limits` to both the client
-and `HPKEMiddleware`:
+The client and the server do not agree on limits automatically: give both the same
+`Limits`. The fields have the names of the
+[limit table](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits), which gives the defaults and the hard
+maxima. For example, pass `limits=limits` to the client and to `HPKEMiddleware`:
 
 ```python
 from hpke_http import Limits
@@ -486,29 +443,26 @@ from hpke_http import Limits
 limits = Limits(max_request_bytes=64 * 1024 * 1024, max_body_len=4 * 1024 * 1024)
 ```
 
-Byte limits count data before compression and encryption. The ASGI host stores
-checked upload bytes in memory, then moves them to a temporary file above 256 KiB.
-That threshold does not limit total memory use; one ASGI event can exceed
-64 KiB and use more memory. App form, file, and reply limits still apply.
-Also bound concurrent uploads, time, and temporary disk use.
+HTTPX and aiohttp uploads use `max_request_bytes`. `max_body_len` is for finite replies,
+for each SSE block, and for one-shot requests (`Client.protect()` and
+`Server.preparse()`).
 
-Read the
-[compression limits](https://github.com/dualeai/hpke-http/blob/main/README.md#protection-limits)
-before mixing secrets and attacker-chosen text. The
-[DATA coding rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#data-coding-and-logical-http-checks)
-define record compression separately from HTTP content coding.
+The wrapper keeps checked upload bytes in memory, then moves them to a temporary
+file above 256 KiB. One large ASGI event can use more memory than that. The limits of
+your app for forms, files, and replies still apply.
 
 ### Low-level streamed requests
 
 The HTTPX and aiohttp clients send records on their own. For a custom HTTP
-transport, use the low-level writer. `send_part` writes one outer POST body part,
+transport, use the low-level writer. Send the POST with the content type
+`hpke_http.REQUEST_MEDIA_TYPE`. `send_part` writes one outer POST body part,
 `end_outer_body` closes that body, and `source` supplies byte chunks:
 
 ```python
 from contextlib import closing
-from hpke_http import Client, Method, RequestHead
+from hpke_http import Client, Method, RequestHead, ServerKey
 
-with closing(Client(recipient_public_key, key_id, psk, psk_id)) as client:
+with closing(Client(ServerKey.pinned(server_public_key), psk, psk_id)) as client:
     head = RequestHead(method=Method.POST, authority="api.example.test", path="/upload")
     writer, start = client.begin_stream(head)
     response_right = None
@@ -534,18 +488,25 @@ with closing(Client(recipient_public_key, key_id, psk, psk_id)) as client:
         writer.close()
 ```
 
-Use `response_right` to check one reply, then close it. The
+Pass the complete reply body to `response_right.open_response()`, or use
+`into_opener()` for SSE. Then close it. The
 [protocol terms](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#terms-used-below)
 describe the records and response rights used by this API.
 
 For the server side of a custom transport:
 
-1. Feed the request to `OpenedStreamRequest.feed()` and store the checked DATA parts.
-2. Wait for END and the actual end of the HTTP body, then call `finish_eof()`.
-3. Check the app's host, port, and path before calling it with the stored body
+1. Return `Server.key_record` for GET, as `application/octet-stream`.
+2. For POST, collect bytes until `Server.stream_start_length(data)` returns a length and
+   not `None`. Pass exactly that many bytes to `preparse_stream()`, then call
+   `authenticate()` with the PSK.
+   Reserve the replay ID, then call `admit()`.
+3. Feed the other bytes to `OpenedStreamRequest.feed()` and store the checked DATA parts.
+4. Wait for END and the actual end of the HTTP body, then call `finish_eof()`.
+5. Check the app's host, port, and path before calling it with the stored body
    and `OpenedStreamRequest.head`.
-4. Use the returned `StreamResponseRight` to encrypt one reply. It holds no
-   request body.
+6. Encrypt one reply with `protect_response()` of the returned `StreamResponseRight`,
+   or with `into_sealer()` for SSE. Send it with status 200 and the content type
+   `hpke_http.RESPONSE_MEDIA_TYPE`.
 
 ### Runtime support
 
@@ -553,4 +514,4 @@ The package supports CPython 3.10 through 3.14. Release wheels target Linux
 x86-64 and AArch64 with glibc 2.28 or newer (`manylinux_2_28`), and macOS
 universal2. The [wheel platform tags](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/#manylinux)
 define Linux compatibility. Other Linux and macOS CPython targets need a Rust
-source build. Windows and PyPy are not supported.
+source build, which also needs a C compiler. Windows and PyPy are not supported.
