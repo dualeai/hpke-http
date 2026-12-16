@@ -43,26 +43,21 @@ fn fail(error: engine::Error) -> napi::Error {
 
 /// Bytes that go into memory of JavaScript, as from the WASM module. The type of
 /// napi lends Rust memory: Node frees that late and cannot transfer it.
-pub struct Uint8Array(Vec<u8>);
+/// A getter gives `&[u8]`, so that the bytes are copied once, not twice.
+pub struct Uint8Array<T = Vec<u8>>(T);
 
 #[allow(unsafe_code)]
-impl ToNapiValue for Uint8Array {
+impl<T: AsRef<[u8]>> ToNapiValue for Uint8Array<T> {
     unsafe fn to_napi_value(env: sys::napi_env, value: Self) -> Result<sys::napi_value> {
-        let copy = Uint8ArraySlice::copy_from(&Env::from_raw(env), &value.0)?;
+        let copy = Uint8ArraySlice::copy_from(&Env::from_raw(env), value.0)?;
         // SAFETY: the caller gives the environment of the present call.
         unsafe { ToNapiValue::to_napi_value(env, copy) }
     }
 }
 
-impl From<Vec<u8>> for Uint8Array {
-    fn from(bytes: Vec<u8>) -> Self {
+impl<T> From<T> for Uint8Array<T> {
+    fn from(bytes: T) -> Self {
         Self(bytes)
-    }
-}
-
-impl From<&[u8]> for Uint8Array {
-    fn from(bytes: &[u8]) -> Self {
-        Self(bytes.to_vec())
     }
 }
 
@@ -206,7 +201,7 @@ impl ServerKey {
     }
 
     #[napi(getter, js_name = "key_id")]
-    pub fn key_id(&self) -> Uint8Array {
+    pub fn key_id(&self) -> Uint8Array<&[u8]> {
         self.0.key_id().into()
     }
 
@@ -407,6 +402,10 @@ impl ResponseOpener {
     }
 }
 
+// TODO: A `feed` has a fixed cost of 1.3 to 2.9 microseconds, about 10 times that of WASM. The
+// call itself is 10 % of it. The rest is this class object, its GC finalizer, and 3 more calls to
+// read it (getters, `free`). Return plain values: `#[napi(object)]` or `#[napi(array)]`. This
+// changes the `NativeModule` members of both modules. Source: https://napi.rs/docs/concepts/class
 #[napi]
 #[derive(Default)]
 pub struct FeedResult {
@@ -473,7 +472,7 @@ impl FeedResult {
     }
 
     #[napi(getter)]
-    pub fn block(&self) -> Uint8Array {
+    pub fn block(&self) -> Uint8Array<&[u8]> {
         self.block.as_slice().into()
     }
 
@@ -514,7 +513,7 @@ impl Response {
     }
 
     #[napi(getter)]
-    pub fn body(&self) -> Uint8Array {
+    pub fn body(&self) -> Uint8Array<&[u8]> {
         self.body.as_slice().into()
     }
 
@@ -545,7 +544,7 @@ impl Server {
     }
 
     #[napi(getter, js_name = "key_record")]
-    pub fn key_record(&self) -> Result<Either<Uint8Array, Undefined>> {
+    pub fn key_record(&self) -> Result<Either<Uint8Array<&[u8]>, Undefined>> {
         let record = live(&self.0)?.key_record();
         Ok(optional(record.map(Uint8Array::from)))
     }
@@ -596,7 +595,7 @@ pub struct PreparsedRequest {
 #[napi]
 impl PreparsedRequest {
     #[napi(getter, js_name = "psk_id")]
-    pub fn psk_id(&self) -> Uint8Array {
+    pub fn psk_id(&self) -> Uint8Array<&[u8]> {
         self.psk_id.as_slice().into()
     }
 
@@ -632,7 +631,7 @@ pub struct PreparsedStreamRequest {
 #[napi]
 impl PreparsedStreamRequest {
     #[napi(getter, js_name = "psk_id")]
-    pub fn psk_id(&self) -> Uint8Array {
+    pub fn psk_id(&self) -> Uint8Array<&[u8]> {
         self.psk_id.as_slice().into()
     }
 
@@ -825,7 +824,7 @@ impl RequestFeed {
     }
 
     #[napi(getter)]
-    pub fn block(&self) -> Uint8Array {
+    pub fn block(&self) -> Uint8Array<&[u8]> {
         self.block.as_slice().into()
     }
 

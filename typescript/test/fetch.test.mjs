@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import test from "node:test";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 import {
   Client,
@@ -1584,4 +1584,83 @@ test("a key stops at its end date inside its lease", async (context) => {
     await assert.rejects(source.getKey(new AbortController().signal),
       (error) => error instanceof FetchTransportError && error.code === "expired_key");
   } finally { source.close(); }
+});
+
+test("Browser Fetch buffers a body of one part and of many parts to the same bytes", async () => {
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
+  const body = new Uint8Array(randomBytes(100 * 1024));
+  const received = [];
+  const hpkeFetch = createHpkeFetch({
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    psk: PSK, pskId: PSK_ID,
+    fetch: async (_input, init) => {
+      // A byte envelope, so the adapter sent the body in one POST and not as a stream.
+      const opened = server.preparse(new Uint8Array(init.body)).authenticate(PSK).admit({ accepted: true });
+      received.push(opened.request.body);
+      return new Response(opened.protectResponse({ status: 204 }), { headers: { "content-type": RESPONSE_MEDIA_TYPE } });
+    },
+  });
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "process");
+  try {
+    Object.defineProperty(globalThis, "process", { ...descriptor, get: () => undefined });
+    for (const size of [body.byteLength, 1000]) {
+      let offset = 0;
+      let last;
+      const stream = new ReadableStream({
+        async pull(controller) {
+          if (offset < body.byteLength) {
+            last = body.slice(offset, offset + size);
+            controller.enqueue(last);
+            offset += size;
+            return;
+          }
+          // The caller changes its last part after the adapter read it, so the adapter must keep a copy.
+          await new Promise((resolve) => { setTimeout(resolve, 0); });
+          last.fill(0);
+          controller.close();
+        },
+      });
+      const response = await hpkeFetch("https://api.example.test/items", { method: "POST", body: stream, duplex: "half" });
+      assert.equal(response.status, 204);
+    }
+    // Digests, because assert takes minutes to show the difference of two large arrays.
+    const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+    assert.deepEqual(received.map(digest), [digest(body), digest(body)]);
+  } finally {
+    Object.defineProperty(globalThis, "process", descriptor);
+    hpkeFetch.close();
+    server.close();
+  }
+});
+
+test("Fetch reads small and large records from one outer part", async () => {
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
+  const blocks = [10, 10 * 1024, 100 * 1024, 10].map((size) => new TextEncoder().encode(`data:${"x".repeat(size)}\n\n`));
+  const finite = new Uint8Array(randomBytes(200 * 1024));
+  const hpkeFetch = createHpkeFetch({
+    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    psk: PSK, pskId: PSK_ID, limits: { maxBodyLength: 256 * 1024 },
+    fetch: async (_input, init) => {
+      const opened = server.preparse(new Uint8Array(init.body)).authenticate(PSK).admit({ accepted: true });
+      if (opened.request.path === "/finite") {
+        return new Response(opened.protectResponse({ status: 200, body: finite }), { headers: { "content-type": RESPONSE_MEDIA_TYPE } });
+      }
+      const writer = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
+      const wire = Buffer.concat([writer.start, ...blocks.map((block) => writer.sealSseBlock(block)), writer.finish()]);
+      return new Response(wire, { headers: { "content-type": RESPONSE_MEDIA_TYPE } });
+    },
+  });
+  try {
+    assert.deepEqual(new Uint8Array(await (await hpkeFetch("https://api.example.test/finite")).arrayBuffer()), finite);
+    const parts = [];
+    for await (const part of (await hpkeFetch("https://api.example.test/events")).body) { parts.push(part); }
+    assert.deepEqual(parts, blocks);
+  } finally {
+    hpkeFetch.close();
+    server.close();
+  }
 });

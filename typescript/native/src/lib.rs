@@ -236,7 +236,8 @@ impl WasmClient {
         })
     }
 
-    /// Protect one complete bounded request.
+    /// Protect one complete bounded request. The body is the copy that the glue
+    /// makes in WASM memory, so the request takes it without a second copy.
     ///
     /// # Errors
     ///
@@ -248,7 +249,7 @@ impl WasmClient {
         authority: &str,
         path: &str,
         headers_json: &str,
-        body: &[u8],
+        body: Vec<u8>,
         now_unix_s: f64,
     ) -> Result<WasmProtectedRequest, JsValue> {
         let request = Request {
@@ -256,7 +257,7 @@ impl WasmClient {
             authority: authority.as_bytes().to_vec(),
             path: path.as_bytes().to_vec(),
             headers: parse_headers(headers_json)?,
-            body: body.to_vec(),
+            body,
         };
         let protected = self
             .inner

@@ -10,6 +10,8 @@ export const RESPONSE_MEDIA_TYPE = "message/hpke-http-response";
 
 const DEFAULT_MAX_BODY_LENGTH = 8 * 1024 * 1024;
 const MAX_BUFFER_CHUNK = 64 * 1024;
+// The first cut of a reply record. The browser module copies each cut, also the bytes after the record.
+const FIRST_FEED_CUT = 4 * 1024;
 // The largest key record, equal to MAX_KEY_RECORD_LEN in the Rust engine.
 const MAX_KEY_RECORD = 6671;
 const KEY_MEDIA_TYPE = "application/octet-stream";
@@ -832,6 +834,9 @@ async function inspectBody(
     while (true) {
       const next = await Promise.race([reader.read(), aborted]);
       if (next.done) {
+        // A browser gives a text or byte body as one part, and its copy is already the whole body.
+        const whole = partial === undefined && chunks.length === 1 ? chunks[0] : undefined;
+        if (whole !== undefined) { return { kind: "complete", body: whole }; }
         const bytes = new Uint8Array(length);
         let offset = 0;
         for (const chunk of chunks) {
@@ -943,6 +948,7 @@ class RecordPump {
   readonly #registry: Set<RecordPump>;
   #pending: Uint8Array = new Uint8Array();
   #offset = 0;
+  #cut = FIRST_FEED_CUT;
   #closed = false;
   public finiteResponse: PlaintextResponse | undefined;
   public onAbort: ((reason: unknown) => void) | undefined;
@@ -967,8 +973,10 @@ class RecordPump {
     }
     while (true) {
       if (this.#offset < this.#pending.byteLength) {
-        const end = Math.min(this.#offset + MAX_BUFFER_CHUNK, this.#pending.byteLength);
+        const end = Math.min(this.#offset + this.#cut, this.#pending.byteLength);
         const { consumed, record } = this.#opener.feed(this.#pending.subarray(this.#offset, end));
+        // A record that needs more bytes gets a cut twice as long, up to 64 KiB.
+        this.#cut = record === undefined && this.#offset + consumed === end ? Math.min(this.#cut * 2, MAX_BUFFER_CHUNK) : FIRST_FEED_CUT;
         this.#offset += consumed;
         if (record !== undefined) {
           return record;
