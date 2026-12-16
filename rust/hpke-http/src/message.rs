@@ -1,10 +1,9 @@
-//! Canonical request heads and field pairs used by protocol version 3.
+//! Requests, replies, and their fields, with the checks of hpke-http/4 on them.
 //!
-//! This module implements only the small protocol subset that the engine uses.
-//! It does not depend on a general OHTTP/BHTTP package, accept indeterminate
-//! messages, informational responses, trailers, padding, or non-minimal integer
-//! encodings. Decode limits apply before any field or body allocation. The
-//! request body arrives in checked DATA records.
+//! The form is not Binary HTTP (RFC 9292). A decoder checks each limit before it
+//! copies a field.
+
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::{Error, Limits, Method};
 
@@ -24,6 +23,9 @@ const FORBIDDEN_HEADERS: &[&[u8]] = &[
 ];
 
 /// One canonical end-to-end HTTP field in an ordered field section.
+///
+/// Fields for one connection, such as `host`, `connection`, `te`, and
+/// `transfer-encoding`, are not permitted. A value holds only tab and 0x20 to 0x7e.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HeaderField {
     /// Lower-case HTTP field name. Repeated names preserve their original order.
@@ -63,58 +65,59 @@ pub struct RequestHead {
 
 pub(crate) fn encode_stream_head(head: &RequestHead, limits: Limits) -> Result<Vec<u8>, Error> {
     validate_target(head.method, &head.authority, &head.path, limits)?;
-    validate_payload(&head.headers, &[], limits)?;
-    stream_content_length(&head.headers)?;
-    let fields = encode_fields(&head.headers)?;
+    validate_fields(&head.headers, limits)?;
+    let fields = encode_fields(&head.headers);
     let mut output = Vec::with_capacity(fields.len() + head.authority.len() + head.path.len() + 64);
-    // This private stream head is not an RFC 9292 Binary HTTP message.
-    write_vector(&mut output, head.method.as_bytes())?;
-    write_vector(&mut output, &head.authority)?;
-    write_vector(&mut output, &head.path)?;
-    write_vector(&mut output, &fields)?;
+    write_vector(&mut output, head.method.as_bytes());
+    write_vector(&mut output, &head.authority);
+    write_vector(&mut output, &head.path);
+    write_vector(&mut output, &fields);
     Ok(output)
 }
 
-pub(crate) fn decode_stream_head(input: &[u8], limits: Limits) -> Result<RequestHead, Error> {
-    let mut reader = SliceReader::new(input);
-    let method = Method::from_bytes(reader.read_vector()?)?;
-    let authority = reader.read_vector()?;
-    let path = reader.read_vector()?;
-    validate_target(method, authority, path, limits).map_err(decode_validation_error)?;
-    let headers = decode_fields(reader.read_vector()?, limits).map_err(decode_validation_error)?;
-    if !reader.is_finished() {
+/// Gives the Content-Length too.
+pub(crate) fn decode_stream_head(
+    mut input: &[u8],
+    limits: Limits,
+) -> Result<(RequestHead, Option<u64>), Error> {
+    let method = Method::from_bytes(read_vector(&mut input)?)?;
+    let authority = read_vector(&mut input)?;
+    let path = read_vector(&mut input)?;
+    validate_target(method, authority, path, limits).map_err(decode_error)?;
+    let headers = decode_fields(read_vector(&mut input)?, limits)?;
+    if !input.is_empty() {
         return Err(Error::MalformedEnvelope);
     }
-    stream_content_length(&headers).map_err(decode_validation_error)?;
-    Ok(RequestHead {
+    let length = content_length(&headers).map_err(decode_error)?;
+    let head = RequestHead {
         method,
         authority: authority.to_vec(),
         path: path.to_vec(),
         headers,
-    })
+    };
+    Ok((head, length))
 }
 
-pub(crate) fn stream_content_length(headers: &[HeaderField]) -> Result<Option<u64>, Error> {
-    let mut values = headers
+/// The value of the Content-Length field. A value above 64 bits gives `u64::MAX`, which is above
+/// each limit and each body length.
+pub(crate) fn content_length(headers: &[HeaderField]) -> Result<Option<u64>, Error> {
+    let mut fields = headers
         .iter()
         .filter(|field| field.name == b"content-length");
-    let Some(field) = values.next() else {
+    let Some(field) = fields.next() else {
         return Ok(None);
     };
-    if values.next().is_some()
+    if fields.next().is_some()
         || field.value.is_empty()
         || !field.value.iter().all(u8::is_ascii_digit)
     {
         return Err(Error::InvalidConfiguration);
     }
-    let mut length = 0_u64;
-    for digit in &field.value {
-        length = length
-            .checked_mul(10)
-            .and_then(|value| value.checked_add(u64::from(digit - b'0')))
-            .ok_or(Error::LimitExceeded)?;
-    }
-    Ok(Some(length))
+    Ok(Some(field.value.iter().fold(0, |length: u64, digit| {
+        length
+            .saturating_mul(10)
+            .saturating_add(u64::from(digit - b'0'))
+    })))
 }
 
 /// A complete plaintext response supplied to or returned by the engine.
@@ -128,53 +131,39 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
-pub(crate) fn validate_decoded_response_body(
-    response: &Response,
-    method: Method,
-) -> Result<(), Error> {
-    validate_response_content_length(
-        response.status,
-        &response.headers,
-        response.body.len(),
-        method,
-    )
-    .map_err(decode_validation_error)
-}
-
-const fn decode_validation_error(error: Error) -> Error {
+/// The peer sent a value that a local caller cannot use.
+pub(crate) const fn decode_error(error: Error) -> Error {
     match error {
         Error::InvalidConfiguration => Error::MalformedEnvelope,
         other => other,
     }
 }
 
-pub(crate) fn encode_fields(headers: &[HeaderField]) -> Result<Vec<u8>, Error> {
+pub(crate) fn encode_fields(headers: &[HeaderField]) -> Vec<u8> {
     let mut output = Vec::new();
     for field in headers {
-        write_vector(&mut output, &field.name)?;
-        write_vector(&mut output, &field.value)?;
+        write_vector(&mut output, &field.name);
+        write_vector(&mut output, &field.value);
     }
-    Ok(output)
+    output
 }
 
-pub(crate) fn decode_fields(input: &[u8], limits: Limits) -> Result<Vec<HeaderField>, Error> {
-    let mut reader = SliceReader::new(input);
-    let mut headers: Vec<HeaderField> = Vec::new();
-    let mut header_bytes = 0_usize;
-    while !reader.is_finished() {
+pub(crate) fn decode_fields(mut input: &[u8], limits: Limits) -> Result<Vec<HeaderField>, Error> {
+    let mut headers = Vec::new();
+    let mut header_bytes = 0;
+    while !input.is_empty() {
         if headers.len() >= limits.max_header_count {
             return Err(Error::LimitExceeded);
         }
-        let name = reader.read_vector()?;
-        let value = reader.read_vector()?;
-        header_bytes = header_bytes
-            .checked_add(name.len())
-            .and_then(|length| length.checked_add(value.len()))
-            .ok_or(Error::LimitExceeded)?;
+        let name = read_vector(&mut input)?;
+        let value = read_vector(&mut input)?;
+        header_bytes += name.len() + value.len();
         if header_bytes > limits.max_header_bytes {
             return Err(Error::LimitExceeded);
         }
-        validate_header_parts(name, value)?;
+        if !valid_field(name, value) {
+            return Err(Error::MalformedEnvelope);
+        }
         headers.push(HeaderField {
             name: name.to_vec(),
             value: value.to_vec(),
@@ -185,25 +174,15 @@ pub(crate) fn decode_fields(input: &[u8], limits: Limits) -> Result<Vec<HeaderFi
 
 pub(crate) fn validate_request(request: &Request, limits: Limits) -> Result<(), Error> {
     validate_target(request.method, &request.authority, &request.path, limits)?;
-    validate_payload(&request.headers, &request.body, limits)?;
-    validate_content_length(
-        &request.headers,
-        request.body.len(),
-        ContentLengthRule::Exact,
-    )
-}
-
-pub(crate) fn validate_response_content_length(
-    status: u16,
-    headers: &[HeaderField],
-    body_len: usize,
-    method: Method,
-) -> Result<(), Error> {
-    validate_content_length(
-        headers,
-        body_len,
-        response_content_length_rule(method, status),
-    )
+    let body_len = request.body.len();
+    if body_len > limits.max_body_len {
+        return Err(Error::LimitExceeded);
+    }
+    validate_fields(&request.headers, limits)?;
+    if content_length(&request.headers)?.is_some_and(|length| length != body_len as u64) {
+        return Err(Error::InvalidConfiguration);
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_response_head(
@@ -214,7 +193,7 @@ pub(crate) fn validate_response_head(
     if !(200..=599).contains(&status) {
         return Err(Error::InvalidConfiguration);
     }
-    validate_payload(headers, &[], limits)
+    validate_fields(headers, limits)
 }
 
 fn validate_target(
@@ -223,11 +202,7 @@ fn validate_target(
     path: &[u8],
     limits: Limits,
 ) -> Result<(), Error> {
-    let target_len = authority
-        .len()
-        .checked_add(path.len())
-        .ok_or(Error::LimitExceeded)?;
-    if target_len > limits.max_target_len {
+    if authority.len() + path.len() > limits.max_target_len {
         return Err(Error::LimitExceeded);
     }
     if !valid_authority(authority) || !valid_request_target(method, path) {
@@ -237,130 +212,62 @@ fn validate_target(
 }
 
 fn valid_authority(authority: &[u8]) -> bool {
-    if authority.is_empty() || !authority.iter().all(u8::is_ascii_graphic) {
+    let Ok(authority) = std::str::from_utf8(authority) else {
         return false;
-    }
-    if authority[0] == b'[' {
-        return valid_ip_literal_authority(authority);
-    }
-
-    let (host, port) = authority
-        .iter()
-        .rposition(|byte| *byte == b':')
-        .map_or((authority, None), |separator| {
-            (&authority[..separator], Some(&authority[separator + 1..]))
+    };
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split_once(']').is_some_and(|(address, port)| {
+            (port.is_empty() || port.strip_prefix(':').is_some_and(valid_port))
+                && (address.parse::<Ipv6Addr>().is_ok() || valid_ipv_future(address))
         });
-    if host.contains(&b':') || !valid_reg_name(host) || !port.is_none_or(valid_port) {
-        return false;
     }
-    let numeric_ipv4_candidate = host.split(|byte| *byte == b'.').count() == 4
+    let (host, port) = authority.rsplit_once(':').unwrap_or((authority, "0"));
+    let looks_like_ipv4 = host.split('.').count() == 4
         && host
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || *byte == b'.');
-    !numeric_ipv4_candidate
-        || std::str::from_utf8(host)
-            .ok()
-            .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok())
-            .is_some()
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.');
+    valid_reg_name(host)
+        && valid_port(port)
+        && (!looks_like_ipv4 || host.parse::<Ipv4Addr>().is_ok())
 }
 
-fn valid_ip_literal_authority(authority: &[u8]) -> bool {
-    let Some(close) = authority.iter().position(|byte| *byte == b']') else {
-        return false;
-    };
-    let literal = &authority[1..close];
-    let suffix = &authority[close + 1..];
-    let valid_suffix = suffix.is_empty() || suffix.strip_prefix(b":").is_some_and(valid_port);
-    if literal.is_empty() || !valid_suffix {
-        return false;
-    }
-    let Ok(value) = std::str::from_utf8(literal) else {
-        return false;
-    };
-    value.parse::<std::net::Ipv6Addr>().is_ok() || valid_ipv_future(literal)
+fn valid_ipv_future(value: &str) -> bool {
+    value
+        .strip_prefix(['v', 'V'])
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(version, address)| {
+            !version.is_empty()
+                && version.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && !address.is_empty()
+                && address.bytes().all(|byte| is_host(byte) || byte == b':')
+        })
 }
 
-fn valid_ipv_future(value: &[u8]) -> bool {
-    let Some(version_and_address) = value
-        .strip_prefix(b"v")
-        .or_else(|| value.strip_prefix(b"V"))
-    else {
-        return false;
-    };
-    let Some(separator) = version_and_address.iter().position(|byte| *byte == b'.') else {
-        return false;
-    };
-    let version = &version_and_address[..separator];
-    let address = &version_and_address[separator + 1..];
-    !version.is_empty()
-        && version.iter().all(u8::is_ascii_hexdigit)
-        && !address.is_empty()
-        && address
-            .iter()
-            .copied()
-            .all(|byte| is_unreserved(byte) || is_sub_delim(byte) || byte == b':')
+fn valid_reg_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| is_host(byte) || byte == b'%')
+        && valid_percent_encoding(value.as_bytes())
 }
 
-fn valid_reg_name(value: &[u8]) -> bool {
-    if value.is_empty() {
-        return false;
-    }
-    let mut position = 0;
-    while position < value.len() {
-        let byte = value[position];
-        if is_unreserved(byte) || is_sub_delim(byte) {
-            position += 1;
-        } else if byte == b'%'
-            && value
-                .get(position + 1..position + 3)
-                .is_some_and(|encoded| encoded.iter().all(u8::is_ascii_hexdigit))
-        {
-            position += 3;
-        } else {
-            return false;
-        }
-    }
-    true
+fn valid_port(value: &str) -> bool {
+    value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u16>().is_ok()
 }
 
-fn valid_port(value: &[u8]) -> bool {
-    if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-        return false;
-    }
-    let significant = value
-        .iter()
-        .position(|byte| *byte != b'0')
-        .map_or(&[][..], |position| &value[position..]);
-    significant.is_empty()
-        || (significant.len() <= 5
-            && std::str::from_utf8(significant)
-                .ok()
-                .and_then(|port| port.parse::<u16>().ok())
-                .is_some())
+/// The unreserved characters and sub-delims of RFC 3986.
+fn is_host(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&byte)
 }
 
-const fn is_unreserved(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
-}
-
-const fn is_sub_delim(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
-    )
-}
-
-fn validate_payload(headers: &[HeaderField], body: &[u8], limits: Limits) -> Result<(), Error> {
-    if headers.len() > limits.max_header_count || body.len() > limits.max_body_len {
+fn validate_fields(headers: &[HeaderField], limits: Limits) -> Result<(), Error> {
+    if headers.len() > limits.max_header_count {
         return Err(Error::LimitExceeded);
     }
-    let mut header_bytes = 0_usize;
+    let mut header_bytes = 0;
     for field in headers {
-        validate_header_parts(&field.name, &field.value)?;
-        header_bytes = header_bytes
-            .checked_add(field.name.len())
-            .and_then(|length| length.checked_add(field.value.len()))
-            .ok_or(Error::LimitExceeded)?;
+        if !valid_field(&field.name, &field.value) {
+            return Err(Error::InvalidConfiguration);
+        }
+        header_bytes += field.name.len() + field.value.len();
     }
     if header_bytes > limits.max_header_bytes {
         return Err(Error::LimitExceeded);
@@ -368,255 +275,99 @@ fn validate_payload(headers: &[HeaderField], body: &[u8], limits: Limits) -> Res
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum ContentLengthRule {
-    Exact,
-    Metadata,
-    Forbidden,
+fn valid_field(name: &[u8], value: &[u8]) -> bool {
+    !name.is_empty()
+        && name.iter().copied().all(is_lower_tchar)
+        && !FORBIDDEN_HEADERS.contains(&name)
+        && value.iter().all(|byte| matches!(byte, b'\t' | b' '..=b'~'))
+        && !matches!(value, [b' ' | b'\t', ..] | [.., b' ' | b'\t'])
 }
 
-fn response_content_length_rule(method: Method, status: u16) -> ContentLengthRule {
-    if status == 204 {
-        ContentLengthRule::Forbidden
-    } else if method == Method::Head || status == 304 {
-        ContentLengthRule::Metadata
-    } else {
-        ContentLengthRule::Exact
-    }
-}
-
-fn validate_content_length(
-    headers: &[HeaderField],
-    body_len: usize,
-    rule: ContentLengthRule,
-) -> Result<(), Error> {
-    let mut values = headers
-        .iter()
-        .filter(|field| field.name == b"content-length")
-        .map(|field| field.value.as_slice());
-    let Some(value) = values.next() else {
-        return Ok(());
-    };
-    if values.next().is_some() || value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-        return Err(Error::InvalidConfiguration);
-    }
-    match rule {
-        ContentLengthRule::Forbidden => Err(Error::InvalidConfiguration),
-        ContentLengthRule::Metadata => Ok(()),
-        ContentLengthRule::Exact => {
-            let significant = value
-                .iter()
-                .position(|byte| *byte != b'0')
-                .map_or(&[][..], |position| &value[position..]);
-            let expected = body_len.to_string();
-            let matches = if significant.is_empty() {
-                body_len == 0
-            } else {
-                significant == expected.as_bytes()
-            };
-            if matches {
-                Ok(())
-            } else {
-                Err(Error::InvalidConfiguration)
-            }
-        }
-    }
-}
-
-fn validate_header_parts(name: &[u8], value: &[u8]) -> Result<(), Error> {
-    if name.is_empty()
-        || !name.iter().copied().all(is_lower_tchar)
-        || FORBIDDEN_HEADERS.contains(&name)
-        || !value
-            .iter()
-            .all(|byte| *byte == b'\t' || (b' '..=b'~').contains(byte))
-        || value.first().is_some_and(|byte| is_ows(*byte))
-        || value.last().is_some_and(|byte| is_ows(*byte))
-    {
-        return Err(Error::InvalidConfiguration);
-    }
-    Ok(())
+fn is_lower_tchar(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
 fn valid_request_target(method: Method, path: &[u8]) -> bool {
     if path == b"*" {
         return method == Method::Options;
     }
-    if !path.starts_with(b"/")
-        || path.contains(&b'#')
-        || path.contains(&b'\\')
-        || !path.iter().all(u8::is_ascii_graphic)
-        || !valid_percent_encoding(path)
-    {
-        return false;
-    }
     let path_only = path.split(|byte| *byte == b'?').next().unwrap_or_default();
-    let Some(decoded_path) = decode_path(path_only) else {
-        return false;
-    };
-    std::str::from_utf8(&decoded_path).is_ok()
-        && !decoded_path
+    path.starts_with(b"/")
+        && path
             .iter()
-            .any(|byte| byte.is_ascii_control() || *byte == b'\\')
-        && !decoded_path.split(|byte| *byte == b'/').any(is_dot_segment)
+            .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'#' | b'\\'))
+        && valid_percent_encoding(&path[path_only.len()..])
+        && decode_path(path_only).is_some_and(|decoded| {
+            std::str::from_utf8(&decoded).is_ok()
+                && !decoded
+                    .iter()
+                    .any(|byte| byte.is_ascii_control() || *byte == b'\\')
+                && !decoded
+                    .split(|byte| *byte == b'/')
+                    .any(|segment| segment == b"." || segment == b"..")
+        })
 }
 
+/// Two hexadecimal digits must follow each `%`.
+fn valid_percent_encoding(value: &[u8]) -> bool {
+    value.split(|byte| *byte == b'%').skip(1).all(|part| {
+        part.first_chunk::<2>()
+            .is_some_and(|code| code.iter().all(u8::is_ascii_hexdigit))
+    })
+}
+
+/// Gives `None` for a bad escape, and for `%2F`, because the app would see one more segment.
 fn decode_path(path: &[u8]) -> Option<Vec<u8>> {
+    let digit = |byte: Option<&u8>| char::from(*byte?).to_digit(16);
     let mut decoded = Vec::with_capacity(path.len());
-    let mut position = 0;
-    while position < path.len() {
-        if path[position] == b'%' {
-            let high = hex_value(*path.get(position + 1)?)?;
-            let low = hex_value(*path.get(position + 2)?)?;
-            let byte = high.checked_mul(16)?.checked_add(low)?;
-            if byte == b'/' {
-                return None;
-            }
-            decoded.push(byte);
-            position += 3;
+    let mut bytes = path.iter();
+    while let Some(&byte) = bytes.next() {
+        if byte == b'%' {
+            let code = digit(bytes.next())? * 16 + digit(bytes.next())?;
+            decoded.push(u8::try_from(code).ok().filter(|byte| *byte != b'/')?);
         } else {
-            decoded.push(path[position]);
-            position += 1;
+            decoded.push(byte);
         }
     }
     Some(decoded)
 }
 
-const fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn valid_percent_encoding(value: &[u8]) -> bool {
-    let mut position = 0;
-    while position < value.len() {
-        if value[position] == b'%' {
-            let Some(encoded) = value.get(position + 1..position + 3) else {
-                return false;
-            };
-            if !encoded.iter().all(u8::is_ascii_hexdigit) {
-                return false;
-            }
-            position += 3;
-        } else {
-            position += 1;
-        }
-    }
-    true
-}
-
-fn is_dot_segment(segment: &[u8]) -> bool {
-    segment == b"." || segment == b".."
-}
-
-const fn is_ows(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t')
-}
-
-const fn is_lower_tchar(byte: u8) -> bool {
-    byte.is_ascii_lowercase()
-        || byte.is_ascii_digit()
-        || matches!(
-            byte,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-fn write_vector(output: &mut Vec<u8>, value: &[u8]) -> Result<(), Error> {
-    let length = u64::try_from(value.len()).map_err(|_| Error::LimitExceeded)?;
-    write_varint(output, length)?;
+fn write_vector(output: &mut Vec<u8>, value: &[u8]) {
+    write_varint(output, value.len() as u64);
     output.extend_from_slice(value);
-    Ok(())
 }
 
-fn write_varint(output: &mut Vec<u8>, value: u64) -> Result<(), Error> {
-    match value {
-        0..=0x3f => output.push(u8::try_from(value).map_err(|_| Error::LimitExceeded)?),
-        0x40..=0x3fff => {
-            let encoded = u16::try_from(value).map_err(|_| Error::LimitExceeded)? | 0x4000;
-            output.extend_from_slice(&encoded.to_be_bytes());
-        }
-        0x4000..=0x3fff_ffff => {
-            let encoded = u32::try_from(value).map_err(|_| Error::LimitExceeded)? | 0x8000_0000;
-            output.extend_from_slice(&encoded.to_be_bytes());
-        }
-        0x4000_0000..=0x3fff_ffff_ffff_ffff => {
-            output.extend_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes());
-        }
-        _ => return Err(Error::LimitExceeded),
-    }
-    Ok(())
+/// Write the shortest form of RFC 9000, section 16. The first two bits give the size.
+fn write_varint(output: &mut Vec<u8>, value: u64) {
+    let size = varint_length(value);
+    let coded = value | (u64::from(size.trailing_zeros()) << (8 * size - 2));
+    output.extend_from_slice(&coded.to_be_bytes()[8 - size..]);
 }
 
-struct SliceReader<'a> {
-    input: &'a [u8],
-    position: usize,
+fn read_varint(input: &mut &[u8]) -> Result<u64, Error> {
+    let first = *input.first().ok_or(Error::MalformedEnvelope)?;
+    let (coded, rest) = input
+        .split_at_checked(1 << (first >> 6))
+        .ok_or(Error::MalformedEnvelope)?;
+    let value = coded[1..]
+        .iter()
+        .fold(u64::from(first & 0x3f), |value, byte| {
+            (value << 8) | u64::from(*byte)
+        });
+    if varint_length(value) != coded.len() {
+        return Err(Error::MalformedEnvelope);
+    }
+    *input = rest;
+    Ok(value)
 }
 
-impl<'a> SliceReader<'a> {
-    const fn new(input: &'a [u8]) -> Self {
-        Self { input, position: 0 }
-    }
-
-    fn read_varint(&mut self) -> Result<u64, Error> {
-        let first = *self
-            .input
-            .get(self.position)
-            .ok_or(Error::MalformedEnvelope)?;
-        let length = 1_usize << (first >> 6);
-        let end = self
-            .position
-            .checked_add(length)
-            .ok_or(Error::MalformedEnvelope)?;
-        let encoded = self
-            .input
-            .get(self.position..end)
-            .ok_or(Error::MalformedEnvelope)?;
-        let mut value = u64::from(first & 0x3f);
-        for byte in &encoded[1..] {
-            value = (value << 8) | u64::from(*byte);
-        }
-        if varint_length(value) != length {
-            return Err(Error::MalformedEnvelope);
-        }
-        self.position = end;
-        Ok(value)
-    }
-
-    fn read_vector(&mut self) -> Result<&'a [u8], Error> {
-        let length = usize::try_from(self.read_varint()?).map_err(|_| Error::MalformedEnvelope)?;
-        let end = self
-            .position
-            .checked_add(length)
-            .ok_or(Error::MalformedEnvelope)?;
-        let value = self
-            .input
-            .get(self.position..end)
-            .ok_or(Error::MalformedEnvelope)?;
-        self.position = end;
-        Ok(value)
-    }
-
-    const fn is_finished(&self) -> bool {
-        self.position == self.input.len()
-    }
+fn read_vector<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+    let length = usize::try_from(read_varint(input)?).map_err(|_| Error::MalformedEnvelope)?;
+    let (value, rest) = input
+        .split_at_checked(length)
+        .ok_or(Error::MalformedEnvelope)?;
+    *input = rest;
+    Ok(value)
 }
 
 const fn varint_length(value: u64) -> usize {
@@ -630,21 +381,33 @@ const fn varint_length(value: u64) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{SliceReader, decode_fields, decode_stream_head, encode_stream_head, write_varint};
-    use crate::{Error, HeaderField, Limits, Method, RequestHead};
+    use super::{decode_stream_head, read_varint, write_varint};
+    use crate::{Error, Limits};
 
     #[test]
-    fn field_decoder_stops_at_the_configured_count() {
-        let limits = Limits {
-            max_header_count: 2,
+    fn decoder_applies_its_own_limits() {
+        let exact = Limits {
+            max_header_count: 3,
+            max_header_bytes: 4,
+            max_target_len: 5,
             ..Limits::default()
         };
-        let encoded = [1, b'a', 0, 1, b'b', 0, 1, b'c', 0];
-        assert_eq!(decode_fields(&encoded, limits), Err(Error::LimitExceeded));
+        let mut small = [exact; 3];
+        small[0].max_header_count -= 1;
+        small[1].max_header_bytes -= 1;
+        small[2].max_target_len -= 1;
+        let head = b"\x04POST\x04a.io\x01/\x0a\x01a\0\x01b\0\x01c\x01x";
+        assert!(decode_stream_head(head, exact).is_ok());
+        for limits in small {
+            assert_eq!(
+                decode_stream_head(head, limits).err(),
+                Some(Error::LimitExceeded)
+            );
+        }
     }
 
     #[test]
-    fn varint_round_trips_boundaries_and_rejects_non_minimal_values() -> Result<(), Error> {
+    fn varint_round_trips_boundaries_and_rejects_non_minimal_values() {
         let cases: &[(u64, &[u8])] = &[
             (0, &[0x00]),
             (63, &[0x3f]),
@@ -659,60 +422,55 @@ mod tests {
         ];
         for (value, expected) in cases {
             let mut encoded = Vec::new();
-            write_varint(&mut encoded, *value)?;
+            write_varint(&mut encoded, *value);
             assert_eq!(&encoded, expected);
-            let mut reader = SliceReader::new(expected);
-            assert_eq!(reader.read_varint()?, *value);
-            assert!(reader.is_finished());
+            let mut input = *expected;
+            assert_eq!(read_varint(&mut input), Ok(*value));
+            assert!(input.is_empty());
         }
-        let mut non_minimal = SliceReader::new(&[0x40, 0x01]);
-        assert_eq!(non_minimal.read_varint(), Err(Error::MalformedEnvelope));
-        Ok(())
+        let non_minimal = read_varint(&mut &[0x40, 0x01][..]);
+        assert_eq!(non_minimal, Err(Error::MalformedEnvelope));
     }
 
+    /// A client with a valid credential can seal any bytes, so the decoder checks all of them.
     #[test]
-    fn stream_head_decoder_rechecks_authenticated_content_length() -> Result<(), Error> {
-        let request = RequestHead {
-            method: Method::Post,
-            authority: b"api.example.test".to_vec(),
-            path: b"/items".to_vec(),
-            headers: vec![HeaderField {
-                name: b"content-length".to_vec(),
-                value: b"4".to_vec(),
-            }],
-        };
-        let mut encoded = encode_stream_head(&request, Limits::default())?;
-        let name_offset = encoded
-            .windows(b"content-length".len())
-            .position(|window| window == b"content-length")
-            .ok_or(Error::MalformedEnvelope)?;
-        let value_offset = name_offset + b"content-length".len() + 1;
-        encoded[value_offset] = b'x';
-        assert_eq!(
-            decode_stream_head(&encoded, Limits::default()).err(),
-            Some(Error::MalformedEnvelope)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn stream_head_decoder_rechecks_authenticated_authority_syntax() -> Result<(), Error> {
-        let request = RequestHead {
-            method: Method::Get,
-            authority: b"api.example".to_vec(),
-            path: b"/items".to_vec(),
-            headers: Vec::new(),
-        };
-        let mut encoded = encode_stream_head(&request, Limits::default())?;
-        let authority_offset = encoded
-            .windows(b"api.example".len())
-            .position(|window| window == b"api.example")
-            .ok_or(Error::MalformedEnvelope)?;
-        encoded[authority_offset] = b'[';
-        assert_eq!(
-            decode_stream_head(&encoded, Limits::default()).err(),
-            Some(Error::MalformedEnvelope)
-        );
-        Ok(())
+    fn stream_head_decoder_refuses_bad_clear_bytes() {
+        const METHOD: &[u8] = b"\x04POST";
+        const AUTHORITY: &[u8] = b"\x10api.example.test";
+        const PATH: &[u8] = b"\x06/items";
+        let decode = |parts: [&[u8]; 4]| decode_stream_head(&parts.concat(), Limits::default());
+        assert!(decode([METHOD, AUTHORITY, PATH, b"\0"]).is_ok());
+        for (name, parts) in [
+            (
+                "a length in two bytes",
+                [b"\x40\x04POST", AUTHORITY, PATH, b"\0"],
+            ),
+            (
+                "a path with two dots",
+                [METHOD, AUTHORITY, b"\x07/a/../b", b"\0"],
+            ),
+            (
+                "a field name with a capital",
+                [METHOD, AUTHORITY, PATH, b"\x07\x04Host\x01x"],
+            ),
+            (
+                "a field name with no value",
+                [METHOD, AUTHORITY, PATH, b"\x02\x01x"],
+            ),
+            (
+                "an authority with one bracket",
+                [METHOD, b"\x05[a.io", PATH, b"\0"],
+            ),
+            (
+                "a Content-Length that is not a number",
+                [METHOD, AUTHORITY, PATH, b"\x11\x0econtent-length\x01x"],
+            ),
+        ] {
+            assert_eq!(
+                decode(parts).err(),
+                Some(Error::MalformedEnvelope),
+                "{name}"
+            );
+        }
     }
 }

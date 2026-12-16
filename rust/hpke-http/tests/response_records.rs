@@ -2,7 +2,7 @@
 
 use hpke_http::{
     Client, Error, HeaderField, Limits, Method, Request, Response, ResponseMode, ResponseRecord,
-    Server, generate_key_pair,
+    Server, ServerKey, generate_key_pair,
 };
 
 const KEY_ID: &[u8] = b"response-record-test";
@@ -10,16 +10,14 @@ const PSK_ID: &[u8] = b"tenant";
 const PSK: &[u8] = &[0x73; 32];
 
 fn pair() -> Result<(hpke_http::ResponseToken, hpke_http::ResponseCapability), Error> {
-    let keys = generate_key_pair()?;
-    let (private, public) = keys.into_parts();
+    let (private, public) = generate_key_pair(KEY_ID)?.into_parts();
     let client = Client::new(
-        &public,
-        KEY_ID.to_vec(),
+        ServerKey::pinned(&public)?,
         PSK.to_vec(),
         PSK_ID.to_vec(),
         Limits::default(),
     )?;
-    let server = Server::new(&private, KEY_ID.to_vec(), Limits::default())?;
+    let server = Server::new(&private, &public, Limits::default())?;
     let request = Request {
         method: Method::Get,
         authority: b"api.example.test".to_vec(),
@@ -345,5 +343,40 @@ fn later_bad_record_cannot_revoke_earlier_block() -> Result<(), Error> {
     }
     assert!(failed);
     assert!(opener.feed(b"").is_err());
+    Ok(())
+}
+
+/// The record number has eight bytes. More than 256 records use the second one.
+#[test]
+fn a_long_reply_keeps_its_order() -> Result<(), Error> {
+    let (token, capability) = pair()?;
+    let headers = vec![HeaderField {
+        name: b"content-type".to_vec(),
+        value: b"text/event-stream".to_vec(),
+    }];
+    let (mut writer, start) = capability.into_sealer(200, headers)?;
+    let mut reader = token.into_opener();
+    reader.feed(&start)?;
+    let mut frames = Vec::new();
+    for number in 0..600 {
+        let block = format!("data: {number}\n\n").into_bytes();
+        let frame = writer.seal_sse_block(&block)?;
+        assert_eq!(
+            reader.feed(&frame)?,
+            (frame.len(), Some(ResponseRecord::SseData(block)))
+        );
+        frames.push(frame);
+    }
+    // Record 1 is not valid as record 257 or 601.
+    assert!(
+        frames
+            .iter()
+            .enumerate()
+            .all(|(at, frame)| !frames[..at].contains(frame))
+    );
+    assert_eq!(
+        reader.feed(&frames[0]).err(),
+        Some(Error::AuthenticationFailed)
+    );
     Ok(())
 }

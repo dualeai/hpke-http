@@ -1,19 +1,29 @@
 //! Encrypt HTTP requests and check protected replies with HPKE.
 //!
-//! This crate implements `PROTOCOL_ID` hpke-http/3. The
-//! [central protocol specification](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md)
-//! gives the exact request, response, and HHKD v2 bytes; cryptographic inputs;
-//! limits; checks; and client and server steps. It links the frozen wire vectors.
-//! Package versions and `BINDING_ABI_VERSION` do not change the wire version.
+//! This crate is the engine and does no network I/O. You supply the HTTPS
+//! transport, the lookup of the pre-shared key (PSK), and a store for replay IDs.
+//! The [protocol specification](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md)
+//! gives the exact bytes, the checks, and the
+//! [HTTP fields](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#https-binding).
+//! A server must also follow the
+//! [server duties](https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties).
 //!
-//! Supply your own HTTPS transport and pre-shared key (PSK) lookup. The crate
-//! does no network I/O. Share atomic replay decisions across all workers that
-//! accept the same credentials.
-//! Treat the public PSK ID as untrusted until START authentication passes.
-//! Before calling the app, the host checks the full request, END, the actual
-//! end of the HTTP body (EOF), and the allowed app host, port, and path.
-//! An admitted request gives one response right: an object that can encrypt
-//! one reply.
+//! A protected message has three kinds of records: START holds the method or the
+//! status, and the headers; DATA holds the body; END is the last one. The PSK ID is
+//! public and untrusted until START passes its checks. An admitted request gives one
+//! **response right**: an object that can encrypt one reply.
+//!
+//! # Keys
+//!
+//! Requests use HPKE with MLKEM1024-P384, HKDF-SHA384 and AES-256-GCM. A server
+//! key comes to the client in a key record that a root key signed with
+//! `id-MLDSA87-ECDSA-P384-SHA512` (RFC 10073). [`ServerKey::from_record`] checks
+//! it against the [`TrustedRoots`] in the client. With no key GET, use
+//! [`ServerKey::pinned`]. All key files are PEM text. An operator makes them with
+//! [`generate_key_pair`] and the [`signing`] module, or with the command
+//! `python -m hpke_http.keys`.
+//!
+//! # Body source
 //!
 //! Choose the API for your body source:
 //!
@@ -27,29 +37,28 @@
 //! as it arrives. For a finite reply (any other response), it returns the complete
 //! reply only after EOF.
 //!
+//! In a browser build the standard clock does not work. Use the calls that end
+//! with `_at` and give the time.
+//!
 //! # Complete transaction
 //!
-//! The host must make a shared atomic replay decision before it admits a
-//! request. This example passes complete request and response bytes directly,
-//! in place of HTTP bodies, to show the API sequence.
-//! The fixed PSK and `decision(true)` are example data. In a service, use a PSK
-//! with at least 32 bytes of entropy and the real shared replay-store result.
-//! A new client call has a new replay ID. Follow the
-//! [retry rules](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety)
-//! before repeating an operation after a lost reply.
+//! This example passes the bytes directly, in place of HTTP bodies. The fixed PSK
+//! and `decision(true)` are example data: use a PSK with at least 32 bytes of
+//! entropy, and the answer of your replay store. After a lost reply, follow the
+//! [retry rules](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety).
 //!
 //! ```
-//! use hpke_http::{Client, Limits, Method, Request, Response, Server, generate_key_pair};
+//! use hpke_http::{
+//!     Client, Limits, Method, Request, Response, Server, ServerKey, generate_key_pair,
+//! };
 //!
 //! fn main() -> Result<(), hpke_http::Error> {
-//!     let keys = generate_key_pair()?;
-//!     let (private_key, public_key) = keys.into_parts();
+//!     let (private_key, public_key) = generate_key_pair(b"key-1")?.into_parts();
 //!     let psk = b"example pre-shared key with 32 bytes!!";
 //!     let client = Client::new(
-//!         &public_key, b"key-1".to_vec(), psk.to_vec(), b"tenant-1".to_vec(),
-//!         Limits::default(),
+//!         ServerKey::pinned(&public_key)?, psk.to_vec(), b"tenant-1".to_vec(), Limits::default(),
 //!     )?;
-//!     let server = Server::new(&private_key, b"key-1".to_vec(), Limits::default())?;
+//!     let server = Server::new(&private_key, &public_key, Limits::default())?;
 //!     let request = Request {
 //!         method: Method::Post,
 //!         authority: b"api.example.test".to_vec(),
@@ -85,8 +94,8 @@
 //!
 //! ```
 //! use hpke_http::{
-//!     Client, Error, Limits, Method, RequestHead, Server, StreamRequestOpener,
-//!     StreamRequestRecord, generate_key_pair,
+//!     Client, Error, Limits, Method, RequestHead, Server, ServerKey,
+//!     StreamRequestOpener, StreamRequestRecord, generate_key_pair,
 //! };
 //!
 //! fn feed(reader: &mut StreamRequestOpener, bytes: &[u8], body: &mut Vec<u8>) -> Result<(), Error> {
@@ -102,11 +111,11 @@
 //! }
 //!
 //! fn main() -> Result<(), Error> {
-//!     let keys = generate_key_pair()?;
-//!     let (private_key, public_key) = keys.into_parts();
+//!     let (private_key, public_key) = generate_key_pair(b"key-1")?.into_parts();
 //!     let psk = b"example pre-shared key with 32 bytes!!";
-//!     let client = Client::new(&public_key, b"key-1".to_vec(), psk.to_vec(), b"tenant-1".to_vec(), Limits::default())?;
-//!     let server = Server::new(&private_key, b"key-1".to_vec(), Limits::default())?;
+//!     let key = ServerKey::pinned(&public_key)?;
+//!     let client = Client::new(key, psk.to_vec(), b"tenant-1".to_vec(), Limits::default())?;
+//!     let server = Server::new(&private_key, &public_key, Limits::default())?;
 //!     let head = RequestHead {
 //!         method: Method::Post,
 //!         authority: b"api.example.test".to_vec(),
@@ -137,28 +146,46 @@
 //! }
 //! ```
 //!
+//! # AWS-LC
+//!
+//! Except for browsers, the build needs a C compiler.
+//!
+//! Do not build a client with the `fips` feature of `aws-lc-rs`. Cargo joins
+//! the features of all crates, so another crate can set it. The FIPS module of
+//! `aws-lc-fips-sys` refuses ML-DSA with a context, so [`ServerKey::from_record`]
+//! refuses each key record, and `signing` cannot sign one. [`ServerKey::pinned`]
+//! is not affected.
 #![forbid(unsafe_code)]
 
 mod codec;
 mod compression;
+#[cfg(test)]
+mod corpus_tests;
+mod crypto;
 mod engine;
-mod entropy;
 mod error;
+mod hpke;
+mod keys;
 mod limits;
 mod message;
 mod method;
+mod pem;
+mod record;
 mod response;
+mod signature;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod signing;
 mod sse;
 
 pub use engine::{
-    AuthenticatedRequest, AuthenticatedStreamRequest, Client, CredentialRequest, KeyPair,
-    OpenedRequest, OpenedStreamRequest, PreparsedRequest, PreparsedStreamRequest, ProtectedRequest,
+    AuthenticatedRequest, AuthenticatedStreamRequest, Client, CredentialRequest, OpenedRequest,
+    OpenedStreamRequest, PreparsedRequest, PreparsedStreamRequest, ProtectedRequest,
     ReplayDecision, ReplayRequest, ReplayToken, ResponseCapability, ResponseToken, STREAM_DATA_LEN,
     Server, StartToken, StreamReplayToken, StreamRequestOpener, StreamRequestRecord,
-    StreamRequestSealer, StreamStartToken, generate_key_pair, generate_key_pair_with_entropy,
+    StreamRequestSealer, StreamStartToken,
 };
-pub use entropy::{EntropySource, SystemEntropy};
 pub use error::Error;
+pub use keys::{KeyPair, MAX_KEY_RECORD_LEN, ServerKey, TrustedRoots, generate_key_pair};
 pub use limits::{
     HARD_MAX_BODY_LEN, HARD_MAX_HEADER_BYTES, HARD_MAX_HEADER_COUNT, HARD_MAX_ID_LEN,
     HARD_MAX_REQUEST_BYTES, HARD_MAX_TARGET_LEN, Limits,
@@ -169,10 +196,10 @@ pub use response::{ResponseHead, ResponseMode, ResponseOpener, ResponseRecord, R
 pub use sse::SseSplitter;
 
 /// Language-neutral protocol identifier.
-pub const PROTOCOL_ID: &str = "hpke-http/3";
+pub const PROTOCOL_ID: &str = "hpke-http/4";
 /// Boundary ABI version used by the first-party bindings.
-pub const BINDING_ABI_VERSION: u32 = 8;
-/// Time for which a newly created request can be accepted (five minutes).
+pub const BINDING_ABI_VERSION: u32 = 9;
+/// Life of a request in seconds (five minutes). The server adds [`CLOCK_SKEW_SECS`] to it.
 pub const REQUEST_LIFETIME_SECS: u64 = 300;
 /// Maximum accepted client/server clock difference (30 seconds).
 pub const CLOCK_SKEW_SECS: u64 = 30;

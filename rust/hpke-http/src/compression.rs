@@ -14,7 +14,7 @@ pub(crate) const RAW: u8 = 0;
 /// Zstd DATA bytes.
 pub(crate) const ZSTD: u8 = 1;
 
-/// Compress only when the coded record is shorter than its clear data.
+/// Compress a body of at least 64 bytes, and use the result only if it is shorter.
 pub(crate) fn encode(body: &[u8]) -> (u8, Cow<'_, [u8]>) {
     if body.len() < 64 {
         return (RAW, Cow::Borrowed(body));
@@ -30,23 +30,14 @@ pub(crate) fn encode(body: &[u8]) -> (u8, Cow<'_, [u8]>) {
 /// Decode one bounded record. The caller checks the total clear-body limit.
 pub(crate) fn decode(kind: u8, body: &[u8], max_clear: usize) -> Result<Vec<u8>, Error> {
     match kind {
-        RAW => {
-            if body.is_empty() || body.len() > max_clear {
-                return Err(if body.is_empty() {
-                    Error::MalformedEnvelope
-                } else {
-                    Error::LimitExceeded
-                });
-            }
-            Ok(body.to_vec())
-        }
+        _ if body.is_empty() => Err(Error::MalformedEnvelope),
+        RAW if body.len() > max_clear => Err(Error::LimitExceeded),
+        RAW => Ok(body.to_vec()),
         ZSTD => {
-            if body.is_empty() {
-                return Err(Error::MalformedEnvelope);
-            }
             let mut decoder =
                 StreamingDecoder::new_with_max_window_size(body, max_clear.max(1024 * 1024) as u64)
                     .map_err(|_| Error::MalformedEnvelope)?;
+            // Zero can also mean that the frame gives no size.
             let declared_size = decoder.decoder.content_size();
             if declared_size > max_clear as u64 {
                 return Err(Error::LimitExceeded);
@@ -65,16 +56,13 @@ pub(crate) fn decode(kind: u8, body: &[u8], max_clear: usize) -> Result<Vec<u8>,
                 }
                 output.extend_from_slice(&buffer[..count]);
             }
-            if declared_size != 0 && declared_size != output.len() as u64 {
-                return Err(Error::MalformedEnvelope);
-            }
-            if decoder.decoder.get_checksum_from_data().is_some()
-                && decoder.decoder.get_checksum_from_data()
-                    != decoder.decoder.get_calculated_checksum()
+            // `ruzstd` reads the checksum but does not compare it.
+            let checksum = decoder.decoder.get_checksum_from_data();
+            if output.is_empty()
+                || (declared_size != 0 && declared_size != output.len() as u64)
+                || (checksum.is_some() && checksum != decoder.decoder.get_calculated_checksum())
+                || !decoder.into_inner().is_empty()
             {
-                return Err(Error::MalformedEnvelope);
-            }
-            if output.is_empty() || !decoder.into_inner().is_empty() {
                 return Err(Error::MalformedEnvelope);
             }
             Ok(output)

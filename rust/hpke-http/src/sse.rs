@@ -2,7 +2,8 @@
 
 use crate::Error;
 
-/// One bounded partial SSE block. Line endings on the wire are LF.
+/// Splits an event stream into blocks for [`crate::ResponseSealer::seal_sse_block`].
+/// It changes CR and CRLF to LF.
 #[derive(Debug)]
 pub struct SseSplitter {
     pending: Vec<u8>,
@@ -13,7 +14,7 @@ pub struct SseSplitter {
 }
 
 impl SseSplitter {
-    /// Start a splitter with the same limit used for a response DATA record.
+    /// Start a splitter. `max_block_len` is in bytes. Use [`crate::Limits::max_body_len`].
     #[must_use]
     pub fn new(max_block_len: usize) -> Self {
         Self {
@@ -29,7 +30,7 @@ impl SseSplitter {
     /// Pass the unread suffix to the next call.
     ///
     /// # Errors
-    /// Returns [`Error::LimitExceeded`] if one block exceeds its bound, or
+    /// Returns [`Error::LimitExceeded`] if one block is too large, which closes the splitter, or
     /// [`Error::InvalidConfiguration`] if the splitter is closed.
     pub fn feed(&mut self, input: &[u8]) -> Result<(usize, Option<Vec<u8>>), Error> {
         if self.closed {
@@ -80,23 +81,12 @@ pub(crate) fn validate_block(block: &[u8], max_block_len: usize) -> Result<(), E
     if block.len() > max_block_len {
         return Err(Error::LimitExceeded);
     }
-    if block.is_empty() || block.contains(&b'\r') || !block.ends_with(b"\n") {
+    // One blank line, at the end.
+    let mut lines = block.split_inclusive(|byte| *byte == b'\n');
+    if block.contains(&b'\r') || !lines.any(|line| line == b"\n") || lines.next().is_some() {
         return Err(Error::MalformedEnvelope);
     }
-    let mut line_start = 0;
-    for (index, &byte) in block.iter().enumerate() {
-        if byte == b'\n' {
-            if index == line_start {
-                return if index + 1 == block.len() {
-                    Ok(())
-                } else {
-                    Err(Error::MalformedEnvelope)
-                };
-            }
-            line_start = index + 1;
-        }
-    }
-    Err(Error::MalformedEnvelope)
+    Ok(())
 }
 
 #[cfg(test)]

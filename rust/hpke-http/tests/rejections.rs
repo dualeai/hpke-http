@@ -1,18 +1,9 @@
-//! Boundary, mutation, and cross-context rejection tests for protocol version 3.
-
-#[test]
-fn server_public_key_matches_its_private_key() -> Result<(), Error> {
-    let pair = generate_key_pair()?;
-    let expected = pair.public_key().to_vec();
-    let (private_key, _) = pair.into_parts();
-    let server = Server::new(&private_key, KEY_ID.to_vec(), Limits::default())?;
-    assert_eq!(server.public_key(), expected);
-    Ok(())
-}
+//! Boundary, mutation, and cross-context rejection tests for protocol version 4.
 
 use hpke_http::{
-    Client, EntropySource, Error, HARD_MAX_BODY_LEN, HeaderField, Limits, Method, Request,
-    Response, ResponseToken, Server, generate_key_pair, generate_key_pair_with_entropy,
+    Client, Error, HARD_MAX_BODY_LEN, HARD_MAX_HEADER_BYTES, HARD_MAX_HEADER_COUNT,
+    HARD_MAX_REQUEST_BYTES, HARD_MAX_TARGET_LEN, HeaderField, Limits, Method, Request, Response,
+    ResponseToken, Server, ServerKey, generate_key_pair,
 };
 
 const KEY_ID: &[u8] = b"primary-2026-09";
@@ -20,18 +11,15 @@ const PSK: &[u8] = b"a 32-byte minimum test credential!";
 const PSK_ID: &[u8] = b"tenant-42";
 
 fn engines_with_limits(limits: Limits) -> Result<(Client, Server), Error> {
-    let key_pair = generate_key_pair()?;
-    let public_key = key_pair.public_key().to_vec();
-    let (private_key, _) = key_pair.into_parts();
+    let (private_key, public_key) = generate_key_pair(KEY_ID)?.into_parts();
     Ok((
         Client::new(
-            &public_key,
-            KEY_ID.to_vec(),
+            ServerKey::pinned(&public_key)?,
             PSK.to_vec(),
             PSK_ID.to_vec(),
             limits,
         )?,
-        Server::new(&private_key, KEY_ID.to_vec(), limits)?,
+        Server::new(&private_key, &public_key, limits)?,
     ))
 }
 
@@ -181,10 +169,7 @@ fn request_prefix_errors_are_classified_before_credentials() -> Result<(), Error
 fn every_request_truncation_and_single_byte_mutation_is_rejected() -> Result<(), Error> {
     let (client, server) = engines_with_limits(Limits::default())?;
     let envelope = client
-        .protect_with_entropy(
-            &request(Method::Post, b"sensitive body"),
-            &mut FixedEntropy(7),
-        )?
+        .protect(&request(Method::Post, b"sensitive body"))?
         .envelope()
         .to_vec();
 
@@ -195,6 +180,30 @@ fn every_request_truncation_and_single_byte_mutation_is_rejected() -> Result<(),
         let mut mutated = envelope.clone();
         mutated[offset] ^= 1;
         assert!(request_is_rejected(&server, &mutated));
+    }
+    Ok(())
+}
+
+/// A bad point and a bad tag give the same error, so that the error does not tell which part failed.
+#[test]
+fn every_bad_part_of_the_encapsulated_key_gives_one_error() -> Result<(), Error> {
+    let (client, server) = engines_with_limits(Limits::default())?;
+    let (envelope, _) = client
+        .protect(&request(Method::Post, b"request"))?
+        .into_parts();
+    let enc = 21 + KEY_ID.len() + PSK_ID.len();
+    for (name, at, change) in [
+        ("ML-KEM part", enc + 9, 1),
+        ("form of the point", enc + 1568, 6),
+        ("point not on the curve", enc + 1664, 1),
+        ("tag", envelope.len() - 1, 1),
+    ] {
+        let mut changed = envelope.clone();
+        changed[at] ^= change;
+        let result = server
+            .preparse(&changed)
+            .and_then(|request| server.authenticate(request.token, PSK));
+        assert_eq!(result.err(), Some(Error::AuthenticationFailed), "{name}");
     }
     Ok(())
 }
@@ -295,21 +304,30 @@ fn configured_limits_apply_at_exact_boundaries() -> Result<(), Error> {
 
 #[test]
 fn invalid_configuration_is_rejected_before_protection() -> Result<(), Error> {
-    let key_pair = generate_key_pair()?;
-    let invalid_limits = Limits {
-        max_body_len: HARD_MAX_BODY_LEN + 1,
-        ..Limits::default()
+    let key = ServerKey::pinned(generate_key_pair(KEY_ID)?.public_key())?;
+    let hard = Limits {
+        max_body_len: HARD_MAX_BODY_LEN,
+        max_header_bytes: HARD_MAX_HEADER_BYTES,
+        max_header_count: HARD_MAX_HEADER_COUNT,
+        max_target_len: HARD_MAX_TARGET_LEN,
+        max_request_bytes: HARD_MAX_REQUEST_BYTES,
     };
-    assert_eq!(
-        invalid_limits.validate().err(),
-        Some(Error::InvalidConfiguration)
-    );
+    assert_eq!(hard.validate(), Ok(hard));
+    let mut invalid = [hard; 6];
+    invalid[0].max_body_len += 1;
+    invalid[1].max_header_bytes += 1;
+    invalid[2].max_header_count += 1;
+    invalid[3].max_target_len += 1;
+    invalid[4].max_request_bytes += 1;
+    invalid[5].max_request_bytes = 0;
+    for limits in invalid {
+        assert_eq!(limits.validate(), Err(Error::InvalidConfiguration));
+    }
 
     for invalid_psk in [b"short".as_slice(), PSK_ID] {
         assert!(
             Client::new(
-                key_pair.public_key(),
-                KEY_ID.to_vec(),
+                key.clone(),
                 invalid_psk.to_vec(),
                 PSK_ID.to_vec(),
                 Limits::default(),
@@ -317,17 +335,12 @@ fn invalid_configuration_is_rejected_before_protection() -> Result<(), Error> {
             .is_err()
         );
     }
-    assert!(
-        Client::new(
-            key_pair.public_key(),
-            Vec::new(),
-            PSK.to_vec(),
-            PSK_ID.to_vec(),
-            Limits::default(),
-        )
-        .is_err()
-    );
-    assert!(Server::new(&[0; 31], KEY_ID.to_vec(), Limits::default()).is_err());
+    for key_id in [&[][..], &[0; 256]] {
+        assert_eq!(
+            generate_key_pair(key_id).err(),
+            Some(Error::InvalidConfiguration)
+        );
+    }
     Ok(())
 }
 
@@ -488,47 +501,21 @@ fn invalid_http_values_are_rejected() -> Result<(), Error> {
 }
 
 #[test]
-fn key_generation_propagates_entropy_failure() {
-    assert_eq!(
-        generate_key_pair_with_entropy(&mut FailingEntropy).err(),
-        Some(Error::EntropyUnavailable)
-    );
-}
-
-#[test]
 fn debug_output_redacts_private_keys_and_credentials() -> Result<(), Error> {
-    let key_pair = generate_key_pair()?;
+    let key_pair = generate_key_pair(KEY_ID)?;
     let key_debug = format!("{key_pair:?}");
     assert!(key_debug.contains("[REDACTED]"));
+    assert!(!key_debug.contains("BEGIN"));
 
-    let public_key = key_pair.public_key().to_vec();
-    let (private_key, _) = key_pair.into_parts();
+    let (private_key, public_key) = key_pair.into_parts();
     let client = Client::new(
-        &public_key,
-        KEY_ID.to_vec(),
+        ServerKey::pinned(&public_key)?,
         PSK.to_vec(),
         PSK_ID.to_vec(),
         Limits::default(),
     )?;
-    let server = Server::new(&private_key, KEY_ID.to_vec(), Limits::default())?;
+    let server = Server::new(&private_key, &public_key, Limits::default())?;
     assert!(!format!("{client:?}").contains("minimum test credential"));
     assert!(format!("{server:?}").contains("[REDACTED]"));
     Ok(())
-}
-
-struct FailingEntropy;
-
-impl EntropySource for FailingEntropy {
-    fn fill(&mut self, _destination: &mut [u8]) -> Result<(), Error> {
-        Err(Error::EntropyUnavailable)
-    }
-}
-
-struct FixedEntropy(u8);
-
-impl EntropySource for FixedEntropy {
-    fn fill(&mut self, destination: &mut [u8]) -> Result<(), Error> {
-        destination.fill(self.0);
-        Ok(())
-    }
 }

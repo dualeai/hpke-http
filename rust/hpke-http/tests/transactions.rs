@@ -1,7 +1,7 @@
-//! End-to-end protocol version 3 transaction and rejection tests.
+//! End-to-end protocol version 4 transaction and rejection tests.
 
 use hpke_http::{
-    Client, EntropySource, Error, HeaderField, Limits, Method, Request, Response, Server,
+    Client, Error, HeaderField, Limits, Method, Request, Response, Server, ServerKey,
     generate_key_pair,
 };
 
@@ -10,17 +10,14 @@ const PSK: &[u8] = b"a 32-byte minimum test credential!";
 const PSK_ID: &[u8] = b"tenant-42";
 
 fn engines() -> Result<(Client, Server), Error> {
-    let key_pair = generate_key_pair()?;
-    let public_key = key_pair.public_key().to_vec();
-    let (private_key, _) = key_pair.into_parts();
+    let (private_key, public_key) = generate_key_pair(KEY_ID)?.into_parts();
     let client = Client::new(
-        &public_key,
-        KEY_ID.to_vec(),
+        ServerKey::pinned(&public_key)?,
         PSK.to_vec(),
         PSK_ID.to_vec(),
         Limits::default(),
     )?;
-    let server = Server::new(&private_key, KEY_ID.to_vec(), Limits::default())?;
+    let server = Server::new(&private_key, &public_key, Limits::default())?;
     Ok((client, server))
 }
 
@@ -28,7 +25,7 @@ fn request(body: &[u8]) -> Request {
     Request {
         method: Method::Post,
         authority: b"api.example.test".to_vec(),
-        path: b"/v3/items?limit=2".to_vec(),
+        path: b"/v4/items?limit=2".to_vec(),
         headers: vec![HeaderField {
             name: b"content-type".to_vec(),
             value: b"application/json".to_vec(),
@@ -181,7 +178,7 @@ fn empty_request_and_no_content_response_are_authenticated() -> Result<(), Error
     let opened = authenticated
         .token
         .admit(authenticated.replay.decision(true))?;
-    assert!(opened.request.body.is_empty());
+    assert_eq!(opened.request.body, b"");
 
     let protected_response = opened.response.protect_finite(&Response {
         status: 204,
@@ -190,7 +187,7 @@ fn empty_request_and_no_content_response_are_authenticated() -> Result<(), Error
     })?;
     let response = response_token.open_finite(&protected_response)?;
     assert_eq!(response.status, 204);
-    assert!(response.body.is_empty());
+    assert_eq!(response.body, b"");
     Ok(())
 }
 
@@ -296,6 +293,12 @@ fn replay_decision_is_bound_to_its_authenticated_request() -> Result<(), Error> 
         second.token.admit(first.replay.decision(true)).err(),
         Some(Error::ReplayDecisionMismatch)
     );
+    let mut other_deadline = first.replay;
+    other_deadline.retain_until_exclusive += 1;
+    assert_eq!(
+        first.token.admit(other_deadline.decision(true)).err(),
+        Some(Error::ReplayDecisionMismatch)
+    );
     Ok(())
 }
 
@@ -345,84 +348,20 @@ fn malformed_and_tampered_envelopes_are_rejected() -> Result<(), Error> {
 }
 
 #[test]
-fn unsupported_suite_is_rejected_before_credential_lookup() -> Result<(), Error> {
+fn each_response_has_a_new_nonce() -> Result<(), Error> {
     let (client, server) = engines()?;
-    let protected = client.protect(&request(b"body"))?;
-    let mut envelope = protected.envelope().to_vec();
-    envelope[9] ^= 1;
-    assert_eq!(
-        server.preparse(&envelope).err(),
-        Some(Error::UnsupportedSuite)
-    );
-    Ok(())
-}
-
-struct FailingEntropy;
-
-impl EntropySource for FailingEntropy {
-    fn fill(&mut self, _destination: &mut [u8]) -> Result<(), Error> {
-        Err(Error::EntropyUnavailable)
+    let mut nonces = std::collections::HashSet::new();
+    for _ in 0..16 {
+        let (envelope, _) = client.protect(&request(b"one"))?.into_parts();
+        let preparsed = server.preparse(&envelope)?;
+        let authenticated = server.authenticate(preparsed.token, PSK)?;
+        let opened = authenticated
+            .token
+            .admit(authenticated.replay.decision(true))?;
+        let envelope = opened.response.protect_finite(&response())?;
+        assert_eq!(&envelope[..5], b"HHRP\x04");
+        assert!(nonces.insert(envelope[5..53].to_vec()));
     }
-}
-
-struct FixedEntropy(u8);
-
-impl EntropySource for FixedEntropy {
-    fn fill(&mut self, destination: &mut [u8]) -> Result<(), Error> {
-        destination.fill(self.0);
-        Ok(())
-    }
-}
-
-#[test]
-fn request_entropy_failure_returns_before_output() -> Result<(), Error> {
-    let (client, _) = engines()?;
-    assert_eq!(
-        client
-            .protect_with_entropy(&request(b"body"), &mut FailingEntropy)
-            .err(),
-        Some(Error::EntropyUnavailable)
-    );
-    Ok(())
-}
-
-#[test]
-fn response_uses_fresh_injected_nonce_and_reports_entropy_failure() -> Result<(), Error> {
-    let (client, server) = engines()?;
-
-    let first = client.protect(&request(b"one"))?;
-    let (first_envelope, _) = first.into_parts();
-    let first = server.preparse(&first_envelope)?;
-    let first = server.authenticate(first.token, PSK)?;
-    let first = first.token.admit(first.replay.decision(true))?;
-    let first_response = first
-        .response
-        .protect_finite_with_entropy(&response(), &mut FixedEntropy(1))?;
-    assert_eq!(&first_response[5..37], &[1; 32]);
-
-    let second = client.protect(&request(b"two"))?;
-    let (second_envelope, _) = second.into_parts();
-    let second = server.preparse(&second_envelope)?;
-    let second = server.authenticate(second.token, PSK)?;
-    let second = second.token.admit(second.replay.decision(true))?;
-    let second_response = second
-        .response
-        .protect_finite_with_entropy(&response(), &mut FixedEntropy(2))?;
-    assert_eq!(&second_response[5..37], &[2; 32]);
-    assert_ne!(first_response, second_response);
-
-    let third = client.protect(&request(b"three"))?;
-    let (third_envelope, _) = third.into_parts();
-    let third = server.preparse(&third_envelope)?;
-    let third = server.authenticate(third.token, PSK)?;
-    let third = third.token.admit(third.replay.decision(true))?;
-    assert_eq!(
-        third
-            .response
-            .protect_finite_with_entropy(&response(), &mut FailingEntropy)
-            .err(),
-        Some(Error::EntropyUnavailable)
-    );
     Ok(())
 }
 
@@ -486,11 +425,10 @@ fn invalid_headers_and_content_lengths_are_rejected_before_protection() -> Resul
 
 #[test]
 fn secret_cannot_be_its_public_identifier() -> Result<(), Error> {
-    let key_pair = generate_key_pair()?;
+    let key_pair = generate_key_pair(KEY_ID)?;
     assert_eq!(
         Client::new(
-            key_pair.public_key(),
-            KEY_ID.to_vec(),
+            ServerKey::pinned(key_pair.public_key())?,
             PSK.to_vec(),
             PSK.to_vec(),
             Limits::default(),

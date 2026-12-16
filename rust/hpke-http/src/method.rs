@@ -40,7 +40,7 @@ impl Method {
         self.as_str().as_bytes()
     }
 
-    /// Read a supported HTTP method name.
+    /// Read a supported HTTP method name. The name must be in capitals.
     ///
     /// # Errors
     ///
