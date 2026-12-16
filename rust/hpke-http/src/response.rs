@@ -317,6 +317,22 @@ impl ResponseOpener {
                 self.head = Some(head.clone());
                 Some(ResponseRecord::Start(head))
             }
+            // A raw finite body keeps the frame, so that a large reply is not in memory twice.
+            (Some(head), [DATA, compression::RAW, coded @ ..])
+                if head.mode == ResponseMode::Finite
+                    && self.finite_body.is_none()
+                    && !coded.is_empty()
+                    && coded.len() <= limits.max_body_len =>
+            {
+                let length = coded.len();
+                let mut body = std::mem::take(&mut self.frame);
+                body.truncate(body.len() - TAG_LEN);
+                body.drain(..body.len() - length);
+                // The frame grew by doubling. The caller can keep the body for a long time.
+                body.shrink_to_fit();
+                self.finite_body = Some(body);
+                None
+            }
             (Some(head), [DATA, coding, coded @ ..]) if self.finite_body.is_none() => {
                 let body = compression::decode(*coding, coded, limits.max_body_len)?;
                 if head.mode == ResponseMode::Finite {
@@ -527,6 +543,24 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_raw_finite_body_read_in_parts_has_no_spare_capacity() -> Result<(), Error> {
+        let body = vec![5; 3000];
+        let records = [
+            (START, None, vec![0, 200]),
+            (DATA, Some(compression::RAW), body.clone()),
+            (END, None, vec![]),
+        ];
+        let (mut reader, wire) = sealed(Method::Get, Limits::default(), &records)?;
+        for part in wire.chunks(7) {
+            feed_all(&mut reader, part)?;
+        }
+        let read = reader.finish_eof()?.map(|response| response.body);
+        assert_eq!(read.as_ref(), Some(&body));
+        assert_eq!(read.map(|read| read.capacity()), Some(body.len()));
+        Ok(())
     }
 
     #[test]

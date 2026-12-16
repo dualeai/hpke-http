@@ -14,6 +14,16 @@ pub(crate) const RAW: u8 = 0;
 /// Zstd DATA bytes.
 pub(crate) const ZSTD: u8 = 1;
 
+// TODO: ruzstd 0.9.1 spends about 85 % of a small record (15 microseconds for 180 B) on setup. It
+// builds the predefined FSE tables for each frame but does not use them, and it zeroes a 128 KiB
+// window. On random data it compresses at about 100 MB/s, because its match search never skips
+// ahead. Both need a fix in ruzstd. Sources: https://github.com/KillingSpark/zstd-rs/issues/143
+// and https://github.com/KillingSpark/zstd-rs/issues/144
+// NOTE: The `zstd` crate (bindings to the C library) is the main alternative. With a reused
+// context, its level 1 has no such setup cost and passes random data at several GB/s. Native
+// builds already need a C compiler for AWS-LC; the browser build would need clang with the wasm32
+// target. The compressed bytes would change, but not the format, because any zstd frame is valid.
+// Source: https://github.com/gyscos/zstd-rs
 /// Compress a body of at least 64 bytes, and use the result only if it is shorter.
 pub(crate) fn encode(body: &[u8]) -> (u8, Cow<'_, [u8]>) {
     if body.len() < 64 {
