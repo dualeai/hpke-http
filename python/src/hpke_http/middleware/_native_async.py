@@ -9,6 +9,13 @@ from typing import TypeVar
 
 _T = TypeVar("_T")
 
+# Native work on this many bytes or fewer takes less time than a move to a worker thread.
+# NOTE: Native work that does not use run_native does not suspend the task, so a cancel takes effect at the next await
+# that suspends, not at a thread hop. asyncio raises CancelledError only where a task waits. Results, errors, and order
+# stay the same. A loop of such work needs an await that suspends, such as asyncio.sleep(0), to let a cancel in.
+# Source: https://docs.python.org/3/library/asyncio-task.html#task-cancellation
+INLINE_LEN = 1024
+
 
 async def run_native(operation: Callable[..., _T], *args: object, **kwargs: object) -> _T:
     """Wait for native work to finish before cancellation can close its state."""

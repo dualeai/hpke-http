@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from typing import Generic, Protocol, TypeVar
 
-from hpke_http.middleware._native_async import run_native
+from hpke_http.middleware._native_async import INLINE_LEN, run_native
 from hpke_http.middleware._shared_key import KeyLease
 from hpke_http.protocol import (
     STREAM_DATA_LEN,
@@ -22,33 +23,37 @@ from hpke_http.protocol import (
 from hpke_http.transport import TransportError
 
 
-async def seal_request_chunk(sealer: StreamRequestSealer, chunk: bytes) -> AsyncIterator[bytes]:
-    """Send one source chunk to the native writer and yield complete records."""
-    data = bytes(chunk)
-    offset = 0
-    while offset < len(data):
-        used, frame = await run_native(sealer.push, data[offset : offset + STREAM_DATA_LEN])
-        offset += used
-        if frame is not None:
-            yield frame
-
-
 async def seal_request(
     sealer: StreamRequestSealer,
     first: bytes,
-    frames: AsyncGenerator[bytes, None],
+    chunks: AsyncGenerator[bytes, None],
     lease: KeyLease | None,
     response_right: list[ProtectedRequest],
 ) -> AsyncIterator[bytes]:
-    """Yield START, the DATA frames, and END of one request. Put its response right in the list."""
+    """Yield START, the DATA frames of the clear chunks, and END of one request. Put its response right in the list."""
     try:
         if lease is not None and not lease.valid():
             raise TransportError("discovery_expired", "key lifetime ended before protected POST")
         yield first
-        async with aclosing(frames):
-            async for frame in frames:
-                yield frame
-        end, right = await run_native(sealer.finish)
+        # The writer holds these clear bytes. It seals a DATA record when it holds STREAM_DATA_LEN bytes.
+        held = 0
+        async with aclosing(chunks):
+            async for chunk in chunks:
+                data = bytes(chunk)
+                offset = 0
+                while offset < len(data):
+                    part = data[offset : offset + STREAM_DATA_LEN]
+                    if held + len(part) < STREAM_DATA_LEN:
+                        # Let other tasks run between parts, as the wait for a worker thread did.
+                        await asyncio.sleep(0)
+                        used, frame = sealer.push(part)
+                    else:
+                        used, frame = await run_native(sealer.push, part)
+                    offset += used
+                    held = 0 if frame is not None else held + used
+                    if frame is not None:
+                        yield frame
+        end, right = sealer.finish() if held <= INLINE_LEN else await run_native(sealer.finish)
         response_right.append(right)
         yield end
     finally:

@@ -214,6 +214,35 @@ async def test_asgi_sends_each_complete_normalized_block_and_drops_tail() -> Non
         assert reader.finish_eof() is None
 
 
+@pytest.mark.parametrize("mode", ["finite", "sse"])
+@pytest.mark.asyncio
+async def test_asgi_seals_a_body_over_1_kib_sent_in_two_messages(mode: Literal["finite", "sse"]) -> None:
+    # Over 1 KiB, so that a worker thread seals it.
+    body = b"data: " + b"x" * 2000 + b"\n\n" if mode == "sse" else b"x" * 2000
+
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        headers = [(b"content-type", b"text/event-stream")] if mode == "sse" else []
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": body[:1000], "more_body": True})
+        await send({"type": "http.response.body", "body": body[1000:], "more_body": False})
+
+    with _exchange(app) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope)
+        wire = b"".join(cast(bytes, message["body"]) for message in messages[1:])
+        if mode == "finite":
+            assert protected.open_response(wire).body == body
+            return
+        reader = protected.into_opener()
+        blocks: list[bytes | None] = []
+        offset = 0
+        while offset < len(wire):
+            used, record = reader.feed(wire[offset:])
+            offset += used
+            if record is not None and record.kind == "data":
+                blocks.append(record.block)
+        assert blocks == [body]
+
+
 @pytest.mark.asyncio
 async def test_asgi_middleware_forwards_disconnect_after_the_logical_body() -> None:
     async def app(_scope: Scope, receive: Receive, send: Send) -> None:

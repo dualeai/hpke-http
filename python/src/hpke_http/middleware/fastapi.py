@@ -15,7 +15,7 @@ from hpke_http.middleware._discovery import (
     KEY_MEDIA_TYPE,
     https_origin,
 )
-from hpke_http.middleware._native_async import run_native
+from hpke_http.middleware._native_async import INLINE_LEN, run_native
 from hpke_http.protocol import (
     Limits,
     OpenedStreamRequest,
@@ -47,6 +47,8 @@ _OK_STATUS = 200
 _METHOD_NOT_ALLOWED_STATUS = 405
 # The fixed START header (21), enc (1665), and the START size (4). Two IDs come after the fixed header.
 _START_LEN_WITHOUT_IDS = 21 + 1665 + 4
+# A request body up to this size stays in memory.
+_SPOOL_MEMORY_LEN = 256 * 1024
 
 
 def _seal_next_sse_block(
@@ -59,16 +61,21 @@ def _seal_next_sse_block(
     return used, None if block is None else sealer.seal_sse_block(block)
 
 
-def _store_checked_record(
+def _store_checked_records(
     opened: OpenedStreamRequest,
     source: bytes,
     offset: int,
     spool: tempfile.SpooledTemporaryFile[bytes],
 ) -> int:
-    used, record = opened.feed(source, offset)
-    if record is not None and record[0] == "data":
-        spool.write(record[1])
-    return used
+    # Small records can hold much clear data. Stop after 1 MiB, so that a cancel does not wait long.
+    stored = 0
+    while offset < len(source) and stored < 1024 * 1024:
+        used, record = opened.feed(source, offset)
+        offset += used
+        if record is not None and record[0] == "data":
+            spool.write(record[1])
+            stored += len(record[1])
+    return offset
 
 
 class HPKEMiddleware:
@@ -244,13 +251,20 @@ class HPKEMiddleware:
         if not allowed:
             raise _HTTPBoundaryError(421, b"authenticated target does not match this endpoint")
         try:
-            with tempfile.SpooledTemporaryFile(max_size=256 * 1024, mode="w+b") as spool:
+            with tempfile.SpooledTemporaryFile(max_size=_SPOOL_MEMORY_LEN, mode="w+b") as spool:
                 response_right = await _copy_checked_request(
                     opened, receive, pending, pending_offset, more=more, spool=spool
                 )
                 try:
-                    await run_native(spool.seek, 0)
-                    await self._run_application(opened.head, response_right, scope, receive, send, spooled_body=spool)
+                    # Only a file on disk needs a worker thread.
+                    in_memory = spool.tell() <= _SPOOL_MEMORY_LEN
+                    if in_memory:
+                        spool.seek(0)
+                    else:
+                        await run_native(spool.seek, 0)
+                    await self._run_application(
+                        opened.head, response_right, scope, receive, send, spooled_body=spool, in_memory=in_memory
+                    )
                 finally:
                     response_right.close()
         except (ProtocolError, ValueError) as error:
@@ -267,6 +281,7 @@ class HPKEMiddleware:
         send: Send,
         *,
         spooled_body: tempfile.SpooledTemporaryFile[bytes],
+        in_memory: bool,
     ) -> None:
         # The outer peer left, or the reply is complete.
         ended = asyncio.Event()
@@ -276,7 +291,9 @@ class HPKEMiddleware:
         except TransportError as error:
             raise _HTTPBoundaryError(400, b"unsupported authenticated request content coding") from error
         watcher = asyncio.create_task(_watch_disconnect(receive, ended))
-        app = asyncio.ensure_future(self.app(inner_scope, _spooled_receive(spooled_body, ended), sink.send))
+        app = asyncio.ensure_future(
+            self.app(inner_scope, _spooled_receive(spooled_body, ended, in_memory=in_memory), sink.send)
+        )
         try:
             # TODO: A cancel of this call does not stop the app task, which runs on after the call ends.
             # The cancel stops asyncio.wait, which does not cancel its tasks. The finally cancels only the watcher.
@@ -322,6 +339,8 @@ class _ResponseSink:
         self._headers: list[tuple[str, str]] = []
         self._body = bytearray()
         self._sse: tuple[SseSplitter, ResponseSealer] | None = None
+        # Bytes that the splitter holds for the next SSE block.
+        self._sse_held = 0
         self._lock = asyncio.Lock()
         self.complete = False
         self.outer_start_attempted = False
@@ -371,8 +390,14 @@ class _ResponseSink:
     ) -> None:
         offset = 0
         while offset < len(chunk):
-            used, frame = await run_native(_seal_next_sse_block, splitter, sealer, chunk, offset)
+            if self._sse_held + len(chunk) - offset <= INLINE_LEN:
+                # Let other tasks run between blocks, as the wait for a worker thread did.
+                await asyncio.sleep(0)
+                used, frame = _seal_next_sse_block(splitter, sealer, chunk, offset)
+            else:
+                used, frame = await run_native(_seal_next_sse_block, splitter, sealer, chunk, offset)
             offset += used
+            self._sse_held = 0 if frame is not None else self._sse_held + used
             if frame is not None:
                 await self._send_outer(frame, more_body=True)
         if not more_body:
@@ -388,12 +413,19 @@ class _ResponseSink:
         if not more_body:
             if self._method != "HEAD" and status in {204, 205, 304} and self._body:
                 raise _ResponseCaptureError("application returned a forbidden response body")
-            body = b"" if self._method == "HEAD" else bytes(self._body)
+            if self._method == "HEAD":
+                body = b""
+            elif len(chunk) == len(self._body):
+                # The body came in one message, so it needs no second copy.
+                body = chunk
+            else:
+                body = bytes(self._body)
             self._body = bytearray()
-            headers = filter_response_headers(self._headers)
-            envelope = await run_native(
-                self._opened.protect_response, Response(status=status, headers=headers, body=body)
-            )
+            response = Response(status=status, headers=filter_response_headers(self._headers), body=body)
+            if len(body) <= INLINE_LEN:
+                envelope = self._opened.protect_response(response)
+            else:
+                envelope = await run_native(self._opened.protect_response, response)
             await self._send_outer(envelope, more_body=False)
             self.complete = True
             self._ended.set()
@@ -450,9 +482,9 @@ async def _copy_checked_request(
 ) -> StreamResponseRight:
     while True:
         while offset < len(pending):
-            offset += await run_native(_store_checked_record, opened, pending, offset, spool)
+            offset = await run_native(_store_checked_records, opened, pending, offset, spool)
         if not more:
-            return await run_native(opened.finish_eof)
+            return opened.finish_eof()
         message = await receive()
         if message["type"] != "http.request":
             raise ValueError("client disconnected during upload")
@@ -529,7 +561,7 @@ def _inner_scope(scope: Scope, request: RequestHead) -> Scope:
     return inner
 
 
-def _spooled_receive(spool: tempfile.SpooledTemporaryFile[bytes], ended: asyncio.Event) -> Receive:
+def _spooled_receive(spool: tempfile.SpooledTemporaryFile[bytes], ended: asyncio.Event, *, in_memory: bool) -> Receive:
     delivered = False
 
     async def receive() -> Message:
@@ -537,7 +569,10 @@ def _spooled_receive(spool: tempfile.SpooledTemporaryFile[bytes], ended: asyncio
         if delivered:
             await ended.wait()
             return {"type": "http.disconnect"}
-        part = await run_native(spool.read, 64 * 1024)
+        # NOTE: For a body in memory, receive() does not suspend. A read from memory is fast, and only a file on disk
+        # needs a worker thread. A cancel of the app takes effect at its next await that suspends, not here.
+        # Source: https://docs.python.org/3/library/asyncio-task.html#task-cancellation
+        part = spool.read(64 * 1024) if in_memory else await run_native(spool.read, 64 * 1024)
         if part:
             return {"type": "http.request", "body": part, "more_body": True}
         delivered = True

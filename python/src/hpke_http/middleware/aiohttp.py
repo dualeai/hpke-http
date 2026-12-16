@@ -39,7 +39,7 @@ from hpke_http.middleware._discovery import (
     validate_target_origin,
     validate_trusted_roots,
 )
-from hpke_http.middleware._records import CheckedStream, StreamContext, seal_request, seal_request_chunk
+from hpke_http.middleware._records import CheckedStream, StreamContext, seal_request
 from hpke_http.middleware._shared_key import KeyLease, SharedKey
 from hpke_http.protocol import (
     Client,
@@ -563,7 +563,7 @@ class HPKEClientSession:
             source: bytes | AsyncIterable[bytes] | aiohttp.payload.Payload = (
                 payload if payload is not None else cast(AsyncIterable[bytes], data) if source_backed else body
             )
-            outer_data = seal_request(sealer, first, _request_frames(sealer, source), lease, response_right)
+            outer_data = seal_request(sealer, first, _request_chunks(source), lease, response_right)
         except BaseException:
             if payload is not None:
                 await payload.close()
@@ -641,8 +641,9 @@ class HPKEClientSession:
         finally:
             # TODO: A cancel can raise "RuntimeError: Already borrowed", not CancelledError, and skip the cleanup below.
             # aiohttp cancels its body writer task but does not wait, so sealer.push can still run in a worker thread.
-            # PyO3 then refuses this second borrow. Close the sealer only after the writer task ends.
-            # Source: https://pyo3.rs/v0.29.2/free-threading.html
+            # PyO3 then refuses this second borrow. Many cancels during an upload get this error, also with small parts:
+            # the writer often waits for the worker that seals a record, and runs the other pushes on the event loop.
+            # Close the sealer only after the writer task ends. Source: https://pyo3.rs/v0.29.2/free-threading.html
             sealer.close()
             for right in response_right:
                 right.close()
@@ -730,8 +731,8 @@ def _close_outer(response: aiohttp.ClientResponse) -> Callable[[], Awaitable[Non
     return close
 
 
-async def _request_frames(
-    sealer: StreamRequestSealer, source: bytes | AsyncIterable[bytes] | aiohttp.payload.Payload
+async def _request_chunks(
+    source: bytes | AsyncIterable[bytes] | aiohttp.payload.Payload,
 ) -> AsyncGenerator[bytes, None]:
     if isinstance(source, aiohttp.payload.Payload):
         # An aiohttp payload can only write to a writer. This queue turns its writes into an iterator.
@@ -739,8 +740,8 @@ async def _request_frames(
 
         class Writer:
             async def write(self, part: bytes) -> None:
-                async for frame in seal_request_chunk(sealer, part):
-                    await queue.put(frame)
+                # The payload can use its buffer again after this call.
+                await queue.put(bytes(part))
 
         async def produce() -> None:
             try:
@@ -764,12 +765,10 @@ async def _request_frames(
             producer.cancel()
             await asyncio.gather(producer, return_exceptions=True)
     elif isinstance(source, bytes):
-        async for frame in seal_request_chunk(sealer, source):
-            yield frame
+        yield source
     else:
         async for chunk in source:
-            async for frame in seal_request_chunk(sealer, chunk):
-                yield frame
+            yield chunk
 
 
 def _encode_body(data: object, json: object) -> tuple[bytes, str | None]:

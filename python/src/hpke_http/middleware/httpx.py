@@ -25,7 +25,7 @@ from hpke_http.middleware._discovery import (
     validate_target_origin,
     validate_trusted_roots,
 )
-from hpke_http.middleware._records import CheckedStream, StreamContext, seal_request, seal_request_chunk
+from hpke_http.middleware._records import CheckedStream, StreamContext, seal_request
 from hpke_http.middleware._shared_key import KeyLease, SharedKey
 from hpke_http.protocol import (
     Client,
@@ -36,7 +36,6 @@ from hpke_http.protocol import (
     RequestHead,
     ServerKey,
     StateError,
-    StreamRequestSealer,
 )
 from hpke_http.transport import (
     REQUEST_MEDIA_TYPE,
@@ -356,7 +355,7 @@ class HPKEAsyncClient:
                     "cache-control": "no-store",
                     "content-type": REQUEST_MEDIA_TYPE,
                 },
-                content=seal_request(sealer, first, _request_frames(sealer, logical.stream), lease, response_right),
+                content=seal_request(sealer, first, _request_chunks(logical.stream), lease, response_right),
             )
             timeout = dict(logical.extensions.get("timeout", self._http.timeout.as_dict()))
             if live and "timeout" not in request_options:
@@ -489,17 +488,13 @@ async def _raw_chunks(response: httpx.Response) -> AsyncIterator[bytes]:
             yield chunk
 
 
-async def _request_frames(
-    sealer: StreamRequestSealer, source: httpx.SyncByteStream | httpx.AsyncByteStream
-) -> AsyncGenerator[bytes, None]:
+async def _request_chunks(source: httpx.SyncByteStream | httpx.AsyncByteStream) -> AsyncGenerator[bytes, None]:
     if isinstance(source, httpx.AsyncByteStream):
         async for chunk in source:
-            async for frame in seal_request_chunk(sealer, chunk):
-                yield frame
+            yield chunk
     else:
         for chunk in source:
-            async for frame in seal_request_chunk(sealer, chunk):
-                yield frame
+            yield chunk
 
 
 def _https_url(value: httpx.URL) -> httpx.URL:
