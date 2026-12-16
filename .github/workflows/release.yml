@@ -17,8 +17,13 @@ env:
   NODE_VERSION: "24"
 
 jobs:
+  node-addon:
+    name: Node add-on
+    uses: ./.github/workflows/node-addon.yml
+
   test-and-build-base:
     name: Test source and build portable artifacts
+    needs: node-addon
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
@@ -77,8 +82,22 @@ jobs:
       - name: Build and verify the Python binding
         run: make test-python
 
-      - name: Build and verify the TypeScript/WASM package
+      - name: Build and verify the TypeScript package
         run: make test-typescript
+
+      - name: Download every tested Node add-on
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: node-addon-*-${{ github.sha }}
+          path: release/node/
+          merge-multiple: true
+
+      - name: Make the Node add-on packages and name them in the main package
+        working-directory: typescript
+        run: |
+          npx napi create-npm-dirs
+          npx napi artifacts --output-dir ../release/node
+          npx napi pre-publish --no-gh-release --skip-optional-publish
 
       - name: Build the crate, Python sdist, and npm tarball once
         run: |
@@ -238,7 +257,7 @@ jobs:
 
           version, tag, source_sha = sys.argv[1:]
           release = pathlib.Path("release")
-          corpus = pathlib.Path("rust/hpke-http/tests/vectors/protocol-v3.json")
+          corpus = pathlib.Path("rust/hpke-http/tests/vectors/protocol-v4.json")
           artifacts = []
           for path in sorted(release.rglob("*")):
               if path.is_file():
@@ -256,7 +275,7 @@ jobs:
               "version": version,
               "tag": tag,
               "source_sha": source_sha,
-              "protocol_id": "hpke-http/3",
+              "protocol_id": "hpke-http/4",
               "corpus": {
                   "path": corpus.as_posix(),
                   "sha256": hashlib.sha256(corpus.read_bytes()).hexdigest(),
@@ -345,12 +364,11 @@ jobs:
           name: ${{ github.ref_name }}
           draft: true
           body: |
-            Coordinated Rust, Python, and TypeScript/WASM release from `${{ github.sha }}`.
+            Coordinated Rust, Python, and TypeScript release from `${{ github.sha }}`.
 
-            Protocol `hpke-http/3` uses one START, DATA, and END request form and
-            checked response records. SSE callers get each clear block after
-            its own check, before the server ends the reply. Applications
-            must configure recipient keys,
+            Protocol `hpke-http/4` encrypts with MLKEM1024-P384, HKDF-SHA384, and
+            AES-256-GCM. Package version 5 cannot talk to version 4, which uses `hpke-http/3`.
+            Applications must configure signed server keys, trusted root keys,
             PSK identities, bounds, and replay admission. Each packaged README
             has current examples.
 
@@ -362,6 +380,7 @@ jobs:
             release/rust/*
             release/python/*
             release/npm/*
+            release/node/*
 
   publish-crates-io:
     name: Publish crates.io
@@ -583,7 +602,18 @@ jobs:
               ;;
           esac
 
-      - name: Publish the npm/WASM package
+      # npm adds a license file with no `files` entry only if its name has a dot.
+      - name: Publish the Node add-on packages
+        working-directory: typescript
+        run: |
+          npm version --no-git-tag-version "${GITHUB_REF_NAME#v}"
+          npm ci --ignore-scripts
+          npx napi create-npm-dirs
+          npx napi artifacts --output-dir ../release/node
+          for folder in npm/*/; do cp ../python/LICENSE-AWS-LC "$folder/LICENSE.AWS-LC"; done
+          npx napi pre-publish --no-gh-release
+
+      - name: Publish the main npm package
         if: steps.existing.outputs.publish == 'true'
         run: npm publish release/npm/*.tgz --access public --provenance
 

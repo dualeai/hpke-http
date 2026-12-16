@@ -161,7 +161,8 @@ check-release-portable-artifacts: check-python-package
 	test "$$(find $(ARTIFACT_DIR)/npm -maxdepth 1 -name '*.tgz' -type f | wc -l)" -eq 1
 	tar -tzf $(ARTIFACT_DIR)/npm/*.tgz > /tmp/hpke-http-npm-files.txt
 	grep -Fxq 'package/_wasm/browser/hpke_http_wasm_bg.wasm' /tmp/hpke-http-npm-files.txt
-	grep -Fxq 'package/_wasm/node/hpke_http_wasm_bg.wasm' /tmp/hpke-http-npm-files.txt
+	grep -Fxq 'package/_native/index.js' /tmp/hpke-http-npm-files.txt
+	grep -Fxq 'package/_native/index.d.ts' /tmp/hpke-http-npm-files.txt
 
 check-release-candidate:
 	test "$$(find $(ARTIFACT_DIR)/python -maxdepth 1 -name '*.whl' -type f | wc -l)" -eq 3
@@ -171,6 +172,7 @@ check-release-candidate:
 	ls $(ARTIFACT_DIR)/python/*universal2.whl >/dev/null
 	test "$$(find $(ARTIFACT_DIR)/rust -maxdepth 1 -name '*.crate' -type f | wc -l)" -eq 1
 	test "$$(find $(ARTIFACT_DIR)/npm -maxdepth 1 -name '*.tgz' -type f | wc -l)" -eq 1
+	test "$$(find $(ARTIFACT_DIR)/node -maxdepth 1 -name 'hpke_http.*.node' -type f | wc -l)" -eq 6
 
 package-typescript:
 	mkdir -p "$(ARTIFACT_DIR)/npm"
@@ -178,7 +180,7 @@ package-typescript:
 
 smoke-python-wheel:
 	uv venv $(PYTHON_SMOKE_DIR) --python "$(PYTHON_VERSION)"
-	@set -- $(PYTHON_WHEEL_INPUT); test "$$#" -eq 1; \
+	@set -- $(PYTHON_WHEEL_INPUT); test "$$#" -eq 1 && \
 		uv pip install --python $(PYTHON_SMOKE_DIR)/bin/python $(PYTHON_WHEEL_PIP_FLAGS) \
 		"$$1[fastapi,aiohttp,httpx]"
 	$(PYTHON_SMOKE_DIR)/bin/python $(PYTHON_DIR)/tests/artifact_smoke.py $(if $(EXPECTED_VERSION),"$(EXPECTED_VERSION)")
@@ -192,12 +194,13 @@ smoke-python-sdist:
 	uv venv --clear .artifact-smoke/python-sdist --python "$(PYTHON_VERSION)"
 	uv pip install --python .artifact-smoke/python-sdist/bin/python \
 		"maturin==$(patsubst v%,%,$(MATURIN_VERSION))"
-	@set -- $(ARTIFACT_DIR)/python/*.tar.gz; test "$$#" -eq 1; \
+	@set -- $(ARTIFACT_DIR)/python/*.tar.gz; test "$$#" -eq 1 && \
 		uv pip install --python .artifact-smoke/python-sdist/bin/python \
 		--no-build-isolation --no-cache "$$1[fastapi,aiohttp,httpx]"
 	.artifact-smoke/python-sdist/bin/python \
 		$(PYTHON_DIR)/tests/artifact_smoke.py $(if $(EXPECTED_VERSION),"$(EXPECTED_VERSION)")
 
+# The npm file has no add-on. Use the one of the last build.
 smoke-typescript:
 	@set -- $(ARTIFACT_DIR)/npm/*.tgz; test "$$#" -eq 1 && test -f "$$1"
 	mkdir -p $(NPM_SMOKE_DIR)
@@ -205,7 +208,9 @@ smoke-typescript:
 		npm init --yes >/dev/null && \
 		npm install --ignore-scripts --no-audit --no-fund \
 			"$(abspath $(ARTIFACT_DIR)/npm)"/*.tgz && \
-		cp "$(abspath $(TYPESCRIPT_DIR)/test/artifact-smoke.mjs)" . && \
+		cp "$(abspath $(TYPESCRIPT_DIR)/test/artifact-smoke.mjs)" \
+			"$(abspath rust/hpke-http/tests/vectors/key-discovery-v3.json)" . && \
+		cp "$(abspath $(TYPESCRIPT_DIR))"/_native/*.node node_modules/@dualeai/hpke-http/_native/ && \
 		$(if $(EXPECTED_VERSION),EXPECTED_VERSION="$(EXPECTED_VERSION)" )node artifact-smoke.mjs
 	node $(TYPESCRIPT_DIR)/test/vite-artifact-smoke.mjs "$(abspath $(ARTIFACT_DIR)/npm)"/*.tgz
 

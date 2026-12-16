@@ -69,7 +69,7 @@ jobs:
       - name: Build and verify the Python binding
         run: make test-python
 
-      - name: Build and verify the TypeScript/WASM package
+      - name: Build and verify the TypeScript package
         run: make test-typescript
 
       - name: Build the distributable Python and npm artifacts
@@ -80,3 +80,7 @@ jobs:
 
       - name: Smoke-test the exact npm tarball
         run: make smoke-typescript
+
+  node-addon:
+    name: Node add-on
+    uses: ./.github/workflows/node-addon.yml
