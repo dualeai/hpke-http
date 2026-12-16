@@ -13,8 +13,8 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request as StarletteRequest
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from hpke_http import generate_key_pair
 from hpke_http.middleware.fastapi import HPKEMiddleware
+from hpke_http.testing import make_local_keys
 
 KEY_ID = b"browser-key"
 PSK = b"a 32-byte minimum browser credential"
@@ -99,7 +99,7 @@ async def main(directory: Path) -> None:
         await send({"type": "http.response.start", "status": status, "headers": headers})
         await send({"type": "http.response.body", "body": body, "more_body": False})
 
-    keys = generate_key_pair()
+    keys = make_local_keys(KEY_ID)
     seen: set[bytes] = set()
 
     def resolve(psk_id: bytes, _scope: Scope) -> bytes:
@@ -115,11 +115,10 @@ async def main(directory: Path) -> None:
 
     middleware = HPKEMiddleware(
         app,
-        keys.private_key,
-        KEY_ID,
+        keys.server_private_key,
+        keys.key_record,
         resolve,
         admit,
-        key_use_for_s=60,
         transport_path="/protected",
         expected_authority="api.example.test",
     )
@@ -151,7 +150,12 @@ async def main(directory: Path) -> None:
         port = server.servers[0].sockets[0].getsockname()[1]
         sys.stdout.write(
             json.dumps(
-                {"endpoint": f"https://127.0.0.1:{port}/protected", "cert": str(cert_path), "key": str(key_path)}
+                {
+                    "endpoint": f"https://127.0.0.1:{port}/protected",
+                    "cert": str(cert_path),
+                    "key": str(key_path),
+                    "root": keys.root_public_key,
+                }
             )
             + "\n"
         )

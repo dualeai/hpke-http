@@ -16,8 +16,9 @@ from hpke_http import (
     Request,
     Response,
     Server,
-    generate_key_pair,
+    ServerKey,
 )
+from hpke_http.testing import LocalKeys, make_local_keys
 
 KEY_ID = b"artifact-key"
 PSK = b"a 32-byte minimum artifact credential"
@@ -28,16 +29,17 @@ def main() -> None:
     expected_version = sys.argv[1] if len(sys.argv) > 1 else distribution_version("hpke_http")
     if expected_version != PACKAGE_VERSION or expected_version != distribution_version("hpke_http"):
         raise RuntimeError("installed Python package version does not match the release candidate")
-    if PROTOCOL_ID != "hpke-http/3" or BINDING_ABI_VERSION != 8:
+    if PROTOCOL_ID != "hpke-http/4" or BINDING_ABI_VERSION != 9:
         raise RuntimeError("installed Python binding identity is incoherent")
 
-    keys = generate_key_pair()
-    with Server(keys.private_key, KEY_ID) as key_server:
-        if key_server.public_key != keys.public_key:
-            raise RuntimeError("installed Python server returned the wrong public key")
+    keys = make_local_keys(KEY_ID)
+    with Server(keys.server_private_key, keys.key_record) as key_server:
+        if key_server.key_record is None:
+            raise RuntimeError("installed Python server returned no key record")
+        ServerKey.from_record(key_server.key_record, [keys.root_public_key])
     with (
-        Client(keys.public_key, KEY_ID, PSK, PSK_ID) as client,
-        Server(keys.private_key, KEY_ID) as server,
+        Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID) as client,
+        Server(keys.server_private_key, keys.key_record) as server,
     ):
         protected = client.protect(Request(method=Method.GET, authority="artifact.example.test", path="/smoke"))
         opened = server.preparse(protected.envelope).authenticate(PSK).admit(accepted=True)
@@ -48,8 +50,8 @@ def main() -> None:
 
     body = b"artifact-compression-" * 1024
     with (
-        Client(keys.public_key, KEY_ID, PSK, PSK_ID) as client,
-        Server(keys.private_key, KEY_ID) as server,
+        Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID) as client,
+        Server(keys.server_private_key, keys.key_record) as server,
     ):
         protected = client.protect(
             Request(method=Method.POST, authority="artifact.example.test", path="/compressed", body=body)
@@ -65,8 +67,8 @@ def main() -> None:
             raise RuntimeError("installed Python artifact failed a compressed transaction")
 
     with (
-        Client(keys.public_key, KEY_ID, PSK, PSK_ID) as client,
-        Server(keys.private_key, KEY_ID) as server,
+        Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID) as client,
+        Server(keys.server_private_key, keys.key_record) as server,
     ):
         protected = client.protect(Request(method=Method.GET, authority="artifact.example.test", path="/events"))
         opened = server.preparse(protected.envelope).authenticate(PSK).admit(accepted=True)
@@ -89,10 +91,10 @@ def main() -> None:
             sealer.close()
             opener.close()
 
-    asyncio.run(check_adapter_discovery(keys.private_key))
+    asyncio.run(check_adapter_discovery(keys))
 
 
-async def check_adapter_discovery(private_key: bytes) -> None:
+async def check_adapter_discovery(keys: LocalKeys) -> None:
     """Use the installed host and HTTPX adapter through their public APIs."""
     import httpx
     from starlette.types import Receive, Scope, Send
@@ -127,11 +129,10 @@ async def check_adapter_discovery(private_key: bytes) -> None:
 
     middleware = HPKEMiddleware(
         app,
-        private_key,
-        KEY_ID,
+        keys.server_private_key,
+        keys.key_record,
         resolve,
         admit,
-        key_use_for_s=60,
         transport_path="/protected",
         expected_authority="artifact.example.test",
     )
@@ -143,7 +144,9 @@ async def check_adapter_discovery(private_key: bytes) -> None:
 
     try:
         endpoint = "https://artifact.example.test/protected"
-        async with DiscoveredEndpoint(endpoint, transport=httpx.ASGITransport(app=host)) as source:
+        async with DiscoveredEndpoint(
+            endpoint, trusted_roots=[keys.root_public_key], transport=httpx.ASGITransport(app=host)
+        ) as source:
             for _ in range(2):
                 async with HPKEAsyncClient(source, PSK, PSK_ID) as client:
                     response = await client.get("https://artifact.example.test/items")

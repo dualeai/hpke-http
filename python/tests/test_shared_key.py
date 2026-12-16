@@ -9,8 +9,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from hpke_http import StateError, TransportError
+from hpke_http import ServerKey, StateError, TransportError
 from hpke_http.middleware._shared_key import KeyLease, SharedKey
+from hpke_http.testing import make_local_keys
+from tests.local_keys import record_body
+
+
+def _key(*, use_for_s: int = 60) -> ServerKey:
+    keys = make_local_keys(b"key", use_for_s=use_for_s)
+    return ServerKey.from_record(record_body(keys), [keys.root_public_key])
 
 
 def test_lease_stays_expired_after_wall_clock_moves_back(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -19,13 +26,27 @@ def test_lease_stays_expired_after_wall_clock_moves_back(monkeypatch: pytest.Mon
         "hpke_http.middleware._shared_key.time",
         SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[1]),
     )
-    lease = KeyLease(b"key", bytes(32), 60, now[0], now[1])
+    lease = KeyLease(_key(), now[0], now[1])
     assert lease.valid()
     with pytest.raises(FrozenInstanceError):
-        lease.key_id = b"other"  # pyright: ignore[reportAttributeAccessIssue]
+        lease.server_key = _key()  # pyright: ignore[reportAttributeAccessIssue]
     now[1] += 61
     assert not lease.valid()
     now[1] -= 61
+    assert not lease.valid()
+
+
+def test_lease_ends_at_the_end_date_of_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    key = _key(use_for_s=1_000_000)
+    assert key.expires_at is not None
+    now = [time.monotonic(), key.expires_at - 1.0]
+    monkeypatch.setattr(
+        "hpke_http.middleware._shared_key.time",
+        SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[1]),
+    )
+    lease = KeyLease(key, now[0], now[1])
+    assert lease.valid()
+    now[1] += 1
     assert not lease.valid()
 
 
@@ -33,19 +54,19 @@ def test_lease_stays_expired_after_wall_clock_moves_back(monkeypatch: pytest.Mon
 async def test_failed_get_clears_singleflight_for_next_caller() -> None:
     calls = 0
 
-    async def fetch() -> tuple[bytes, bytes, int]:
+    async def fetch() -> ServerKey:
         nonlocal calls
         calls += 1
         if calls == 1:
             raise TransportError("discovery_network", "GET failed")
-        return b"key", bytes(32), 60
+        return _key()
 
     source = SharedKey(fetch, get_timeout_s=1)
     try:
         with pytest.raises(TransportError, match="GET failed"):
             await source.get()
-        assert (await source.get()).key_id == b"key"
-        assert (await source.get()).key_id == b"key"
+        assert (await source.get()).server_key.key_id == b"key"
+        assert (await source.get()).server_key.key_id == b"key"
         assert calls == 2
     finally:
         await source.aclose()
@@ -53,9 +74,9 @@ async def test_failed_get_clears_singleflight_for_next_caller() -> None:
 
 @pytest.mark.asyncio
 async def test_slow_get_cannot_return_an_expired_key() -> None:
-    async def fetch() -> tuple[bytes, bytes, int]:
+    async def fetch() -> ServerKey:
         await asyncio.sleep(1.05)
-        return b"key", bytes(32), 1
+        return _key(use_for_s=1)
 
     source = SharedKey(fetch, get_timeout_s=2)
     try:
@@ -70,7 +91,7 @@ async def test_slow_get_cannot_return_an_expired_key() -> None:
 async def test_source_close_stops_one_shared_get() -> None:
     entered = asyncio.Event()
 
-    async def fetch() -> tuple[bytes, bytes, int]:
+    async def fetch() -> ServerKey:
         entered.set()
         await asyncio.Event().wait()
         raise AssertionError("GET did not stop")

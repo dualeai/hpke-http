@@ -1,4 +1,4 @@
-"""HTTPX uses one v3 request stream for each logical body shape."""
+"""HTTPX uses one v4 request stream for each logical body shape."""
 
 from __future__ import annotations
 
@@ -8,11 +8,12 @@ from collections.abc import AsyncIterator
 import httpx
 import pytest
 
-from hpke_http import Response, Server, generate_key_pair
+from hpke_http import Response, Server
 from hpke_http.middleware import PinnedKey
-from hpke_http.middleware._discovery import encode_key_record
 from hpke_http.middleware.httpx import DiscoveredEndpoint, HPKEAsyncClient
+from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE
+from tests.local_keys import record_body
 from tests.stream_request import open_stream_request
 
 KEY_ID = b"primary-2026-09"
@@ -24,8 +25,8 @@ LOGICAL_URL = "https://api.example.test/upload"
 
 @pytest.mark.asyncio
 async def test_pinned_key_uses_one_post_for_each_body_shape() -> None:
-    keys = generate_key_pair()
-    server = Server(keys.private_key, KEY_ID)
+    keys = make_local_keys(KEY_ID)
+    server = Server(keys.server_private_key, keys.key_record)
     calls: list[str] = []
     bodies: list[bytes] = []
 
@@ -47,7 +48,7 @@ async def test_pinned_key_uses_one_post_for_each_body_shape() -> None:
 
     try:
         async with HPKEAsyncClient(
-            PinnedKey(keys.public_key, KEY_ID),
+            PinnedKey(keys.server_public_key),
             PSK,
             PSK_ID,
             transport=httpx.MockTransport(transport),
@@ -55,11 +56,12 @@ async def test_pinned_key_uses_one_post_for_each_body_shape() -> None:
         ) as client:
             assert (await client.post(LOGICAL_URL, content=b"bytes")).content == b"ok"
             assert (await client.post(LOGICAL_URL, content=source())).content == b"ok"
-            assert (
-                await client.post(LOGICAL_URL, files={"file": ("one.txt", io.BytesIO(b"file-content"))})
-            ).content == b"ok"
+            caller_file = io.BytesIO(b"file-content")
+            assert (await client.post(LOGICAL_URL, files={"file": ("one.txt", caller_file)})).content == b"ok"
+            assert caller_file.closed is False
         assert calls == ["POST", "POST", "POST"]
         assert bodies[:2] == [b"bytes", b"first-second"]
+        assert b'name="file"' in bodies[2]
         assert b"file-content" in bodies[2]
     finally:
         server.close()
@@ -67,8 +69,8 @@ async def test_pinned_key_uses_one_post_for_each_body_shape() -> None:
 
 @pytest.mark.asyncio
 async def test_discovery_reads_key_before_one_use_source() -> None:
-    keys = generate_key_pair()
-    server = Server(keys.private_key, KEY_ID)
+    keys = make_local_keys(KEY_ID)
+    server = Server(keys.server_private_key, keys.key_record)
     calls: list[str] = []
     source_reads = 0
 
@@ -84,7 +86,7 @@ async def test_discovery_reads_key_before_one_use_source() -> None:
             return httpx.Response(
                 200,
                 headers={"content-type": "application/octet-stream"},
-                content=encode_key_record(KEY_ID, keys.public_key, 60),
+                content=record_body(keys),
             )
         opened = open_stream_request(server, await request.aread(), PSK)
         assert opened.request.body == b"body"
@@ -95,7 +97,9 @@ async def test_discovery_reads_key_before_one_use_source() -> None:
         )
 
     try:
-        async with DiscoveredEndpoint(ENDPOINT, transport=httpx.MockTransport(transport)) as key_source:
+        async with DiscoveredEndpoint(
+            ENDPOINT, trusted_roots=[keys.root_public_key], transport=httpx.MockTransport(transport)
+        ) as key_source:
             async with HPKEAsyncClient(key_source, PSK, PSK_ID) as client:
                 assert (await client.post(LOGICAL_URL, content=source())).content == b"ok"
         assert calls == ["GET", "POST"]

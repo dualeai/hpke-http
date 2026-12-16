@@ -5,8 +5,9 @@
 use hpke_http::{
     Client, Error, HeaderField, Limits, Method, ReplayRequest, ReplayToken, Request, RequestHead,
     Response, ResponseCapability, ResponseMode, ResponseOpener, ResponseRecord, ResponseSealer,
-    ResponseToken, Server, SseSplitter, StartToken, StreamReplayToken, StreamRequestOpener,
-    StreamRequestRecord, StreamRequestSealer, StreamStartToken, build_info, generate_key_pair,
+    ResponseToken, Server, ServerKey, SseSplitter, StartToken, StreamReplayToken,
+    StreamRequestOpener, StreamRequestRecord, StreamRequestSealer, StreamStartToken, TrustedRoots,
+    build_info, generate_key_pair, signing,
 };
 use pyo3::{
     create_exception,
@@ -34,6 +35,15 @@ type NativeHeaders = Vec<(String, String)>;
 type NativeResponse = (u16, NativeHeaders, Vec<u8>);
 type NativeRecord = (String, u16, NativeHeaders, String, Vec<u8>);
 type NativeStreamRecord = (String, Vec<u8>);
+/// Kind, SHA-256 fingerprint, key ID, end date, use time, raw record.
+type NativeKeyFile = (
+    &'static str,
+    Vec<u8>,
+    Option<Vec<u8>>,
+    Option<u64>,
+    Option<u32>,
+    Option<Vec<u8>>,
+);
 
 #[pyfunction]
 fn native_build_info() -> (&'static str, &'static str, u32) {
@@ -42,10 +52,98 @@ fn native_build_info() -> (&'static str, &'static str, u32) {
 }
 
 #[pyfunction]
-fn native_generate_key_pair() -> PyResult<(Vec<u8>, Vec<u8>)> {
-    let pair = generate_key_pair().map_err(native_error)?;
+fn native_generate_key_pair(key_id: &[u8]) -> PyResult<(String, String)> {
+    let pair = generate_key_pair(key_id).map_err(native_error)?;
     let (private_key, public_key) = pair.into_parts();
-    Ok((private_key.to_vec(), public_key))
+    Ok((private_key.to_string(), public_key))
+}
+
+#[pyfunction]
+fn native_generate_root_key_pair() -> PyResult<(String, String)> {
+    let pair = signing::generate_root_key_pair().map_err(native_error)?;
+    let (private_key, public_key) = pair.into_parts();
+    Ok((private_key.to_string(), public_key))
+}
+
+#[pyfunction]
+fn native_sign_key_record(
+    root_private_key: &str,
+    server_public_key: &str,
+    expires_at: u64,
+    use_for_s: u32,
+) -> PyResult<String> {
+    signing::sign_key_record(root_private_key, server_public_key, expires_at, use_for_s)
+        .map_err(native_error)
+}
+
+#[pyfunction]
+fn native_describe_key_file(file: &[u8]) -> PyResult<NativeKeyFile> {
+    let file = signing::describe(file).map_err(native_error)?;
+    let kind = match file.kind {
+        signing::KeyFileKind::RootPrivate => "root private key",
+        signing::KeyFileKind::RootPublic => "root public key",
+        signing::KeyFileKind::ServerPrivate => "server private key",
+        signing::KeyFileKind::ServerPublic => "server public key",
+        signing::KeyFileKind::KeyRecord => "key record",
+    };
+    Ok((
+        kind,
+        file.fingerprint.to_vec(),
+        file.key_id,
+        file.expires_at,
+        file.use_for_s,
+        file.record,
+    ))
+}
+
+#[pyclass(name = "TrustedRoots", module = "hpke_http._native", frozen)]
+struct NativeTrustedRoots {
+    inner: TrustedRoots,
+}
+
+#[pymethods]
+impl NativeTrustedRoots {
+    #[new]
+    #[allow(clippy::needless_pass_by_value)]
+    fn new(roots: Vec<String>) -> PyResult<Self> {
+        let inner = TrustedRoots::new(&roots).map_err(native_error)?;
+        Ok(Self { inner })
+    }
+}
+
+#[pyclass(name = "ServerKey", module = "hpke_http._native", frozen)]
+struct NativeServerKey {
+    inner: ServerKey,
+}
+
+#[pymethods]
+impl NativeServerKey {
+    #[staticmethod]
+    fn from_record(record: &[u8], roots: &NativeTrustedRoots) -> PyResult<Self> {
+        let inner = ServerKey::from_record(record, &roots.inner).map_err(native_error)?;
+        Ok(Self { inner })
+    }
+
+    #[staticmethod]
+    fn pinned(public_key: &str) -> PyResult<Self> {
+        let inner = ServerKey::pinned(public_key).map_err(native_error)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn key_id(&self) -> Vec<u8> {
+        self.inner.key_id().to_vec()
+    }
+
+    #[getter]
+    fn expires_at(&self) -> Option<u64> {
+        self.inner.expires_at()
+    }
+
+    #[getter]
+    fn use_for_s(&self) -> Option<u32> {
+        self.inner.use_for_s()
+    }
 }
 
 #[pyclass(name = "Client", module = "hpke_http._native")]
@@ -56,16 +154,13 @@ struct NativeClient {
 #[pymethods]
 impl NativeClient {
     #[new]
-    #[pyo3(signature = (recipient_public_key, recipient_key_id, psk, psk_id, limits))]
     fn new(
-        recipient_public_key: &[u8],
-        recipient_key_id: Vec<u8>,
+        server_key: &NativeServerKey,
         psk: Vec<u8>,
         psk_id: Vec<u8>,
         limits: NativeLimitTuple,
     ) -> PyResult<Self> {
-        let limits = make_limits(limits)?;
-        let inner = Client::new(recipient_public_key, recipient_key_id, psk, psk_id, limits)
+        let inner = Client::new(server_key.inner.clone(), psk, psk_id, make_limits(limits))
             .map_err(native_error)?;
         Ok(Self { inner })
     }
@@ -218,21 +313,16 @@ struct NativeServer {
 #[pymethods]
 impl NativeServer {
     #[new]
-    #[pyo3(signature = (recipient_private_key, recipient_key_id, limits, accepted_keys=None))]
+    #[allow(clippy::needless_pass_by_value)]
     fn new(
-        recipient_private_key: &[u8],
-        recipient_key_id: Vec<u8>,
+        private_key: &str,
+        public_key: &str,
+        accepted_keys: Vec<(String, String)>,
         limits: NativeLimitTuple,
-        accepted_keys: Option<Vec<(Vec<u8>, Vec<u8>)>>,
     ) -> PyResult<Self> {
-        let limits = make_limits(limits)?;
-        let inner = Server::with_accepted_keys(
-            recipient_private_key,
-            recipient_key_id,
-            accepted_keys.unwrap_or_default(),
-            limits,
-        )
-        .map_err(native_error)?;
+        let limits = make_limits(limits);
+        let inner = Server::with_accepted_keys(private_key, public_key, &accepted_keys, limits)
+            .map_err(native_error)?;
         Ok(Self { inner })
     }
 
@@ -250,10 +340,6 @@ impl NativeServer {
         })
     }
 
-    fn max_complete_envelope_len(&self) -> PyResult<usize> {
-        self.inner.max_complete_envelope_len().map_err(native_error)
-    }
-
     fn stream_start_length(&self, input: &[u8]) -> PyResult<Option<usize>> {
         self.inner.stream_start_length(input).map_err(native_error)
     }
@@ -267,8 +353,8 @@ impl NativeServer {
     }
 
     #[getter]
-    fn public_key(&self) -> Vec<u8> {
-        self.inner.public_key()
+    fn key_record(&self) -> Option<Vec<u8>> {
+        self.inner.key_record().map(<[u8]>::to_vec)
     }
 
     fn __repr__(&self) -> String {
@@ -385,9 +471,7 @@ impl NativeOpenedStreamRequest {
         offset: usize,
     ) -> PyResult<(usize, Option<NativeStreamRecord>)> {
         let reader = self.reader.as_mut().ok_or_else(continuation_consumed)?;
-        let input = input
-            .get(offset..)
-            .ok_or_else(|| PyValueError::new_err("offset exceeds input length"))?;
+        let input = unread(&input, offset)?;
         let result = py.detach(|| reader.feed(input)).map_err(native_error);
         if result.is_err() {
             self.reader = None;
@@ -599,9 +683,7 @@ impl NativeResponseOpener {
         offset: usize,
     ) -> PyResult<(usize, Option<NativeRecord>)> {
         let inner = self.inner.as_mut().ok_or_else(continuation_consumed)?;
-        let input = input
-            .get(offset..)
-            .ok_or_else(|| PyValueError::new_err("offset exceeds input length"))?;
+        let input = unread(&input, offset)?;
         let (used, record) = py.detach(|| inner.feed(input)).map_err(native_error)?;
         let record = match record {
             Some(ResponseRecord::Start(head)) => Some((
@@ -645,7 +727,6 @@ struct NativeResponseSealer {
 
 #[pymethods]
 impl NativeResponseSealer {
-    // PyO3 owns this byte view while the GIL is released.
     #[allow(clippy::needless_pass_by_value)]
     fn seal_finite_body(
         &mut self,
@@ -657,7 +738,6 @@ impl NativeResponseSealer {
             .map_err(native_error)
     }
 
-    // PyO3 owns this byte view while the GIL is released.
     #[allow(clippy::needless_pass_by_value)]
     fn seal_sse_block(&mut self, py: Python<'_>, block: PyBackedBytes) -> PyResult<Vec<u8>> {
         let inner = self.inner.as_mut().ok_or_else(continuation_consumed)?;
@@ -691,7 +771,6 @@ impl NativeSseSplitter {
         }
     }
 
-    // PyO3 owns this byte view while the GIL is released.
     #[allow(clippy::needless_pass_by_value)]
     #[pyo3(signature = (input, offset=0, max_bytes=None))]
     fn feed(
@@ -702,9 +781,7 @@ impl NativeSseSplitter {
         max_bytes: Option<usize>,
     ) -> PyResult<(usize, Option<Vec<u8>>)> {
         let inner = self.inner.as_mut().ok_or_else(continuation_consumed)?;
-        let input = input
-            .get(offset..)
-            .ok_or_else(|| PyValueError::new_err("offset exceeds input length"))?;
+        let input = unread(&input, offset)?;
         let input = &input[..max_bytes.unwrap_or(input.len()).min(input.len())];
         py.detach(|| inner.feed(input)).map_err(native_error)
     }
@@ -721,7 +798,8 @@ impl NativeSseSplitter {
     }
 }
 
-fn make_limits(values: NativeLimitTuple) -> PyResult<Limits> {
+/// The engine checks them when it makes a client or a server.
+fn make_limits(values: NativeLimitTuple) -> Limits {
     let (max_body_len, max_header_bytes, max_header_count, max_target_len, max_request_bytes) =
         values;
     let defaults = Limits::default();
@@ -732,8 +810,13 @@ fn make_limits(values: NativeLimitTuple) -> PyResult<Limits> {
         max_target_len: max_target_len.unwrap_or(defaults.max_target_len),
         max_request_bytes: max_request_bytes.unwrap_or(defaults.max_request_bytes),
     }
-    .validate()
-    .map_err(native_error)
+}
+
+/// The bytes after the ones that earlier calls used.
+fn unread(input: &[u8], offset: usize) -> PyResult<&[u8]> {
+    input
+        .get(offset..)
+        .ok_or_else(|| PyValueError::new_err("offset exceeds input length"))
 }
 
 fn parse_method(value: &str) -> PyResult<Method> {
@@ -751,18 +834,12 @@ fn import_headers(headers: Vec<(String, String)>) -> Vec<HeaderField> {
         .collect()
 }
 
+/// The engine lets only ASCII through.
 fn export_headers(headers: Vec<HeaderField>) -> PyResult<Vec<(String, String)>> {
+    let text = |bytes| String::from_utf8(bytes).map_err(|_| native_error(Error::MalformedEnvelope));
     headers
         .into_iter()
-        .map(|field| {
-            let name = String::from_utf8(field.name).map_err(|_| {
-                NativeError::new_err(("malformed_envelope", "invalid UTF-8 header name"))
-            })?;
-            let value = String::from_utf8(field.value).map_err(|_| {
-                NativeError::new_err(("malformed_envelope", "invalid UTF-8 header value"))
-            })?;
-            Ok((name, value))
-        })
+        .map(|field| Ok((text(field.name)?, text(field.value)?)))
         .collect()
 }
 
@@ -783,10 +860,16 @@ fn continuation_consumed() -> PyErr {
 }
 
 #[pymodule]
-fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pyo3(name = "_native")]
+fn native_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("NativeError", module.py().get_type::<NativeError>())?;
     module.add_function(wrap_pyfunction!(native_build_info, module)?)?;
     module.add_function(wrap_pyfunction!(native_generate_key_pair, module)?)?;
+    module.add_function(wrap_pyfunction!(native_generate_root_key_pair, module)?)?;
+    module.add_function(wrap_pyfunction!(native_sign_key_record, module)?)?;
+    module.add_function(wrap_pyfunction!(native_describe_key_file, module)?)?;
+    module.add_class::<NativeTrustedRoots>()?;
+    module.add_class::<NativeServerKey>()?;
     module.add_class::<NativeClient>()?;
     module.add_class::<NativeProtectedRequest>()?;
     module.add_class::<NativeStreamRequestSealer>()?;

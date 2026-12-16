@@ -4,8 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import json as json_module
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import ExitStack
+from functools import partial
 from http import HTTPStatus
 from typing import Any, cast
 from urllib.parse import urlencode
@@ -20,14 +30,16 @@ from hpke_http.middleware._discovery import (
     PinnedKey,
     make_discovered_client,
     read_key_record,
+    reject_options,
     same_origin,
+    start_request,
     validate_client_configuration,
     validate_endpoint,
     validate_key_response,
     validate_target_origin,
+    validate_trusted_roots,
 )
-from hpke_http.middleware._native_async import run_native
-from hpke_http.middleware._records import CheckedStream, seal_request_chunk
+from hpke_http.middleware._records import CheckedStream, StreamContext, seal_request, seal_request_chunk
 from hpke_http.middleware._shared_key import KeyLease, SharedKey
 from hpke_http.protocol import (
     Client,
@@ -36,6 +48,7 @@ from hpke_http.protocol import (
     ProtectedRequest,
     ProtocolError,
     RequestHead,
+    ServerKey,
     StateError,
     StreamRequestSealer,
 )
@@ -51,6 +64,7 @@ from hpke_http.transport import (
 
 _DEFAULT_LIMITS = Limits()
 _CLIENT_ERROR_STATUS = 400
+_FORBIDDEN_OPTIONS = {"auth", "base_url", "cookie_jar", "cookies", "headers", "transport_endpoint"}
 
 
 class HPKEResponse:
@@ -155,48 +169,43 @@ class HPKEResponse:
 class _RequestContextManager:
     def __init__(self, coroutine: Any) -> None:
         self._coroutine = coroutine
-        self._response: HPKEResponse | None = None
 
     def __await__(self) -> Any:
         return self._coroutine.__await__()
 
     async def __aenter__(self) -> HPKEResponse:
-        response = await self._coroutine
-        self._response = response
-        return response
+        return await self._coroutine
 
     async def __aexit__(self, *_exc_info: object) -> None:
-        if self._response is not None:
-            self._response.release()
+        """Do nothing; the outer reply is already closed."""
 
 
 class DiscoveredEndpoint:
-    """Share one checked key and one aiohttp session for one endpoint.
+    """Share one checked server key and one aiohttp session for one endpoint.
 
-    Set connector and session options here. Use this source on one event
-    loop. A cancelled caller does not stop a GET needed by other callers.
+    ``trusted_roots`` holds the root public keys of the service as PEM text.
+    The client uses only a server key that one of them signed.
+    ``get_timeout_s`` limits one key GET, in seconds. Set connector and session
+    options here. Make and use this source inside one running event loop. A
+    cancelled caller does not stop a GET needed by other callers.
+
+    Raises:
+        TransportError: ``invalid_target`` for a wrong endpoint URL.
+        ProtocolError: ``invalid_configuration`` for a wrong or empty root list.
     """
 
     def __init__(
         self,
         endpoint: str,
         *,
+        trusted_roots: Sequence[str],
         get_timeout_s: float = 10.0,
         connector: aiohttp.BaseConnector | None = None,
         **session_options: Any,
     ) -> None:
         endpoint = validate_endpoint(endpoint)
-        forbidden = {
-            "auth",
-            "connector",
-            "cookie_jar",
-            "cookies",
-            "headers",
-            "base_url",
-            "transport_endpoint",
-        }.intersection(session_options)
-        if forbidden:
-            raise ValueError(f"outer transport cannot use request defaults: {', '.join(sorted(forbidden))}")
+        self._trusted_roots = validate_trusted_roots(trusted_roots)
+        reject_options(session_options, _FORBIDDEN_OPTIONS, "outer transport cannot use request defaults")
         if session_options.pop("trust_env", False) is not False:
             raise ValueError("outer transport cannot use ambient proxy credentials: trust_env")
         self._endpoint = URL(endpoint)
@@ -214,7 +223,7 @@ class DiscoveredEndpoint:
         """Return the full HTTPS endpoint bound to this source."""
         return str(self._endpoint)
 
-    async def _fetch_key(self) -> tuple[bytes, bytes, int]:
+    async def _fetch_key(self) -> ServerKey:
         try:
             response = await self._http.get(
                 self._endpoint,
@@ -233,7 +242,7 @@ class DiscoveredEndpoint:
                 response.headers.getall("content-type", ()),
                 response.headers.getall("content-encoding", ()),
             )
-            return await read_key_record(response.content.iter_chunked(64 * 1024))
+            return await read_key_record(response.content.iter_chunked(64 * 1024), self._trusted_roots)
         except (aiohttp.ClientError, TimeoutError) as error:
             raise TransportError("discovery_network", "key GET failed") from error
         finally:
@@ -242,7 +251,7 @@ class DiscoveredEndpoint:
     async def get_key(self) -> KeyLease:
         """Get a lease and share a needed GET with other callers.
 
-        The lease has ``key_id``, ``public_key``, and ``valid()``.
+        The lease has ``server_key`` and ``valid()``.
         Its remaining life can end before the caller starts a POST.
         """
         return await self._key.get()
@@ -269,7 +278,9 @@ class HPKEClientSession:
     supplies the endpoint URL. Set its connector and session options on the
     source. ``PinnedKey`` uses its fixed key and requires ``endpoint=``;
     the client then owns its outer session. Set connector and
-    session options on that client. Session default credentials, cookies,
+    session options on that client, and make it inside a running event loop.
+    Request URLs must have the origin of the endpoint, or ``target_origin`` if
+    you set it. Session default credentials, cookies,
     headers, and environment proxy state are rejected or disabled. This is a
     supported subset, not a drop-in ``ClientSession``.
     Every body uses protected records.
@@ -302,25 +313,15 @@ class HPKEClientSession:
             endpoint = validate_endpoint(endpoint)
         target_key = validate_target_origin(target_origin, endpoint)
         validate_client_configuration(psk, psk_id, limits)
-        sensitive_options = {
-            "auth",
-            "connector",
-            "cookie_jar",
-            "cookies",
-            "headers",
-            "base_url",
-            "transport_endpoint",
-        }.intersection(session_options)
-        if sensitive_options:
-            names = ", ".join(sorted(sensitive_options))
-            msg = f"outer transport session cannot use credential-bearing defaults: {names}"
-            raise ValueError(msg)
+        reject_options(
+            session_options, _FORBIDDEN_OPTIONS, "outer transport session cannot use credential-bearing defaults"
+        )
         if session_options.pop("trust_env", False) is not False:
             raise ValueError("outer transport session cannot use ambient proxy or netrc state: trust_env")
 
         with ExitStack() as cleanup:
             client = (
-                Client(key_source.public_key, key_source.key_id, psk, psk_id, limits=limits)
+                Client(ServerKey.pinned(key_source.public_key), psk, psk_id, limits=limits)
                 if isinstance(key_source, PinnedKey)
                 else None
             )
@@ -383,9 +384,26 @@ class HPKEClientSession:
         data: object = None,
         json: object = None,
         timeout: aiohttp.ClientTimeout | None = None,
-    ) -> _StreamContext:
-        """Open a context-owned reply after its START record passes."""
-        return _StreamContext(self, method, url, params, headers, data, json, timeout)
+    ) -> StreamContext[HPKEStreamResponse]:
+        """Open a reply with ``async with`` after its START record passes.
+
+        Without ``timeout=`` there is no total or read timeout. Read the body
+        once: use ``iter_sse()`` if ``mode`` is ``"sse"``, or ``read()`` if it
+        is ``"finite"``.
+        """
+        return StreamContext(
+            partial(
+                self._open_stream,
+                method,
+                url,
+                params=params,
+                headers=headers,
+                data=data,
+                json=json,
+                timeout=timeout,
+                live=True,
+            )
+        )
 
     def request(
         self,
@@ -404,7 +422,15 @@ class HPKEClientSession:
         Bodies can be bytes, text, form mappings, ``aiohttp.FormData``, or async
         byte iterables. Use ``json`` for JSON-compatible data. The complete
         response authenticates before the context manager yields
-        :class:`HPKEResponse`.
+        :class:`HPKEResponse`. The app may have run the request even if this
+        call fails.
+
+        Raises:
+            TransportError: For target, key GET, network, outer-response, and
+                content-coding errors.
+            ProtocolError: For protected-message failures. A request body or a
+                response over its limit gives ``limit_exceeded``.
+            StateError: If the client is closed or the reply is SSE.
         """
         return _RequestContextManager(
             self._request(
@@ -506,7 +532,6 @@ class HPKEClientSession:
             raise ProtocolError("unsupported_method", "request method is not supported by hpke-http") from error
         logical_headers = filter_request_headers(fields.items())
 
-        protected: ProtectedRequest | None = None
         sealer: StreamRequestSealer | None = None
         response_right: list[ProtectedRequest] = []
         payload: aiohttp.payload.Payload | None = None
@@ -530,27 +555,11 @@ class HPKEClientSession:
                 headers=logical_headers,
             )
 
-            async def begin(selected: Client) -> tuple[StreamRequestSealer, bytes]:
-                try:
-                    return await run_native(selected.begin_stream, head)
-                except ProtocolError as error:
-                    if selected is not self._client and error.code in {"invalid_configuration", "crypto_failure"}:
-                        raise TransportError(
-                            "discovery_response", "key endpoint returned an unusable public key"
-                        ) from error
-                    raise
-
-            sealer, first = await begin(client)
-            if lease is not None and not lease.valid():
-                sealer.close()
-                if client is not self._client:
-                    client.close()
-                client, lease = await self._discover_client()
-                sealer, first = await begin(client)
+            sealer, first, lease = await start_request(client, lease, self._discover_client, head)
             source: bytes | AsyncIterable[bytes] | aiohttp.payload.Payload = (
                 payload if payload is not None else cast(AsyncIterable[bytes], data) if source_backed else body
             )
-            outer_data = _encode_request(sealer, first, source, response_right, lease)
+            outer_data = seal_request(sealer, first, _request_frames(sealer, source), lease, response_right)
         except BaseException:
             if payload is not None:
                 await payload.close()
@@ -600,9 +609,8 @@ class HPKEClientSession:
                 _check_outer(outer)
                 if not response_right:
                     raise TransportError("network_error", "request ended before its protected END")
-                protected = response_right.pop()
                 driver = CheckedStream(
-                    protected.into_opener(), outer.content.iter_chunked(64 * 1024), _close_outer(outer)
+                    response_right[0].into_opener(), outer.content.iter_chunked(64 * 1024), _close_outer(outer)
                 )
                 await driver.start()
                 filtered = filter_response_headers((field.name, field.value) for field in driver.headers)
@@ -624,8 +632,6 @@ class HPKEClientSession:
                 raise
         finally:
             sealer.close()
-            if protected is not None:
-                protected.close()
             for right in response_right:
                 right.close()
             if payload is not None:
@@ -636,7 +642,7 @@ class HPKEClientSession:
         if source is None:
             raise StateError("client has no discovered endpoint")
         lease = await source.get_key()
-        client = make_discovered_client(lease.public_key, lease.key_id, self._psk, self._psk_id, self._limits)
+        client = make_discovered_client(lease.server_key, self._psk, self._psk_id, self._limits)
         return client, lease
 
     def _resolve(self, value: str | URL) -> URL:
@@ -652,7 +658,11 @@ class HPKEClientSession:
 
 
 class HPKEStreamResponse:
-    """Checked head and one context-owned aiohttp body reader."""
+    """Checked head and one context-owned aiohttp body reader.
+
+    ``mode`` is ``"sse"`` or ``"finite"``. The wrong reader or a second reader
+    raises ``StateError``.
+    """
 
     def __init__(
         self,
@@ -693,46 +703,6 @@ class HPKEStreamResponse:
         await self._driver.aclose()
 
 
-class _StreamContext:
-    def __init__(
-        self,
-        client: HPKEClientSession,
-        method: str,
-        url: str | URL,
-        params: Mapping[str, str | int | float] | None,
-        headers: Mapping[str, str] | Iterable[tuple[str, str]] | None,
-        data: object,
-        json: object,
-        timeout: aiohttp.ClientTimeout | None,
-    ) -> None:
-        self._client = client
-        self._method = method
-        self._url = url
-        self._params = params
-        self._headers = headers
-        self._data = data
-        self._json = json
-        self._timeout = timeout
-        self._response: HPKEStreamResponse | None = None
-
-    async def __aenter__(self) -> HPKEStreamResponse:
-        self._response = await self._client._open_stream(  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-            self._method,
-            self._url,
-            params=self._params,
-            headers=self._headers,
-            data=self._data,
-            json=self._json,
-            timeout=self._timeout,
-            live=True,
-        )
-        return self._response
-
-    async def __aexit__(self, *_exc_info: object) -> None:
-        if self._response is not None:
-            await self._response.aclose()
-
-
 def _check_outer(response: aiohttp.ClientResponse) -> None:
     validate_outer_response(
         response.status,
@@ -748,58 +718,46 @@ def _close_outer(response: aiohttp.ClientResponse) -> Callable[[], Awaitable[Non
     return close
 
 
-async def _encode_request(
-    sealer: StreamRequestSealer,
-    first: bytes,
-    source: bytes | AsyncIterable[bytes] | aiohttp.payload.Payload,
-    response_right: list[ProtectedRequest],
-    lease: KeyLease | None,
-) -> AsyncIterator[bytes]:
-    try:
-        if lease is not None and not lease.valid():
-            raise TransportError("discovery_expired", "key lifetime ended before protected POST")
-        yield first
-        if isinstance(source, aiohttp.payload.Payload):
-            queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(maxsize=1)
+async def _request_frames(
+    sealer: StreamRequestSealer, source: bytes | AsyncIterable[bytes] | aiohttp.payload.Payload
+) -> AsyncGenerator[bytes, None]:
+    if isinstance(source, aiohttp.payload.Payload):
+        # An aiohttp payload can only write to a writer. This queue turns its writes into an iterator.
+        queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(maxsize=1)
 
-            class Writer:
-                async def write(self, part: bytes) -> None:
-                    async for frame in seal_request_chunk(sealer, part):
-                        await queue.put(frame)
+        class Writer:
+            async def write(self, part: bytes) -> None:
+                async for frame in seal_request_chunk(sealer, part):
+                    await queue.put(frame)
 
-            async def produce() -> None:
-                try:
-                    await source.write(cast(Any, Writer()))
-                except Exception as error:  # noqa: BLE001
-                    await queue.put(error)
-                else:
-                    await queue.put(None)
-
-            producer = asyncio.create_task(produce())
+        async def produce() -> None:
             try:
-                while True:
-                    item = await queue.get()
-                    if item is None:
-                        break
-                    if isinstance(item, Exception):
-                        raise item
-                    yield item
-                await producer
-            finally:
-                producer.cancel()
-                await asyncio.gather(producer, return_exceptions=True)
-        elif isinstance(source, bytes):
-            async for frame in seal_request_chunk(sealer, source):
+                await source.write(cast(Any, Writer()))
+            except Exception as error:  # noqa: BLE001
+                await queue.put(error)
+            else:
+                await queue.put(None)
+
+        producer = asyncio.create_task(produce())
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+            await producer
+        finally:
+            producer.cancel()
+            await asyncio.gather(producer, return_exceptions=True)
+    elif isinstance(source, bytes):
+        async for frame in seal_request_chunk(sealer, source):
+            yield frame
+    else:
+        async for chunk in source:
+            async for frame in seal_request_chunk(sealer, chunk):
                 yield frame
-        else:
-            async for chunk in source:
-                async for frame in seal_request_chunk(sealer, chunk):
-                    yield frame
-        end, right = await run_native(sealer.finish)
-        response_right.append(right)
-        yield end
-    finally:
-        sealer.close()
 
 
 def _encode_body(data: object, json: object) -> tuple[bytes, str | None]:

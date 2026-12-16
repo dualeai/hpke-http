@@ -9,8 +9,9 @@ from typing import Any, cast
 import pytest
 from starlette.types import Message, Receive, Scope, Send
 
-from hpke_http import Client, Method, Request, Response, generate_key_pair
+from hpke_http import Client, Method, Request, Response, ServerKey
 from hpke_http.middleware.fastapi import HPKEMiddleware
+from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE
 
 pytestmark = pytest.mark.benchmark
@@ -19,11 +20,10 @@ _REPLY_STATUS = 200
 
 @pytest.mark.parametrize("event_size", [64 * 1024, 8 * 1024 * 1024 + 4096], ids=["64KiB-events", "one-event"])
 def test_asgi_upload_8_mib(benchmark: Any, event_size: int) -> None:
-    keys = generate_key_pair()
-    key_id = b"benchmark-key"
+    keys = make_local_keys(b"benchmark-key")
     psk = b"a 32-byte minimum benchmark credential"
     clear = os.urandom(8 * 1024 * 1024)
-    client = Client(keys.public_key, key_id, psk, b"benchmark-tenant")
+    client = Client(ServerKey.pinned(keys.server_public_key), psk, b"benchmark-tenant")
 
     async def resolve(_psk_id: bytes, _scope: Scope) -> bytes:
         return psk
@@ -42,7 +42,7 @@ def test_asgi_upload_8_mib(benchmark: Any, event_size: int) -> None:
         await send({"type": "http.response.body", "body": received.to_bytes(8, "big"), "more_body": False})
 
     middleware = HPKEMiddleware(
-        app, keys.private_key, key_id, resolve, admit, key_use_for_s=60, transport_path="/protected"
+        app, keys.server_private_key, keys.key_record, resolve, admit, transport_path="/protected"
     )
     scope = cast(
         Scope,

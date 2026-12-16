@@ -6,7 +6,7 @@ Import adapters from their dependency-specific modules:
 - ``hpke_http.middleware.aiohttp.HPKEClientSession``
 - ``hpke_http.middleware.fastapi.HPKEMiddleware`` for FastAPI and Starlette
 
-The adapters use ``hpke-http/3``. Share a discovered endpoint across clients,
+The adapters use ``hpke-http/4``. Share a discovered endpoint across clients,
 or use ``PinnedKey`` when the public key is known.
 """
 
