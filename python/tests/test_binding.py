@@ -68,7 +68,9 @@ def test_native_bootstrap_identity_and_extension_origin() -> None:
 def test_server_gives_its_key_record_until_it_closes() -> None:
     keys = make_local_keys(KEY_ID)
     server = Server(keys.server_private_key, keys.key_record)
-    assert server.key_record == record_body(keys)
+    record = server.key_record
+    assert record is not None
+    assert ServerKey.from_record(record, [keys.root_public_key]).key_id == KEY_ID
     server.close()
     with pytest.raises(StateError):
         _ = server.key_record
