@@ -51,6 +51,7 @@ from hpke_http.protocol import (
     ServerKey,
     StateError,
     StreamRequestSealer,
+    _as_bytes,  # pyright: ignore[reportPrivateUsage]
 )
 from hpke_http.transport import (
     REQUEST_MEDIA_TYPE,
@@ -316,7 +317,7 @@ class HPKEClientSession:
                 raise ValueError("endpoint is required with PinnedKey")
             endpoint = validate_endpoint(endpoint)
         target_key = validate_target_origin(target_origin, endpoint)
-        validate_client_configuration(psk, psk_id, limits)
+        psk, psk_id = validate_client_configuration(psk, psk_id, limits)
         reject_options(
             session_options, _FORBIDDEN_OPTIONS, "outer transport session cannot use credential-bearing defaults"
         )
@@ -347,8 +348,8 @@ class HPKEClientSession:
         self._endpoint = URL(endpoint)
         self._target_origin = target_key
         self._client = client
-        self._psk = bytes(psk) if source is not None else b""
-        self._psk_id = bytes(psk_id)
+        self._psk = psk if source is not None else b""
+        self._psk_id = psk_id
         self._limits = limits
         self._closed = False
         self._streams: set[HPKEStreamResponse] = set()
@@ -741,7 +742,7 @@ async def _request_chunks(
         class Writer:
             async def write(self, part: bytes) -> None:
                 # The payload can use its buffer again after this call.
-                await queue.put(bytes(part))
+                await queue.put(_as_bytes(part))
 
         async def produce() -> None:
             try:

@@ -407,9 +407,13 @@ Errors of the protected call have a stable `code`:
 - `ProtocolError`: a check of the engine failed. `StateError` is a `ProtocolError` for a
   closed or used object, or for the wrong body reader.
 
-Bad arguments raise `TypeError` or `ValueError`. A 4xx or 5xx reply of your app is a
-normal reply: call `raise_for_status()` to raise on it. That exception can hold the
-clear app URL.
+Bad arguments raise `TypeError` or `ValueError`. A PSK, an ID, or a bytes argument of
+a low-level object can be `bytes`, `bytearray`, `memoryview`, or another bytes-like
+object. A number or a list raises `TypeError`. Give a complete binary body in `content`
+or `data` as `bytes`.
+
+A 4xx or 5xx reply of your app is a normal reply: call `raise_for_status()` to raise
+on it. That exception can hold the clear app URL.
 
 | `code` | Cause and check |
 | --- | --- |

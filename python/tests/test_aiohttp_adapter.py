@@ -252,6 +252,46 @@ async def test_aiohttp_pinned_form_and_async_data_use_one_post() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_form_chunk_that_is_not_bytes_stops_the_upload() -> None:
+    keys = make_local_keys(KEY_ID)
+
+    async def source() -> AsyncIterator[bytes]:
+        yield b"first-"
+        # bytes(5) would send five zero bytes with no error.
+        yield cast("bytes", 5)
+
+    async def transport(request: web.Request) -> web.Response:
+        await request.read()
+        return web.Response(status=500)
+
+    async with _https_endpoint(transport) as (endpoint, connector):
+        async with HPKEClientSession(
+            PinnedKey(keys.server_public_key),
+            PSK,
+            PSK_ID,
+            target_origin="https://api.example.test",
+            connector=connector,
+            endpoint=str(endpoint),
+        ) as session:
+            form = aiohttp.FormData()
+            form.add_field("upload", source(), filename="one.bin", content_type="application/octet-stream")
+            with pytest.raises(TransportError) as captured:
+                await session.post("https://api.example.test/upload", data=form)
+    # A complete upload would give outer_status for the reply 500. aiohttp wraps the error of the chunk.
+    assert captured.value.code == "network_error"
+    assert captured.value.__cause__ is not None
+    assert isinstance(captured.value.__cause__.__cause__, TypeError)
+
+
+@pytest.mark.asyncio
+async def test_a_discovered_source_refuses_a_psk_that_is_not_bytes() -> None:
+    # The pinned key path checks it in Client. bytes([1] * 40) would give a 40-byte PSK with no error.
+    async with DiscoveredEndpoint("https://api.example.test/protected", trusted_roots=[UNUSED_ROOT]) as source:
+        with pytest.raises(TypeError, match="bytes-like object is required"):
+            HPKEClientSession(source, [1] * 40, PSK_ID)  # pyright: ignore[reportArgumentType]
+
+
+@pytest.mark.asyncio
 async def test_buffered_aiohttp_response_accessors() -> None:
     response = HPKEResponse(
         status=404,

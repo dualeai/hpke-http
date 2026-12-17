@@ -322,6 +322,20 @@ async def test_asgi_middleware_rejects_nonempty_bodyless_statuses(status: int) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("body", [5, [1, 2]])
+async def test_asgi_middleware_refuses_an_app_body_that_is_not_bytes(body: object) -> None:
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        # bytes(5) would give the client five zero bytes with status 200.
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+
+    with _exchange(app) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope)
+        assert messages[0]["status"] == 500
+        assert messages[1]["body"] == b"application returned an invalid ASGI response"
+
+
+@pytest.mark.asyncio
 async def test_asgi_middleware_accepts_none_raw_path() -> None:
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
         await send({"type": "http.response.start", "status": 200, "headers": []})

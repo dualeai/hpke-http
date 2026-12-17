@@ -26,6 +26,7 @@ from hpke_http.protocol import (
     Server,
     SseSplitter,
     StreamResponseRight,
+    _as_bytes,  # pyright: ignore[reportPrivateUsage]
     max_body_len,
 )
 from hpke_http.transport import (
@@ -356,7 +357,7 @@ class _ResponseSink:
             return
         if message_type != "http.response.body" or self._status is None or self.complete:
             raise _ResponseCaptureError("application emitted an invalid ASGI response sequence")
-        chunk = bytes(message.get("body", b""))
+        chunk = _as_bytes(message.get("body", b""))
         more_body = bool(message.get("more_body", False))
         if self._sse is not None:
             await self._send_sse_body(*self._sse, chunk, more_body=more_body)

@@ -19,6 +19,7 @@ from hpke_http.protocol import (
     ResponseOpener,
     StateError,
     StreamRequestSealer,
+    _as_bytes,  # pyright: ignore[reportPrivateUsage]
 )
 from hpke_http.transport import TransportError
 
@@ -39,7 +40,7 @@ async def seal_request(
         held = 0
         async with aclosing(chunks):
             async for chunk in chunks:
-                data = bytes(chunk)
+                data = _as_bytes(chunk)
                 offset = 0
                 while offset < len(data):
                     part = data[offset : offset + STREAM_DATA_LEN]

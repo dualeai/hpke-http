@@ -210,7 +210,7 @@ class HPKEAsyncClient:
                 raise ValueError("endpoint is required with PinnedKey")
             endpoint = validate_endpoint(endpoint)
         target_key = validate_target_origin(target_origin, endpoint)
-        validate_client_configuration(psk, psk_id, limits)
+        psk, psk_id = validate_client_configuration(psk, psk_id, limits)
         reject_options(client_options, _FORBIDDEN_OPTIONS, "outer transport cannot use ambient request state")
         if client_options.pop("trust_env", False) is not False:
             raise ValueError("outer transport cannot use ambient proxy credentials: trust_env")
@@ -243,8 +243,8 @@ class HPKEAsyncClient:
         self._client = client
         self._endpoint = httpx.URL(endpoint)
         self._target_origin = target_key
-        self._psk = bytes(psk) if self._source is not None else b""
-        self._psk_id = bytes(psk_id)
+        self._psk = psk if self._source is not None else b""
+        self._psk_id = psk_id
         self._limits = limits
         self._closed = False
         self._streams: set[HPKEStreamResponse] = set()
