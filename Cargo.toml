@@ -43,6 +43,11 @@ panic = "deny"
 [profile.dev.package."*"]
 opt-level = 3
 
+# Generic RustCrypto and zstd code compiles in this crate, so the setting for dependencies
+# does not reach it. Dev builds and tests use this setting; release builds do not.
+[profile.dev.package.hpke-http]
+opt-level = 1
+
 # The Node add-on. A panic must become a JavaScript error, so it does not abort.
 [profile.addon]
 inherits = "release"
