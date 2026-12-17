@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
 
 import {
@@ -30,6 +31,8 @@ const PSK_ID = new TextEncoder().encode("tenant-42");
 const WIRE_CORPUS = JSON.parse(
   await readFile(new URL("../../rust/hpke-http/tests/vectors/protocol-v4.json", import.meta.url), "utf8"),
 );
+
+const execFileAsync = promisify(execFile);
 
 function fromHex(value) {
   return Uint8Array.from(Buffer.from(value, "hex"));
@@ -541,20 +544,22 @@ test("text and number lists are never taken for secret bytes", async () => {
 });
 
 /** Run `initialize` in a new process, because it keeps its result. */
-function initializeError(setup) {
+async function initializeError(setup) {
   const script = `${setup}; const { initialize } = await import("./dist/node.js");
     try { await initialize(); console.log("loaded"); } catch (error) { console.log(error.name, error.message); }`;
-  const options = { cwd: new URL("..", import.meta.url), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] };
-  return execFileSync(process.execPath, ["--input-type=module", "-e", script], options);
+  const options = { cwd: new URL("..", import.meta.url), encoding: "utf8" };
+  return (await execFileAsync(process.execPath, ["--input-type=module", "-e", script], options)).stdout;
 }
 
-test("a missing Node add-on gives an initialization error", () => {
+test("a missing Node add-on gives an initialization error", async () => {
   const otherCpu = process.arch === "arm64" ? "x64" : "arm64";
-  assert.equal(initializeError(""), "loaded\n");
-  assert.match(
+  // The two processes are independent, so they run at the same time.
+  const [loaded, missing] = await Promise.all([
+    initializeError(""),
     initializeError(`Object.defineProperty(process, "arch", { value: "${otherCpu}" })`),
-    /^InitializationError could not initialize the hpke-http Node add-on: .*Cannot find native binding/,
-  );
+  ]);
+  assert.equal(loaded, "loaded\n");
+  assert.match(missing, /^InitializationError could not initialize the hpke-http Node add-on: .*Cannot find native binding/);
 });
 
 test("native byte results are plain arrays that own their memory", async () => {

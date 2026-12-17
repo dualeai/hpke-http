@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
-import { X509Certificate, createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { extname, join, resolve, sep } from "node:path";
@@ -17,36 +19,40 @@ const browserResult = new Promise((resolveResult) => {
   resolveBrowserResult = resolveResult;
 });
 const profile = await mkdtemp(join(tmpdir(), "hpke-http-browser-"));
-const discovery = await startDiscoveryHost(profile);
-const certificate = await readFile(discovery.cert);
-const privateKey = await readFile(discovery.key);
-const publicKey = new X509Certificate(certificate).publicKey.export({ type: "spki", format: "der" });
+// Chrome and the ASGI host start at the same time. Thus this script makes the TLS key and its pin,
+// and the host signs a certificate for this key.
+const tlsKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+const privateKey = tlsKey.privateKey.export({ type: "pkcs8", format: "pem" });
+const publicKey = tlsKey.publicKey.export({ type: "spki", format: "der" });
 const certificatePin = createHash("sha256").update(publicKey).digest("base64");
-const server = createServer({ cert: certificate, key: privateKey }, (request, response) => {
-  void serve(request, response).catch((error) => {
-    if (response.headersSent) {
-      response.destroy(error);
-    } else {
-      response.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
-      response.end(String(error));
-    }
-  });
+await writeFile(join(profile, "key.pem"), privateKey);
+// Chrome first opens this plain HTTP address. The answer waits until the test page is ready, then sends Chrome to it.
+const testPage = Promise.withResolvers();
+const start = createHttpServer((_request, response) => {
+  void testPage.promise.then((url) => response.writeHead(302, { location: url }).end());
 });
-
-await new Promise((resolveListen, rejectListen) => {
-  server.once("error", rejectListen);
-  server.listen(0, "127.0.0.1", resolveListen);
-});
-
-const address = server.address();
-if (address === null || typeof address === "string") {
-  throw new Error("browser smoke server did not expose a TCP address");
-}
-
-const url = `https://127.0.0.1:${address.port}/test/browser-smoke.html?discovery_endpoint=${encodeURIComponent(discovery.endpoint)}&discovery_root=${encodeURIComponent(discovery.root)}`;
+const startPort = await listen(start);
 let execution;
+let discovery;
+let server;
 try {
-  execution = run(chrome, chromeArguments(profile, url, `--ignore-certificate-errors-spki-list=${certificatePin}`));
+  const hostStart = startDiscoveryHost(profile);
+  execution = run(chrome, chromeArguments(
+    profile, `http://127.0.0.1:${startPort}/`, `--ignore-certificate-errors-spki-list=${certificatePin}`,
+  ));
+  discovery = await hostStart;
+  server = createServer({ cert: await readFile(discovery.cert), key: privateKey }, (request, response) => {
+    void serve(request, response).catch((error) => {
+      if (response.headersSent) {
+        response.destroy(error);
+      } else {
+        response.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
+        response.end(String(error));
+      }
+    });
+  });
+  const port = await listen(server);
+  testPage.resolve(`https://127.0.0.1:${port}/test/browser-smoke.html?discovery_endpoint=${encodeURIComponent(discovery.endpoint)}&discovery_root=${encodeURIComponent(discovery.root)}`);
   const outcome = await withTimeout(
     Promise.race([
       browserResult.then((result) => ({ kind: "browser", result })),
@@ -69,16 +75,20 @@ try {
     throw new Error(`browser smoke test failed: ${outcome.result.detail}`);
   }
 } finally {
-  if (execution !== undefined) {
-    await stop(execution);
-  }
-  await new Promise((resolveClose, rejectClose) => {
-    server.close((error) =>
-      error === undefined ? resolveClose() : rejectClose(error),
-    );
-  });
-  await stop(discovery.execution);
-  await rm(profile, { recursive: true, force: true });
+  // Stop Chrome and the host at the same time.
+  await Promise.all([
+    execution === undefined ? undefined : stop(execution),
+    discovery === undefined ? undefined : stop(discovery.execution),
+  ]);
+  server?.close();
+  start.close();
+  // A Chrome helper can write to the profile for a short time after Chrome exits.
+  await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+}
+
+async function listen(httpServer) {
+  await once(httpServer.listen(0, "127.0.0.1"), "listening");
+  return httpServer.address().port;
 }
 
 async function serve(request, response) {
@@ -198,8 +208,7 @@ async function startDiscoveryHost(directory) {
           pending = pending.slice(index + 1);
           try {
             const info = JSON.parse(line);
-            if (typeof info.endpoint === "string" && typeof info.cert === "string" && typeof info.key === "string" &&
-                typeof info.root === "string") {
+            if (typeof info.endpoint === "string" && typeof info.cert === "string" && typeof info.root === "string") {
               resolveReady(info);
             }
           } catch { /* Wait for the host's JSON line. */ }
