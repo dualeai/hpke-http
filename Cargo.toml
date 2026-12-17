@@ -24,11 +24,12 @@ base64ct = { version = "1.8.3", default-features = false, features = ["alloc"] }
 getrandom = { version = "0.4.2", default-features = false }
 hkdf = "0.13.0"
 pyo3 = { version = "0.30.1", features = ["abi3-py310", "extension-module"] }
-ruzstd = "0.9.1"
 sha2 = { version = "0.11.0", default-features = false }
 serde_json = "1.0.145"
 thiserror = "2.0.20"
 zeroize = { version = "1.9.0", features = ["derive"] }
+# hpke-http uses none of the default features: "legacy" (old formats), "arrays" and "zdict_builder".
+zstd-safe = { version = "7.4.2", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -45,8 +46,8 @@ panic = "deny"
 [profile.dev.package."*"]
 opt-level = 3
 
-# Generic RustCrypto and zstd code compiles in this crate, so the setting for dependencies
-# does not reach it. Dev builds and tests use this setting; release builds do not.
+# Generic RustCrypto code compiles in this crate, so the setting for dependencies does not
+# reach it. Dev builds and tests use this setting; release builds do not.
 [profile.dev.package.hpke-http]
 opt-level = 1
 

@@ -9,8 +9,11 @@
 //! [server duties](https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties).
 //!
 //! A protected message has three kinds of records: START holds the method or the
-//! status, and the headers; DATA holds the body; END is the last one. The PSK ID is
-//! public and untrusted until START passes its checks. An admitted request gives one
+//! status, and the headers; DATA holds the body; END is the last one. The writer
+//! compresses DATA with zstd when that makes it shorter, so the encrypted size depends
+//! on the content: see the
+//! [protection limits](https://github.com/dualeai/hpke-http/blob/main/README.md#protection-limits).
+//! The PSK ID is public and untrusted until START passes its checks. An admitted request gives one
 //! **response right**: an object that can encrypt one reply.
 //!
 //! # Keys
@@ -22,6 +25,8 @@
 //! [`ServerKey::pinned`]. All key files are PEM text. An operator makes them with
 //! [`generate_key_pair`] and the [`signing`] module, or with the command
 //! `python -m hpke_http.keys`.
+//! [`public_key_from_private`] makes the public key file from a server private
+//! key file and the ID of this key.
 //!
 //! # Body source
 //!
@@ -146,9 +151,11 @@
 //! }
 //! ```
 //!
-//! # AWS-LC
+//! # C code and AWS-LC
 //!
-//! Except for browsers, the build needs a C compiler.
+//! The build needs a C compiler: for AWS-LC, except in browsers, and for zstd. On
+//! `wasm32`, zstd needs a clang with the `wasm32` target and an `llvm-ar`: the one next
+//! to that clang, or the one that `AR_wasm32_unknown_unknown` names.
 //!
 //! Do not build a client with the `fips` feature of `aws-lc-rs`. Cargo joins
 //! the features of all crates, so another crate can set it. The FIPS module of
@@ -185,7 +192,10 @@ pub use engine::{
     StreamRequestSealer, StreamStartToken,
 };
 pub use error::Error;
-pub use keys::{KeyPair, MAX_KEY_RECORD_LEN, ServerKey, TrustedRoots, generate_key_pair};
+pub use keys::{
+    KeyPair, MAX_KEY_RECORD_LEN, ServerKey, TrustedRoots, generate_key_pair,
+    public_key_from_private,
+};
 pub use limits::{
     HARD_MAX_BODY_LEN, HARD_MAX_HEADER_BYTES, HARD_MAX_HEADER_COUNT, HARD_MAX_ID_LEN,
     HARD_MAX_REQUEST_BYTES, HARD_MAX_TARGET_LEN, Limits,

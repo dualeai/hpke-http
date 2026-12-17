@@ -32,6 +32,7 @@ from hpke_http.protocol import (
     StreamRequestSealer,
     StreamResponseRight,
     generate_key_pair,
+    public_key_from_private,
 )
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE, TransportError
 
@@ -73,4 +74,5 @@ __all__ = [
     "TransportError",
     "__version__",
     "generate_key_pair",
+    "public_key_from_private",
 ]

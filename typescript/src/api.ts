@@ -24,6 +24,7 @@ export {
   StreamResponseRight,
   generateKeyPair,
   isInitialized,
+  publicKeyFromPrivate,
 } from "./index.js";
 export type { CheckedRecord, CheckedRequestRecord, Header, KeyPair, Limits, Method, Request, RequestHead, Response } from "./index.js";
 export {

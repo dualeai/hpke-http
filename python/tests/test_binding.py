@@ -5,6 +5,9 @@ from __future__ import annotations
 import importlib
 import importlib.machinery
 import time
+import tracemalloc
+from array import array
+from collections.abc import Callable
 from dataclasses import replace
 from typing import cast
 
@@ -24,11 +27,14 @@ from hpke_http import (
     Response,
     Server,
     ServerKey,
+    SseSplitter,
     StateError,
     StreamResponseRight,
     _native,
     generate_key_pair,
+    public_key_from_private,
 )
+from hpke_http.keys import sign_key_record
 from hpke_http.protocol import validate_build_info
 from hpke_http.testing import make_local_keys
 from tests.local_keys import record_body
@@ -38,11 +44,12 @@ PSK = b"a 32-byte minimum test credential!"
 PSK_ID = b"tenant-42"
 
 
-def _engines() -> tuple[Client, Server]:
+def _engines(limits: Limits | None = None) -> tuple[Client, Server]:
     key_pair = make_local_keys(KEY_ID)
+    limits = limits or Limits()
     return (
-        Client(ServerKey.pinned(key_pair.server_public_key), PSK, PSK_ID),
-        Server(key_pair.server_private_key, key_pair.key_record),
+        Client(ServerKey.pinned(key_pair.server_public_key), PSK, PSK_ID, limits=limits),
+        Server(key_pair.server_private_key, key_pair.key_record, limits=limits),
     )
 
 
@@ -68,7 +75,9 @@ def test_native_bootstrap_identity_and_extension_origin() -> None:
 def test_server_gives_its_key_record_until_it_closes() -> None:
     keys = make_local_keys(KEY_ID)
     server = Server(keys.server_private_key, keys.key_record)
-    assert server.key_record == record_body(keys)
+    record = server.key_record
+    assert record is not None
+    assert ServerKey.from_record(record, [keys.root_public_key]).key_id == KEY_ID
     server.close()
     with pytest.raises(StateError):
         _ = server.key_record
@@ -95,6 +104,131 @@ def test_wrong_key_files_have_stable_errors() -> None:
     with pytest.raises(ProtocolError) as captured:
         generate_key_pair(b"")
     assert captured.value.code == "invalid_configuration"
+
+
+@pytest.mark.parametrize("key_id", [5, True, "api", None, [1, 2]])
+def test_key_pair_refuses_a_key_id_that_is_not_bytes(key_id: object) -> None:
+    # bytes(5) would give the ID b"\x00" * 5 with no error.
+    with pytest.raises(TypeError, match="bytes-like object is required"):
+        generate_key_pair(key_id)  # pyright: ignore[reportArgumentType]
+
+
+class _Index(bytearray):
+    # As numpy.int64: a buffer and __index__. bytes(x) would read __index__ and give zero bytes.
+    def __index__(self) -> int:
+        return len(self)
+
+
+@pytest.mark.parametrize("key_id", [bytearray(b"api"), memoryview(b"api"), array("B", b"api"), _Index(b"api")])
+def test_key_pair_takes_each_bytes_type(key_id: object) -> None:
+    # The type says bytes. At run time, each bytes-like object still works, as before.
+    public_key = generate_key_pair(key_id).public_key  # pyright: ignore[reportArgumentType]
+    assert ServerKey.pinned(public_key).key_id == b"api"
+
+
+def test_a_body_over_the_limit_is_refused_before_any_copy() -> None:
+    client, server = _engines(Limits(max_body_len=1 << 20))
+    opened = server.preparse(client.protect(_request()).envelope).authenticate(PSK).admit(accepted=True)
+    # 4 MiB in 1 Mi items of 4 bytes: the limit must count bytes, not items.
+    body = cast("bytes", memoryview(array("I", bytes(4 << 20))))
+    calls: list[Callable[[], object]] = [
+        lambda: client.protect(replace(_request(), body=body)),
+        lambda: opened.protect_response(Response(200, body=body)),
+    ]
+    # Only a memory trace sees a copy: bytes(memoryview(x)) calls no method of the body.
+    # PYTHONTRACEMALLOC can start the trace before the test. Then keep it on.
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start()
+    try:
+        for call in calls:
+            before = tracemalloc.get_traced_memory()[0]
+            tracemalloc.reset_peak()
+            with pytest.raises(ProtocolError, match="limit exceeded"):
+                call()
+            assert tracemalloc.get_traced_memory()[1] - before < 1 << 20
+    finally:
+        if started:
+            tracemalloc.stop()
+    client.close()
+    server.close()
+
+
+NOT_BYTES = cast("bytes", 5)
+
+
+def test_each_bytes_argument_refuses_a_number_and_keeps_the_state() -> None:
+    client, server = _engines()
+
+    def refused(call: Callable[[], object]) -> None:
+        with pytest.raises(TypeError, match="bytes-like object is required"):
+            call()
+
+    keys = make_local_keys(KEY_ID)
+    server_key = ServerKey.pinned(keys.server_public_key)
+    # bytes(32) would give an all-zero 32-byte PSK with no error.
+    refused(lambda: Client(server_key, cast("bytes", 32), PSK_ID))
+    refused(lambda: Client(server_key, PSK, NOT_BYTES))
+    refused(lambda: public_key_from_private(keys.server_private_key, NOT_BYTES))
+    refused(lambda: ServerKey.from_record(NOT_BYTES, []))
+    refused(lambda: client.protect(replace(_request(), body=NOT_BYTES)))
+    refused(lambda: server.preparse(NOT_BYTES))
+    refused(lambda: server.stream_start_length(NOT_BYTES))
+    refused(lambda: server.preparse_stream(NOT_BYTES))
+    refused(lambda: SseSplitter(64).feed(NOT_BYTES))
+
+    protected = client.protect(_request())
+    preparsed = server.preparse(protected.envelope)
+    refused(lambda: preparsed.authenticate(NOT_BYTES))
+    opened = preparsed.authenticate(PSK).admit(accepted=True)
+    refused(lambda: opened.protect_response(Response(200, body=NOT_BYTES)))
+    writer, start = opened.into_sealer(200, ())
+    refused(lambda: writer.seal_finite_body(NOT_BYTES))
+    data = writer.seal_finite_body(b"ok")
+    refused(lambda: protected.open_response(NOT_BYTES))
+    assert protected.open_response(start + (data or b"") + writer.finish()).body == b"ok"
+
+    sealer, first = client.begin_stream(RequestHead(Method.POST, "api.example.test", "/items"))
+    refused(lambda: sealer.push(NOT_BYTES))
+    end, request = sealer.finish()
+    stream = server.preparse_stream(first)
+    refused(lambda: stream.authenticate(NOT_BYTES))
+    opened_stream = stream.authenticate(PSK).admit(accepted=True)
+    refused(lambda: opened_stream.feed(NOT_BYTES))
+    assert opened_stream.feed(end) == (len(end), ("end", b""))
+    events, sse_start = opened_stream.finish_eof().into_sealer(200, (Header("content-type", "text/event-stream"),))
+    refused(lambda: events.seal_sse_block(NOT_BYTES))
+    events.seal_sse_block(b"data: x\n\n")
+    reader = request.into_opener()
+    refused(lambda: reader.feed(NOT_BYTES))
+    assert reader.feed(sse_start)[0] > 0
+    client.close()
+    server.close()
+
+
+def test_a_lone_surrogate_never_reaches_the_error() -> None:
+    # os.environ gives a lone surrogate for a byte that is not UTF-8. Its
+    # UnicodeEncodeError would hold the whole private key text.
+    keys = make_local_keys(KEY_ID)
+    private = keys.server_private_key + "\udc80"
+    calls: list[Callable[[], object]] = [
+        lambda: Server(private, keys.key_record),
+        lambda: Server(keys.server_private_key, keys.key_record, accepted_keys=[(private, keys.key_record)]),
+        lambda: public_key_from_private(private, KEY_ID),
+        lambda: sign_key_record(private, keys.server_public_key, expires_at=1, use_for_s=1),
+    ]
+    for call in calls:
+        with pytest.raises(ProtocolError) as caught:
+            call()
+        assert caught.value.code == "invalid_configuration"
+        assert caught.value.__context__ is None
+    # A path is not key text, but its query can hold a token.
+    client, server = _engines()
+    with pytest.raises(ValueError, match="ASCII") as path_error:
+        client.protect(replace(_request(), path="/items?token=\udc80"))
+    assert path_error.value.__context__ is None
+    client.close()
+    server.close()
 
 
 def test_server_key_states_its_trust() -> None:

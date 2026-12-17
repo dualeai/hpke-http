@@ -9,6 +9,7 @@ The command needs no network and never replaces a file. All dates are UTC.
 It writes new files to the current folder: NAME.private.pem and NAME.public.pem
 for a key pair, KEY_ID.record.pem for a signed key. "show" ends with code 1 if
 the key record expired or if clients refuse it.
+Give each key file as a path. One of them can be '-', to read a pipe.
 A root private key must never be on a server or in a client.
 """
 
@@ -23,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast
+from typing import NoReturn, cast
 
 from hpke_http import _native
 from hpke_http.protocol import (
@@ -47,7 +48,8 @@ def generate_root_key_pair() -> KeyPair:
     """Generate a root key pair as standard PKCS#8 and SPKI text.
 
     Raises:
-        ProtocolError: If the platform cannot provide secure entropy.
+        ProtocolError: ``entropy_unavailable`` if the platform cannot provide
+            secure entropy, or ``crypto_failure`` if the crypto library fails.
     """
     private_key, public_key = _call(_native.native_generate_root_key_pair)
     return KeyPair(private_key=private_key, public_key=public_key)
@@ -63,7 +65,8 @@ def sign_key_record(root_private_key: str, server_public_key: str, *, expires_at
     Raises:
         ProtocolError: ``invalid_configuration`` for a wrong key file, for
             ``expires_at`` outside 0 to 2**64 - 1, or for ``use_for_s``
-            outside 1 to 2**32 - 1.
+            outside 1 to 2**32 - 1. ``crypto_failure`` if the crypto library
+            cannot sign.
     """
     for value, maximum in ((expires_at, _MAX_UNIX_S), (use_for_s, _MAX_USE_FOR_S)):
         if type(value) is not int or not 0 <= value <= maximum:
@@ -97,7 +100,7 @@ def _describe(data: bytes, path: str) -> _KeyFile:
         raise _Stop(f"{path}: this is not a valid hpke-http key file") from None
 
 
-def _read(path: str) -> bytes:
+def _read(path: str, option: str) -> bytes:
     try:
         if path == "-":
             data = sys.stdin.buffer.read(_MAX_FILE + 1)
@@ -105,21 +108,22 @@ def _read(path: str) -> bytes:
             with Path(path).open("rb") as source:
                 data = source.read(_MAX_FILE + 1)
     except OSError as error:
-        raise _Stop(f"{path}: {error.strerror}") from None
+        # The value can be key text, so name the option and not the value.
+        raise _Stop(f"{option}: cannot read this file: {error.strerror}") from None
     if len(data) > _MAX_FILE:
         raise _Stop(f"{path}: the file is too large for a key file")
     return data
 
 
-def _read_text(path: str) -> str:
+def _read_text(path: str, option: str) -> str:
     try:
-        return _read(path).decode()
+        return _read(path, option).decode()
     except UnicodeDecodeError:
         raise _Stop(f"{path}: this is not a PEM file") from None
 
 
-def _read_kind(path: str, kind: str) -> str:
-    text = _read_text(path)
+def _read_kind(path: str, option: str, kind: str) -> str:
+    text = _read_text(path, option)
     found = _describe(text.encode(), path).kind
     if found != kind:
         raise _Stop(f"{path}: this is a {found}. This command needs a {kind}")
@@ -184,8 +188,8 @@ def _sign(args: argparse.Namespace) -> int:
     now = int(time.time())
     if args.expires <= now:
         raise _Stop(f"--expires is in the past. This computer says that it is {_date_text(now)}")
-    root = _read_kind(args.root, "root private key")
-    server = _read_kind(args.server, "server public key")
+    root = _read_kind(args.root, "--root", "root private key")
+    server = _read_kind(args.server, "--server", "server public key")
     record = sign_key_record(root, server, expires_at=args.expires, use_for_s=args.use_for_s)
     signed = _describe(record.encode(), args.server)
     key_id = _id_text(signed.key_id or b"")
@@ -203,7 +207,7 @@ def _show(args: argparse.Namespace) -> int:
     A monitor can use this exit code. It does not check the form: clients
     refuse PEM text as the body of a key GET.
     """
-    data = _read(args.file)
+    data = _read(args.file, "FILE")
     file = _describe(data, args.file)
     print(f"file          {args.file}: {file.kind}")
     if file.key_id is not None:
@@ -219,7 +223,7 @@ def _show(args: argparse.Namespace) -> int:
     if args.roots is None:
         print("signature     NOT CHECKED. Add --roots FILE")
         return 0 if time.time() < file.expires_at else 1
-    roots = _read_text(args.roots)
+    roots = _read_text(args.roots, "--roots")
     try:
         ServerKey.from_record(file.record, [roots])
     except ProtocolError as error:
@@ -233,7 +237,9 @@ def _show(args: argparse.Namespace) -> int:
 
 def _name_argument(value: str) -> str:
     if not _NAME.fullmatch(value):
-        raise argparse.ArgumentTypeError("use 1 to 64 letters, digits, '.', '_' or '-', with a letter or digit first")
+        raise argparse.ArgumentTypeError(
+            "use 1 to 64 letters, digits, dots, underscores or hyphens, with a letter or digit first"
+        )
     return value
 
 
@@ -252,14 +258,21 @@ def _seconds_argument(value: str) -> int:
     return int(value)
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # argparse shows an argument value in quotes. The value can be key text, so show the message only up to the
+        # first quote. Thus the messages of this file must have no quotes.
+        super().error(re.split(r"['\"]", message)[0])
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="python -m hpke_http.keys",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
-    actions = parser.add_subparsers(required=True, metavar="ACTION")
+    actions = parser.add_subparsers(required=True)
     root = actions.add_parser("root", allow_abbrev=False)
     root.add_argument("name", type=_name_argument, metavar="NAME", help="name for the two new files")
     root.set_defaults(run=_root)
@@ -295,7 +308,16 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(arguments: list[str] | None = None) -> int:
     """Run the command. Return 0, or 1 for an error. Wrong arguments raise ``SystemExit`` with code 2."""
-    args = _parser().parse_args(arguments)
+    parser = _parser()
+    try:
+        args, unknown = parser.parse_known_args(arguments)
+        if unknown:
+            # argparse lists them with no quotes, also in a translated message. One can be key text.
+            parser.error("unrecognized arguments")
+    except SystemExit as stopped:
+        # The context is the argparse error, and it holds the argument value.
+        stopped.__context__ = None
+        raise
     run = cast("Callable[[argparse.Namespace], int]", args.run)
     try:
         return run(args)

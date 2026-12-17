@@ -45,7 +45,8 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           target: ${{ matrix.target }}
-          cache: false
+          # The gnu and musl jobs have the same job id, OS and CPU, so the key keeps one cache per target.
+          cache-key: ${{ matrix.target }}
           build-warnings: allow # The old linker of --use-napi-cross warns on arm64.
 
       - name: Set up Zig, the compiler for Alpine

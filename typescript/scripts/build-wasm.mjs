@@ -8,6 +8,9 @@ const wasmInput = fileURLToPath(
 );
 const browserOutput = fileURLToPath(new URL("../_wasm/browser", import.meta.url));
 
+// zstd has C code. The cc crate needs a clang with the wasm32 target, and takes the llvm-ar next
+// to it. Apple clang has no llvm-ar, so on macOS set CC_wasm32_unknown_unknown to an LLVM clang,
+// for example the one of `brew --prefix llvm`.
 run(
   "cargo",
   ["build", "--locked", "--profile", "wasm", "--target", "wasm32-unknown-unknown", "-p", "hpke-http-wasm"],

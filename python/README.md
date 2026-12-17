@@ -148,7 +148,10 @@ Calls to all other paths reach your app **without** HPKE: block them if your rou
 must require it. The PSK authenticates the client; your app still decides which
 actions to allow. Before production, read the [server duties](https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties).
 
-To make keys from code, use `generate_key_pair()` and the module `hpke_http.keys`.
+To make keys from code, use `generate_key_pair(key_id)` and the module `hpke_http.keys`.
+`public_key_from_private(private_key, key_id)` returns the public key file of a
+server private key file. The private key file holds no key ID, so give the ID of
+this key. Another ID does not make a new key.
 
 ### Callbacks
 
@@ -407,9 +410,13 @@ Errors of the protected call have a stable `code`:
 - `ProtocolError`: a check of the engine failed. `StateError` is a `ProtocolError` for a
   closed or used object, or for the wrong body reader.
 
-Bad arguments raise `TypeError` or `ValueError`. A 4xx or 5xx reply of your app is a
-normal reply: call `raise_for_status()` to raise on it. That exception can hold the
-clear app URL.
+Bad arguments raise `TypeError` or `ValueError`. A PSK, an ID, or a bytes argument of
+a low-level object can be `bytes`, `bytearray`, `memoryview`, or another bytes-like
+object. A number or a list raises `TypeError`. Give a complete binary body in `content`
+or `data` as `bytes`.
+
+A 4xx or 5xx reply of your app is a normal reply: call `raise_for_status()` to raise
+on it. That exception can hold the clear app URL.
 
 | `code` | Cause and check |
 | --- | --- |
@@ -452,7 +459,8 @@ limits = Limits(max_request_bytes=64 * 1024 * 1024, max_body_len=4 * 1024 * 1024
 
 HTTPX and aiohttp uploads use `max_request_bytes`. `max_body_len` is for finite replies,
 for each SSE block, and for one-shot requests (`Client.protect()` and
-`Server.preparse()`).
+`Server.preparse()`). The limits count clear bytes, before zstd and encryption. A short
+zstd record can hold a body up to the limit.
 
 The wrapper keeps checked upload bytes in memory, then moves them to a temporary
 file above 256 KiB. One large ASGI event can use more memory than that. The limits of
@@ -522,3 +530,9 @@ x86-64 and AArch64 with glibc 2.28 or newer (`manylinux_2_28`), and macOS
 universal2. The [wheel platform tags](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/#manylinux)
 define Linux compatibility. Other Linux and macOS CPython targets need a source
 build, with Rust 1.100 or newer and a C compiler. Windows and PyPy are not supported.
+
+## License
+
+The library uses the [Apache 2.0 license](https://github.com/dualeai/hpke-http/blob/main/LICENSE).
+The wheels also hold compiled code of other projects: see the
+[third-party licenses](https://github.com/dualeai/hpke-http/blob/main/README.md#third-party-licenses).

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
+from typing import cast
 
 import httpx
 import pytest
@@ -21,6 +23,35 @@ PSK = b"a 32-byte minimum test credential!"
 PSK_ID = b"tenant-42"
 ENDPOINT = "https://api.example.test/protected"
 LOGICAL_URL = "https://api.example.test/upload"
+
+
+@pytest.mark.asyncio
+async def test_a_content_chunk_that_is_not_bytes_stops_the_upload() -> None:
+    keys = make_local_keys(KEY_ID)
+
+    async def source() -> AsyncGenerator[bytes, None]:
+        yield b"first-"
+        # bytes(5) would send five zero bytes with no error.
+        yield cast("bytes", 5)
+
+    transport = httpx.MockTransport(lambda _request: httpx.Response(500))
+    async with (
+        HPKEAsyncClient(
+            PinnedKey(keys.server_public_key), PSK, PSK_ID, transport=transport, endpoint=ENDPOINT
+        ) as client,
+        aclosing(source()) as chunks,
+    ):
+        with pytest.raises(TypeError, match="bytes-like object is required"):
+            await client.post(LOGICAL_URL, content=chunks)
+
+
+@pytest.mark.parametrize(("psk", "psk_id"), [([1] * 40, PSK_ID), (PSK, [1, 2]), (PSK, 3)])
+def test_both_key_sources_refuse_a_psk_that_is_not_bytes(psk: object, psk_id: object) -> None:
+    keys = make_local_keys(KEY_ID)
+    with pytest.raises(TypeError, match="bytes-like object is required"):
+        HPKEAsyncClient(PinnedKey(keys.server_public_key), psk, psk_id, endpoint=ENDPOINT)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(TypeError, match="bytes-like object is required"):
+        HPKEAsyncClient(DiscoveredEndpoint(ENDPOINT, trusted_roots=[keys.root_public_key]), psk, psk_id)  # pyright: ignore[reportArgumentType]
 
 
 @pytest.mark.asyncio

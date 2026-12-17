@@ -13,7 +13,7 @@ use hpke_http::{
     Response, ResponseCapability, ResponseMode, ResponseOpener, ResponseRecord, ResponseSealer,
     ResponseToken, Server as CoreServer, ServerKey, StartToken, StreamReplayToken,
     StreamRequestOpener, StreamRequestRecord, StreamRequestSealer, StreamStartToken, TrustedRoots,
-    generate_key_pair,
+    generate_key_pair, public_key_from_private,
 };
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
@@ -80,8 +80,10 @@ impl WasmKeyPair {
     /// Return a copy of the private key file.
     #[wasm_bindgen(getter)]
     #[must_use]
-    pub fn private_key(&self) -> String {
-        self.private_key.as_str().to_owned()
+    pub fn private_key(&self) -> js_sys::JsString {
+        // JavaScript reads the text from the `Zeroizing` buffer. Rust clears that buffer on drop.
+        // A returned `String` is a second copy, and wasm-bindgen frees it without clearing it.
+        js_sys::JsString::from(self.private_key.as_str())
     }
 
     /// Return a copy of the public key file.
@@ -96,8 +98,8 @@ impl WasmKeyPair {
 ///
 /// # Errors
 ///
-/// Returns a stable JavaScript error value for an invalid ID or if secure
-/// entropy is unavailable.
+/// Returns a stable JavaScript error value for an invalid ID, if secure
+/// entropy is unavailable, or if the crypto library fails.
 #[wasm_bindgen(js_name = generateKeyPair)]
 pub fn generate_wasm_key_pair(key_id: &[u8]) -> Result<WasmKeyPair, JsValue> {
     let (private_key, public_key) = generate_key_pair(key_id).map_err(js_error)?.into_parts();
@@ -105,6 +107,19 @@ pub fn generate_wasm_key_pair(key_id: &[u8]) -> Result<WasmKeyPair, JsValue> {
         private_key,
         public_key,
     })
+}
+
+/// Return the public key file of a server private key file. Give the ID of this key.
+///
+/// # Errors
+///
+/// Returns a stable JavaScript error value for an invalid file or ID.
+#[wasm_bindgen(js_name = publicKeyFromPrivate)]
+pub fn public_key_from_wasm_private(private_key: String, key_id: &[u8]) -> Result<String, JsValue> {
+    // Take an owned `String`, so that `Zeroizing` clears it on drop.
+    // wasm-bindgen frees a `&str` copy without clearing it.
+    let private_key = Zeroizing::new(private_key);
+    public_key_from_private(&private_key, key_id).map_err(js_error)
 }
 
 /// Root public keys that can sign a server key.
@@ -194,17 +209,12 @@ impl WasmClient {
     #[wasm_bindgen(constructor)]
     pub fn new(
         server_key: &WasmServerKey,
-        psk: &[u8],
-        psk_id: &[u8],
+        psk: Vec<u8>,
+        psk_id: Vec<u8>,
         limits: &WasmLimits,
     ) -> Result<WasmClient, JsValue> {
-        let inner = CoreClient::new(
-            server_key.0.clone(),
-            psk.to_vec(),
-            psk_id.to_vec(),
-            limits.0,
-        )
-        .map_err(js_error)?;
+        let inner =
+            CoreClient::new(server_key.0.clone(), psk, psk_id, limits.0).map_err(js_error)?;
         Ok(Self { inner })
     }
 
@@ -289,7 +299,7 @@ impl WasmStreamRequestSealer {
     /// Accept some clear bytes and return at most one protected DATA record.
     ///
     /// # Errors
-    /// Returns a state, length, compression, or cryptographic error.
+    /// Returns a state, length, or cryptographic error.
     pub fn push(&mut self, input: &[u8]) -> Result<WasmStreamPush, JsValue> {
         let (consumed, record) = self
             .inner
@@ -303,7 +313,7 @@ impl WasmStreamRequestSealer {
     /// Flush the last DATA part, seal END, and transfer the response right.
     ///
     /// # Errors
-    /// Returns a state, length, compression, or cryptographic error.
+    /// Returns a state, length, or cryptographic error.
     pub fn finish(&mut self) -> Result<WasmProtectedRequest, JsValue> {
         let inner = self.inner.take().ok_or_else(consumed_error)?;
         let (envelope, response_token) = inner.finish().map_err(js_error)?;
@@ -532,14 +542,17 @@ impl WasmServer {
     /// Returns a stable JavaScript error value for invalid configuration.
     #[wasm_bindgen(constructor)]
     pub fn new(
-        private_key: &str,
+        private_key: String,
         public_key: &str,
         accepted_keys: Vec<String>,
         limits: &WasmLimits,
     ) -> Result<WasmServer, JsValue> {
+        // Take an owned `String`, so that `Zeroizing` clears it on drop.
+        // wasm-bindgen frees a `&str` copy without clearing it.
+        let private_key = Zeroizing::new(private_key);
         let accepted_keys = Zeroizing::new(accepted_keys);
         let accepted = key_pairs(&accepted_keys)?;
-        let inner = CoreServer::with_accepted_keys(private_key, public_key, &accepted, limits.0)
+        let inner = CoreServer::with_accepted_keys(&private_key, public_key, &accepted, limits.0)
             .map_err(js_error)?;
         Ok(Self { inner })
     }
@@ -617,13 +630,14 @@ impl WasmPreparsedStreamRequest {
     pub fn authenticate(
         &mut self,
         server: &WasmServer,
-        psk: &[u8],
+        psk: Vec<u8>,
         now_unix_s: f64,
     ) -> Result<WasmAuthenticatedStreamRequest, JsValue> {
+        let psk = Zeroizing::new(psk);
         let token = self.token.take().ok_or_else(consumed_error)?;
         let authenticated = server
             .inner
-            .authenticate_stream_at(token, psk, unix_seconds(now_unix_s)?)
+            .authenticate_stream_at(token, &psk, unix_seconds(now_unix_s)?)
             .map_err(js_error)?;
         Ok(WasmAuthenticatedStreamRequest {
             replay: authenticated.replay,
@@ -820,13 +834,14 @@ impl WasmPreparsedRequest {
     pub fn authenticate(
         &mut self,
         server: &WasmServer,
-        psk: &[u8],
+        psk: Vec<u8>,
         now_unix_s: f64,
     ) -> Result<WasmAuthenticatedRequest, JsValue> {
+        let psk = Zeroizing::new(psk);
         let token = self.token.take().ok_or_else(consumed_error)?;
         let authenticated = server
             .inner
-            .authenticate_at(token, psk, unix_seconds(now_unix_s)?)
+            .authenticate_at(token, &psk, unix_seconds(now_unix_s)?)
             .map_err(js_error)?;
         Ok(WasmAuthenticatedRequest {
             replay: authenticated.replay,
@@ -986,7 +1001,7 @@ impl WasmResponseSealer {
     /// Protect a finite body once. An empty body emits no DATA record.
     ///
     /// # Errors
-    /// Returns a validation, limit, compression, or cryptographic error.
+    /// Returns a validation, limit, or cryptographic error.
     pub fn seal_finite_body(&mut self, body: &[u8]) -> Result<Option<Vec<u8>>, JsValue> {
         self.inner.seal_finite_body(body).map_err(js_error)
     }

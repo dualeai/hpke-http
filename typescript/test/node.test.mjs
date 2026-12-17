@@ -18,6 +18,7 @@ import {
   generateKeyPair,
   initialize,
   isInitialized,
+  publicKeyFromPrivate,
 } from "../dist/node.js";
 import { otherRoot, signedKey } from "./keys.mjs";
 
@@ -481,6 +482,16 @@ test("server key record and pinned key state their trust", async () => {
   const unsigned = new Server(signedKey.privateKey, signedKey.publicKey);
   assert.equal(unsigned.keyRecord, undefined);
   unsigned.close();
+});
+
+test("the public key file comes from the private key file and its ID", async () => {
+  await initialize();
+  // The core tests own the file and ID rules. Here: the frozen file, the error mapping and the facade guard.
+  const { privateKey, publicKey, keyId } = signedKey;
+  assert.equal(publicKeyFromPrivate(privateKey, keyId), publicKey);
+  assert.throws(() => publicKeyFromPrivate(publicKey, keyId), { name: "ProtocolError", code: "invalid_configuration" });
+  // The add-on error for a value that is not text shows the key bytes, so the facade refuses it first.
+  assert.throws(() => publicKeyFromPrivate(new TextEncoder().encode(privateKey), keyId), TypeError);
 });
 
 test("wrong keys have stable errors", async (context) => {

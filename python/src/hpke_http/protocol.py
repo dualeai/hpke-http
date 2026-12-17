@@ -221,11 +221,32 @@ def generate_key_pair(key_id: bytes) -> KeyPair:
 
     Raises:
         ProtocolError: ``invalid_configuration`` if the ID does not have 1 to
-            255 bytes, or ``entropy_unavailable`` if the platform cannot
-            provide secure entropy.
+            255 bytes, ``entropy_unavailable`` if the platform cannot provide
+            secure entropy, or ``crypto_failure`` if the crypto library fails.
+        TypeError: if ``key_id`` is not a bytes-like object.
     """
-    private_key, public_key = _call(_native.native_generate_key_pair, bytes(key_id))
+    private_key, public_key = _call(_native.native_generate_key_pair, _as_bytes(key_id))
     return KeyPair(private_key=private_key, public_key=public_key)
+
+
+def public_key_from_private(private_key: str, key_id: bytes) -> str:
+    """Return the public key file of a server private key file, as PEM text.
+
+    A server private key file holds no key ID. So give the ID of this key: the
+    ID in its public key file or key record. With that ID, the result is the
+    public key file that :func:`generate_key_pair` gave for this key. Another
+    ID gives a file for the same key, not a new key. Use a new key ID for each key.
+
+    The call needs no root key. It uses no random source, so the same key and
+    ID always give the same text.
+
+    Raises:
+        ProtocolError: ``invalid_configuration`` if the text is not one valid
+            server private key file, or if the ID does not have 1 to 255 bytes.
+        TypeError: if ``private_key`` is not ``str``, or ``key_id`` is not a
+            bytes-like object.
+    """
+    return _call(_native.native_public_key_from_private, private_key, _as_bytes(key_id))
 
 
 def _native_roots(trusted_roots: Sequence[str]) -> _native.TrustedRoots:
@@ -261,7 +282,7 @@ class ServerKey:
                 ``malformed_envelope`` for all other bytes, or
                 ``invalid_configuration`` for an invalid or empty root list.
         """
-        return cls(_call(_native.ServerKey.from_record, bytes(record), _native_roots(trusted_roots)))
+        return cls(_call(_native.ServerKey.from_record, _as_bytes(record), _native_roots(trusted_roots)))
 
     @classmethod
     def pinned(cls, public_key: str) -> Self:
@@ -322,8 +343,8 @@ class Client:
         self._inner: _native.Client | None = _call(
             _native.Client,
             server_key._inner,  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-            bytes(psk),
-            bytes(psk_id),
+            _as_bytes(psk),
+            _as_bytes(psk_id),
             native_limits,
         )
         self._maximum_body = max_body_len(limits)
@@ -337,7 +358,8 @@ class Client:
         inner = self._inner
         if inner is None:
             raise StateError("client is closed")
-        if len(request.body) > self._maximum_body:
+        # Check the size before the copy. nbytes also counts the bytes of a wide memoryview.
+        if memoryview(request.body).nbytes > self._maximum_body:
             raise ProtocolError("limit_exceeded", "limit exceeded")
         native = _call(
             inner.protect,
@@ -345,7 +367,7 @@ class Client:
             _ascii(request.authority, "authority"),
             _ascii(request.path, "path"),
             _export_headers(request.headers),
-            bytes(request.body),
+            _as_bytes(request.body),
         )
         return ProtectedRequest(native)
 
@@ -412,10 +434,11 @@ class ProtectedRequest:
     def open_response(self, envelope: bytes) -> Response:
         """Check a complete finite reply; collect an HTTP body through real EOF first.
 
-        The call uses the response right even if it fails. An SSE reply gives
-        ``invalid_configuration``; use :meth:`into_opener`.
+        The call uses the response right even if it fails, but a ``TypeError``
+        for ``envelope`` does not. An SSE reply gives ``invalid_configuration``;
+        use :meth:`into_opener`.
         """
-        status, headers, body = _call(self._inner.open_finite_response, bytes(envelope))
+        status, headers, body = _call(self._inner.open_finite_response, _as_bytes(envelope))
         return Response(status=status, headers=_import_headers(headers), body=body)
 
     def into_opener(self) -> ResponseOpener:
@@ -438,16 +461,19 @@ class StreamRequestSealer:
     def push(self, part: bytes) -> tuple[int, bytes | None]:
         """Return the byte count used and at most one protected DATA record.
 
-        A call can use only part of ``part``. Pass ``part[used:]`` again until
-        all input bytes are used. A record comes after each 64 KiB of input.
+        A call can use only part of ``part``. ``used`` counts bytes. Pass
+        ``part[used:]`` again until all input bytes are used. If the items of
+        ``part`` are wider than one byte, pass ``bytes(part)`` first, so that
+        the slice counts bytes. A record comes after each 64 KiB of input.
         More bytes than ``content-length`` give ``limit_exceeded``. An error
-        closes the writer.
+        closes the writer, but a ``TypeError`` for ``part`` does not.
         """
+        part = _as_bytes(part)
         inner = self._inner
         if inner is None:
             raise StateError()
         try:
-            return _call(inner.push, bytes(part))
+            return _call(inner.push, part)
         except BaseException:
             self.close()
             raise
@@ -518,18 +544,18 @@ class Server:
         An HTTP host checks real outer EOF first; this method checks only
         supplied bytes.
         """
-        return PreparsedRequest(_call(self._open().preparse, bytes(envelope)), self, self._maximum_body)
+        return PreparsedRequest(_call(self._open().preparse, _as_bytes(envelope)), self, self._maximum_body)
 
     def stream_start_length(self, data: bytes) -> int | None:
         """Return the length of the prefix and START, or ``None`` until ``data`` holds the START frame size."""
-        return _call(self._open().stream_start_length, bytes(data))
+        return _call(self._open().stream_start_length, _as_bytes(data))
 
     def preparse_stream(self, first: bytes) -> PreparsedStreamRequest:
         """Read the bounded public prefix and START before credential lookup.
 
         ``first`` must have exactly the :meth:`stream_start_length` bytes.
         """
-        return PreparsedStreamRequest(_call(self._open().preparse_stream, bytes(first)), self, self._maximum_body)
+        return PreparsedStreamRequest(_call(self._open().preparse_stream, _as_bytes(first)), self, self._maximum_body)
 
     @property
     def key_record(self) -> bytes | None:
@@ -581,6 +607,8 @@ class PreparsedRequest:
     def authenticate(self, psk: bytes) -> AuthenticatedRequest:
         """Consume this stage and authenticate the complete bounded request.
 
+        A ``TypeError`` for ``psk`` does not consume the stage.
+
         Raises:
             ProtocolError: ``invalid_credential`` for a PSK that is too short
                 or equals its ID, ``authentication_failed`` for a wrong PSK or
@@ -588,11 +616,12 @@ class PreparsedRequest:
                 ``clock_unavailable`` for the time check. A bad or too large
                 body gives ``malformed_envelope`` or ``limit_exceeded``.
         """
+        psk = _as_bytes(psk)
         if self._server is None:
             raise StateError("continuation already consumed")
         server = self._server._open()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         self._server = None
-        return AuthenticatedRequest(_call(self._inner.authenticate, server, bytes(psk)), self._maximum_body)
+        return AuthenticatedRequest(_call(self._inner.authenticate, server, psk), self._maximum_body)
 
     def close(self) -> None:
         """Discard this continuation now."""
@@ -618,17 +647,20 @@ class PreparsedStreamRequest:
     def authenticate(self, psk: bytes) -> AuthenticatedStreamRequest:
         """Consume this stage and authenticate START with the resolved PSK.
 
+        A ``TypeError`` for ``psk`` does not consume the stage.
+
         Raises:
             ProtocolError: ``invalid_credential`` for a PSK that is too short
                 or equals its ID, ``authentication_failed`` for a wrong PSK or
                 changed bytes, and ``invalid_request_time`` or
                 ``clock_unavailable`` for the time check.
         """
+        psk = _as_bytes(psk)
         if self._server is None:
             raise StateError()
         server = self._server._open()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         self._server = None
-        return AuthenticatedStreamRequest(_call(self._inner.authenticate, server, bytes(psk)), self._maximum_body)
+        return AuthenticatedStreamRequest(_call(self._inner.authenticate, server, psk), self._maximum_body)
 
     def close(self) -> None:
         """Discard this stage without releasing request fields."""
@@ -700,13 +732,15 @@ class OpenedStreamRequest:
 
         The byte count is relative to ``offset``. Add it to ``offset`` and
         pass any unread bytes again. A record is ``("data", clear_bytes)`` or
-        ``("end", b"")``. An error closes the reader.
+        ``("end", b"")``. An error closes the reader, but a ``TypeError`` for
+        ``data`` does not.
         """
+        data = _as_bytes(data)
         inner = self._inner
         if inner is None:
             raise StateError()
         try:
-            return _call(inner.feed, bytes(data), offset)
+            return _call(inner.feed, data, offset)
         except BaseException:
             self.close()
             raise
@@ -795,14 +829,14 @@ class _ResponseRight:
         Close the right after any error; do not send a partial protected reply.
         """
         status = _bounded_integer(response.status, "response status", _MIN_STATUS, _MAX_STATUS)
-        if len(response.body) > self._maximum_body:
+        if memoryview(response.body).nbytes > self._maximum_body:
             self.close()
             raise ProtocolError("limit_exceeded", "limit exceeded")
         return _call(
             self._inner.protect_response,
             status,
             _export_headers(response.headers),
-            bytes(response.body),
+            _as_bytes(response.body),
         )
 
     def into_sealer(self, status: int, headers: Sequence[Header]) -> tuple[ResponseSealer, bytes]:
@@ -886,7 +920,7 @@ class ResponseOpener:
         inner = self._inner
         if inner is None:
             raise StateError()
-        used, record = _call(inner.feed, bytes(data), offset)
+        used, record = _call(inner.feed, _as_bytes(data), offset)
         if record is None:
             return used, None
         kind, status, headers, mode, block = record
@@ -937,14 +971,14 @@ class ResponseSealer:
         inner = self._inner
         if inner is None:
             raise StateError()
-        return _call(inner.seal_finite_body, bytes(body))
+        return _call(inner.seal_finite_body, _as_bytes(body))
 
     def seal_sse_block(self, block: bytes) -> bytes:
         """Protect one complete LF-normalized SSE block."""
         inner = self._inner
         if inner is None:
             raise StateError()
-        return _call(inner.seal_sse_block, bytes(block))
+        return _call(inner.seal_sse_block, _as_bytes(block))
 
     def finish(self) -> bytes:
         """Protect END; the outer sender must then end its HTTP body.
@@ -988,7 +1022,7 @@ class SseSplitter:
         inner = self._inner
         if inner is None:
             raise StateError()
-        return _call(inner.feed, bytes(data), offset, max_bytes)
+        return _call(inner.feed, _as_bytes(data), offset, max_bytes)
 
     def finish(self) -> None:
         """Discard an incomplete final block and close the splitter."""
@@ -1017,14 +1051,28 @@ def _call(function: Callable[..., _T], *args: object) -> _T:
         if str(error) == "continuation already consumed":
             raise StateError("continuation already consumed") from None
         raise
+    except UnicodeEncodeError:
+        # Text from os.environ can hold a lone surrogate. Then this error holds the whole text, and the text can
+        # be a private key. So raise after this block: then the new error has no context.
+        pass
+    raise ProtocolError("invalid_configuration", "invalid configuration")
+
+
+def _as_bytes(value: bytes) -> bytes:
+    """Return a bytes-like value as bytes. Raise ``TypeError`` for another type."""
+    # bytes(x) reads __bytes__ and __index__ before the buffer: bytes(5) gives five zero bytes, and so does
+    # bytes(numpy.int64(5)). memoryview() takes only the buffer, and refuses a type that has none.
+    return value if type(value) is bytes else bytes(memoryview(value))
 
 
 def _ascii(value: str, field: str) -> bytes:
     try:
         return value.encode("ascii")
-    except UnicodeEncodeError as error:
-        msg = f"{field} must contain ASCII characters only"
-        raise ValueError(msg) from error
+    except UnicodeEncodeError:
+        # This error holds the whole text, and a query can hold a token. So raise after this block, with no context.
+        pass
+    msg = f"{field} must contain ASCII characters only"
+    raise ValueError(msg)
 
 
 def _export_headers(headers: Sequence[Header]) -> list[tuple[str, str]]:
@@ -1067,4 +1115,5 @@ __all__ = [
     "StreamRequestSealer",
     "StreamResponseRight",
     "generate_key_pair",
+    "public_key_from_private",
 ]

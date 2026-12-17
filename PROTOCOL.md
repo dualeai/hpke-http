@@ -429,8 +429,12 @@ they do not set HTTP Content-Encoding.
   coded bytes, an empty result, and a declared or decoded size over the part limit.
   It refuses a zstd window above the larger of 1 MiB and the clear part limit. It
   accepts a frame that is not shorter than its content.
-- **A writer** can choose the coding for each DATA. The Rust writer uses zstd for
-  clear parts of at least 64 bytes, if the frame is shorter.
+- **A writer** can choose the coding for each DATA. It keeps the zstd window at or
+  below the larger of 1 MiB and the clear part size. Thus a request part allows no
+  window above 1 MiB: a one-shot writer that gives the content size meets this, but
+  many streaming writers declare a 2 MiB window. The Rust writer uses zstd level 3
+  for clear parts of at least 64 bytes, if the frame is shorter. Its frames give
+  their content size and have no checksum, because the DATA tag protects them.
 
 The engine checks these logical message rules:
 

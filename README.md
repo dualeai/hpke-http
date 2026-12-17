@@ -117,6 +117,10 @@ delete the clear file, and pipe the key into `sign --root -`.
 Carry only public files to the offline computer. Check that `server` and `sign`
 print the same `server key` line. Use one root for each service and each
 environment: clients accept all keys of their roots.
+`public_key_from_private(private_key, key_id)` (`publicKeyFromPrivate` in TypeScript)
+returns the public key file of a server private key file. The private key file holds
+no key ID, so give the ID of this key. Another ID does not make a new key. The call
+needs no root key.
 See [key changes](#change-or-replace-a-key) before the end date.
 
 ### Install and make the first call
@@ -246,9 +250,10 @@ before the next one. The servers take the other key as `accepted_keys`:
 ### Protection limits
 
 - **Compression:** the writer compresses body data with zstd when that makes it
-  smaller. If one body holds a secret and text from an attacker, its encrypted size
-  can help the attacker guess the secret. Keep the two apart, or add defenses in
-  your app. No option turns compression off. Headers are not compressed.
+  smaller. This includes each SSE block of 64 bytes or more. If one body or one
+  block holds a secret and text from an attacker, its encrypted size can help the
+  attacker guess the secret. Keep the two apart, or add defenses in your app. No
+  option turns compression off. Headers are not compressed.
 - **Clear data:** the client and the server hold clear data and secrets. Keep
   credentials, decrypted URLs, and bodies out of logs. Protect temporary upload
   storage.
@@ -261,7 +266,8 @@ before the next one. The servers take the other key as `accepted_keys`:
 ### Native engine
 
 Rust owns the message format, HPKE, the replay ID, and the record checks. It does no
-network I/O. Python and TypeScript have no cryptography of their own.
+network I/O. Python and TypeScript have no cryptography of their own. Each build, the
+browser build too, decodes DATA with the C zstd library, after the DATA tag passes.
 
 | Runtime | Binding | Cryptography |
 | --- | --- | --- |
@@ -319,12 +325,16 @@ version 5 package.
 ## Development
 
 You need a C compiler, `uv`, Node.js 24, Chrome or Chromium, and Rust from `rustup`.
-Put this Rust ahead of any Rust tools from another package manager:
+Put this Rust ahead of any Rust tools from another package manager. The WASM build
+compiles zstd with a clang that has the `wasm32` target, and takes the `llvm-ar` next
+to it. Apple clang has no `llvm-ar`, so on macOS install LLVM (`brew install llvm`) and
+use its clang:
 
 ```sh
 rustup update stable
 export PATH="$(dirname "$(rustup which cargo --toolchain stable)"):$PATH"
 rustup target add --toolchain stable wasm32-unknown-unknown
+export CC_wasm32_unknown_unknown="$(brew --prefix llvm)/bin/clang"  # macOS only
 make install
 make install-wasm-bindgen
 make build
@@ -350,3 +360,21 @@ for supported releases and private reporting.
 ## License
 
 The library uses the [Apache 2.0 license](https://github.com/dualeai/hpke-http/blob/main/LICENSE).
+
+### Third-party licenses
+
+The packages hold compiled code from these projects:
+
+| License | Projects |
+| --- | --- |
+| MIT or Apache-2.0 | Most Rust crates: [RustCrypto](https://github.com/RustCrypto), [PyO3](https://github.com/pyo3/pyo3), [wasm-bindgen](https://github.com/wasm-bindgen/wasm-bindgen), [serde_json](https://github.com/serde-rs/json) |
+| MIT | [napi-rs](https://github.com/napi-rs/napi-rs), [slab](https://github.com/tokio-rs/slab), [zmij](https://github.com/dtolnay/zmij) |
+| BSD-3-Clause | [zstd](https://github.com/facebook/zstd) through [zstd-rs](https://github.com/gyscos/zstd-rs), [subtle](https://github.com/dalek-cryptography/subtle) |
+| ISC, Apache-2.0, MIT, BSD-3-Clause | [AWS-LC](https://github.com/aws/aws-lc) through [aws-lc-rs](https://github.com/aws/aws-lc-rs), native builds only |
+| ISC | [libloading](https://github.com/nagisa/rust_libloading) |
+| Unicode-3.0 | [unicode-ident](https://github.com/dtolnay/unicode-ident) |
+| Unlicense or MIT | [memchr](https://github.com/BurntSushi/memchr) |
+
+For the full list, run `cargo tree --target all -e normal,no-proc-macro --format '{p} {l}'`.
+It also shows BSD-2-Clause for zstd-sys: that license covers only the old zstd formats,
+which the build leaves out.

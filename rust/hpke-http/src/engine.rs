@@ -732,7 +732,9 @@ fn max_stream_start_ciphertext(limits: Limits) -> usize {
     limits.max_header_bytes + limits.max_target_len + limits.max_header_count * 16 + 256 + TAG_LEN
 }
 
-/// The worst case has one clear byte in each DATA record.
+/// The worst case has one clear byte in each DATA record. This bound also counts the coded bytes of
+/// a record as at most its clear bytes. A peer that sends zstd frames longer than their content can go
+/// over the bound, and `preparse` then refuses the envelope with `LimitExceeded`.
 fn max_complete_envelope_len(limits: Limits) -> Result<usize, Error> {
     let records = limits
         .max_body_len
@@ -1162,7 +1164,7 @@ mod stream_tests {
     use crate::{
         Client, Error, HeaderField, Limits, Method, Request, RequestHead, Server, ServerKey,
         codec::{ENC_LEN, REQUEST_FIXED_LEN, TAG_LEN, encode_request_header},
-        compression::RAW,
+        compression::{RAW, ZSTD},
         generate_key_pair, hpke, message,
         record::RecordSealer,
     };
@@ -1217,6 +1219,28 @@ mod stream_tests {
             reader.finish_eof().map(drop)
         };
         assert_eq!(read(Some(b"1"), &[ONE, END]), Ok(()));
+        // A zstd frame with no size and a 2 MiB window, which a 64 KiB part does not allow.
+        let wide: &[u8] = &[
+            0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58, 0x4d, 0x00, 0x00, 0x10, 0x61, 0x61, 0x01, 0x00,
+            0xfb, 0xf7, 0x01, 0x16,
+        ];
+        // Single segment, a 4-byte size of 64 KiB, and one RLE block of 'A': the largest request part.
+        let full: &[u8] = &[
+            0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x08, b'A',
+        ];
+        // The same frame with a size and a block of 64 KiB + 1.
+        let long: &[u8] = &[
+            0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0x01, 0x00, 0x01, 0x00, 0x0b, 0x00, 0x08, b'A',
+        ];
+        assert_eq!(read(None, &[(STREAM_DATA, Some(ZSTD), full), END]), Ok(()));
+        assert_eq!(
+            read(None, &[(STREAM_DATA, Some(ZSTD), wide), END]),
+            Err(Error::MalformedEnvelope)
+        );
+        assert_eq!(
+            read(None, &[(STREAM_DATA, Some(ZSTD), long), END]),
+            Err(Error::LimitExceeded)
+        );
         for (name, length, clear, error) in [
             (
                 "DATA after END",

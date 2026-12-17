@@ -19,6 +19,7 @@ from hpke_http.protocol import (
     RequestHead,
     ServerKey,
     StreamRequestSealer,
+    _as_bytes,  # pyright: ignore[reportPrivateUsage]
     _native_limits,  # pyright: ignore[reportPrivateUsage]
     _native_roots,  # pyright: ignore[reportPrivateUsage]
 )
@@ -43,11 +44,13 @@ class PinnedKey:
     public_key: str
 
 
-def validate_client_configuration(psk: bytes, psk_id: bytes, limits: Limits) -> None:
-    """Reject local client faults before a discovery GET."""
+def validate_client_configuration(psk: bytes, psk_id: bytes, limits: Limits) -> tuple[bytes, bytes]:
+    """Reject local client faults before a discovery GET. Return the PSK and its ID as bytes."""
     _native_limits(limits)
+    psk, psk_id = _as_bytes(psk), _as_bytes(psk_id)
     if len(psk) < _MIN_PSK_LEN or not 1 <= len(psk_id) <= _MAX_ID_LEN or psk == psk_id:
         raise ProtocolError("invalid_configuration", "invalid PSK or PSK identity")
+    return psk, psk_id
 
 
 def reject_options(options: dict[str, Any], forbidden: set[str], problem: str) -> None:
