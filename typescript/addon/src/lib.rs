@@ -164,6 +164,12 @@ pub fn generate_key_pair(key_id: &[u8]) -> Result<KeyPair> {
     })
 }
 
+#[napi(catch_unwind)]
+pub fn public_key_from_private(private_key: String, key_id: &[u8]) -> Result<String> {
+    let private_key = Zeroizing::new(private_key);
+    engine::public_key_from_private(&private_key, key_id).map_err(fail)
+}
+
 #[napi]
 pub struct TrustedRoots(Option<engine::TrustedRoots>);
 

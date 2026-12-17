@@ -117,6 +117,10 @@ delete the clear file, and pipe the key into `sign --root -`.
 Carry only public files to the offline computer. Check that `server` and `sign`
 print the same `server key` line. Use one root for each service and each
 environment: clients accept all keys of their roots.
+`public_key_from_private(private_key, key_id)` (`publicKeyFromPrivate` in TypeScript)
+returns the public key file of a server private key file. The private key file holds
+no key ID, so give the ID of this key. Another ID does not make a new key. The call
+needs no root key.
 See [key changes](#change-or-replace-a-key) before the end date.
 
 ### Install and make the first call

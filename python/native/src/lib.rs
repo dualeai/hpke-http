@@ -7,7 +7,7 @@ use hpke_http::{
     Response, ResponseCapability, ResponseMode, ResponseOpener, ResponseRecord, ResponseSealer,
     ResponseToken, Server, ServerKey, SseSplitter, StartToken, StreamReplayToken,
     StreamRequestOpener, StreamRequestRecord, StreamRequestSealer, StreamStartToken, TrustedRoots,
-    build_info, generate_key_pair, signing,
+    build_info, generate_key_pair, public_key_from_private, signing,
 };
 use pyo3::{
     create_exception,
@@ -56,6 +56,11 @@ fn native_generate_key_pair(key_id: &[u8]) -> PyResult<(String, String)> {
     let pair = generate_key_pair(key_id).map_err(native_error)?;
     let (private_key, public_key) = pair.into_parts();
     Ok((private_key.to_string(), public_key))
+}
+
+#[pyfunction]
+fn native_public_key_from_private(private_key: &str, key_id: &[u8]) -> PyResult<String> {
+    public_key_from_private(private_key, key_id).map_err(native_error)
 }
 
 #[pyfunction]
@@ -869,6 +874,7 @@ fn native_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("NativeError", module.py().get_type::<NativeError>())?;
     module.add_function(wrap_pyfunction!(native_build_info, module)?)?;
     module.add_function(wrap_pyfunction!(native_generate_key_pair, module)?)?;
+    module.add_function(wrap_pyfunction!(native_public_key_from_private, module)?)?;
     module.add_function(wrap_pyfunction!(native_generate_root_key_pair, module)?)?;
     module.add_function(wrap_pyfunction!(native_sign_key_record, module)?)?;
     module.add_function(wrap_pyfunction!(native_describe_key_file, module)?)?;

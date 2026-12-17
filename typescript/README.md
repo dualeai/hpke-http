@@ -230,6 +230,9 @@ new input; after success, later inputs do not replace the module.
 This package cannot make a root key or sign a key record: use the
 [key command](https://github.com/dualeai/hpke-http/blob/main/README.md#make-the-keys). For tests and pinned keys,
 `generateKeyPair(keyId)` returns `privateKey` and `publicKey`.
+`publicKeyFromPrivate(privateKey, keyId)` returns the public key file of a server
+private key file. The private key file holds no key ID, so give the ID of this key.
+Another ID does not make a new key.
 
 `close()` cannot clear your own text or `Uint8Array` values. Clear secret arrays after
 use.

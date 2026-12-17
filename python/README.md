@@ -148,7 +148,10 @@ Calls to all other paths reach your app **without** HPKE: block them if your rou
 must require it. The PSK authenticates the client; your app still decides which
 actions to allow. Before production, read the [server duties](https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties).
 
-To make keys from code, use `generate_key_pair()` and the module `hpke_http.keys`.
+To make keys from code, use `generate_key_pair(key_id)` and the module `hpke_http.keys`.
+`public_key_from_private(private_key, key_id)` returns the public key file of a
+server private key file. The private key file holds no key ID, so give the ID of
+this key. Another ID does not make a new key.
 
 ### Callbacks
 

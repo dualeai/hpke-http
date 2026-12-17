@@ -416,6 +416,31 @@ fn signed_keys_work_from_start_to_end() {
     }
 }
 
+/// The public key file comes from the private key file and the key ID alone.
+#[test]
+fn public_key_from_private_gives_the_frozen_file() {
+    let keys = file(KEYS);
+    let private = text(&keys, "server_private_key_pem");
+    let key_id = hex(&keys, "key_id");
+    assert_eq!(
+        public_key_from_private(private, &key_id).unwrap(),
+        text(&keys, "server_public_key_pem")
+    );
+    // One file case: the label rule has its own test, and other tests give other files to `load_private`.
+    for (name, private, key_id) in [
+        ("an empty ID", private, &[][..]),
+        // 257 also finds a length that wraps: as one byte, 256 is 0 and 257 is 1.
+        ("an ID of 257 bytes", private, &[7; 257]),
+        ("a key record", text(&keys, "key_record_pem"), &key_id),
+    ] {
+        assert_eq!(
+            public_key_from_private(private, key_id).err(),
+            Some(Error::InvalidConfiguration),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn a_key_id_has_one_to_255_bytes() {
     let (root_private, root_public) = signing::generate_root_key_pair().unwrap().into_parts();

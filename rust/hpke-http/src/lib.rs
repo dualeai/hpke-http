@@ -22,6 +22,8 @@
 //! [`ServerKey::pinned`]. All key files are PEM text. An operator makes them with
 //! [`generate_key_pair`] and the [`signing`] module, or with the command
 //! `python -m hpke_http.keys`.
+//! [`public_key_from_private`] makes the public key file from a server private
+//! key file and the ID of this key.
 //!
 //! # Body source
 //!
@@ -185,7 +187,10 @@ pub use engine::{
     StreamRequestSealer, StreamStartToken,
 };
 pub use error::Error;
-pub use keys::{KeyPair, MAX_KEY_RECORD_LEN, ServerKey, TrustedRoots, generate_key_pair};
+pub use keys::{
+    KeyPair, MAX_KEY_RECORD_LEN, ServerKey, TrustedRoots, generate_key_pair,
+    public_key_from_private,
+};
 pub use limits::{
     HARD_MAX_BODY_LEN, HARD_MAX_HEADER_BYTES, HARD_MAX_HEADER_COUNT, HARD_MAX_ID_LEN,
     HARD_MAX_REQUEST_BYTES, HARD_MAX_TARGET_LEN, Limits,

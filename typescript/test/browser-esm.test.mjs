@@ -8,6 +8,7 @@ import {
   ServerKey,
   generateKeyPair,
   initialize,
+  publicKeyFromPrivate,
 } from "../dist/browser.js";
 
 const KEY_ID = new TextEncoder().encode("primary-2026-09");
@@ -54,6 +55,10 @@ test("browser WASM opens the fixed request and checks the fixed signed key", asy
   context.mock.method(Date, "now", () => corpus.issued_at_unix_s * 1000);
   const record = hex(keys.record);
   assert.deepEqual(ServerKey.fromRecord(record, [keys.root_public_key_pem]).keyId, hex(corpus.recipient_key_id));
+  assert.equal(publicKeyFromPrivate(keys.server_private_key_pem, hex(keys.key_id)), keys.server_public_key_pem);
+  assert.throws(() => publicKeyFromPrivate(keys.server_public_key_pem, hex(keys.key_id)), { code: "invalid_configuration" });
+  // Without the facade guard, the WASM glue reads the text "api" as the ID [0, 0, 0] and returns a file.
+  assert.throws(() => publicKeyFromPrivate(keys.server_private_key_pem, "api"), TypeError);
   record[record.length - 1] ^= 1;
   assert.throws(() => ServerKey.fromRecord(record, [keys.root_public_key_pem]), { code: "untrusted_key" });
   const server = new Server(keys.server_private_key_pem, keys.key_record_pem);

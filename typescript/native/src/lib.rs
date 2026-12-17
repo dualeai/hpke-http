@@ -13,7 +13,7 @@ use hpke_http::{
     Response, ResponseCapability, ResponseMode, ResponseOpener, ResponseRecord, ResponseSealer,
     ResponseToken, Server as CoreServer, ServerKey, StartToken, StreamReplayToken,
     StreamRequestOpener, StreamRequestRecord, StreamRequestSealer, StreamStartToken, TrustedRoots,
-    generate_key_pair,
+    generate_key_pair, public_key_from_private,
 };
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
@@ -105,6 +105,19 @@ pub fn generate_wasm_key_pair(key_id: &[u8]) -> Result<WasmKeyPair, JsValue> {
         private_key,
         public_key,
     })
+}
+
+/// Return the public key file of a server private key file. Give the ID of this key.
+///
+/// # Errors
+///
+/// Returns a stable JavaScript error value for an invalid file or ID.
+#[wasm_bindgen(js_name = publicKeyFromPrivate)]
+pub fn public_key_from_wasm_private(private_key: String, key_id: &[u8]) -> Result<String, JsValue> {
+    // Take an owned `String`, so that `Zeroizing` clears it on drop.
+    // wasm-bindgen frees a `&str` copy without clearing it.
+    let private_key = Zeroizing::new(private_key);
+    public_key_from_private(&private_key, key_id).map_err(js_error)
 }
 
 /// Root public keys that can sign a server key.

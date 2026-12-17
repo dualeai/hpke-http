@@ -180,6 +180,27 @@ export function generateKeyPair(keyId: Uint8Array): KeyPair {
   }
 }
 
+/**
+ * Return the public key file of a server private key file, as PEM text.
+ *
+ * A server private key file holds no key ID. So give the ID of this key: the ID
+ * in its public key file or key record. With that ID, the result is the public
+ * key file that {@link generateKeyPair} gave for this key. Another ID gives a
+ * file for the same key, not a new key. Use a new key ID for each key.
+ *
+ * The call needs no root key. It uses no random source, so the same key and
+ * ID always give the same text.
+ *
+ * @param privateKey - PEM text of the server private key file.
+ * @param keyId - Public ID of this key, with 1 to 255 bytes.
+ * @throws {@link ProtocolError} with `invalid_configuration` for an invalid file or ID.
+ */
+export function publicKeyFromPrivate(privateKey: string, keyId: Uint8Array): string {
+  return callNative(() =>
+    requireNative().publicKeyFromPrivate(text(privateKey, "privateKey"), ownedBytes(keyId, "keyId")),
+  );
+}
+
 const serverKeys = new WeakMap<ServerKey, Native.ServerKey>();
 
 /** The server public key that a client encrypts to. It holds no secret and needs no close. */

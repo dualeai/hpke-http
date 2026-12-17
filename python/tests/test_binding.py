@@ -32,6 +32,7 @@ from hpke_http import (
     StreamResponseRight,
     _native,
     generate_key_pair,
+    public_key_from_private,
 )
 from hpke_http.keys import sign_key_record
 from hpke_http.protocol import validate_build_info
@@ -168,6 +169,7 @@ def test_each_bytes_argument_refuses_a_number_and_keeps_the_state() -> None:
     # bytes(32) would give an all-zero 32-byte PSK with no error.
     refused(lambda: Client(server_key, cast("bytes", 32), PSK_ID))
     refused(lambda: Client(server_key, PSK, NOT_BYTES))
+    refused(lambda: public_key_from_private(keys.server_private_key, NOT_BYTES))
     refused(lambda: ServerKey.from_record(NOT_BYTES, []))
     refused(lambda: client.protect(replace(_request(), body=NOT_BYTES)))
     refused(lambda: server.preparse(NOT_BYTES))
@@ -212,6 +214,7 @@ def test_a_lone_surrogate_never_reaches_the_error() -> None:
     calls: list[Callable[[], object]] = [
         lambda: Server(private, keys.key_record),
         lambda: Server(keys.server_private_key, keys.key_record, accepted_keys=[(private, keys.key_record)]),
+        lambda: public_key_from_private(private, KEY_ID),
         lambda: sign_key_record(private, keys.server_public_key, expires_at=1, use_for_s=1),
     ]
     for call in calls:

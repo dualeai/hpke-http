@@ -29,6 +29,7 @@ from hpke_http import (
     StateError,
     TransportError,
     generate_key_pair,
+    public_key_from_private,
 )
 from hpke_http.keys import generate_root_key_pair, sign_key_record
 from hpke_http.middleware import PinnedKey
@@ -61,6 +62,17 @@ def _key_reply(record: bytes | None) -> httpx.Response:
 def _ok_reply(opened: BufferedStreamRequest) -> httpx.Response:
     reply = opened.protect_response(Response(status=200, body=b"ok"))
     return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=reply)
+
+
+def test_public_key_from_private_gives_the_frozen_public_file() -> None:
+    source = json.loads(FIXTURE.read_text())
+    key_id = bytes.fromhex(source["key_id"])
+    public_key = public_key_from_private(source["server_private_key_pem"], key_id)
+    assert public_key == source["server_public_key_pem"]
+    # One refusal proves the error mapping. The Rust key tests own the file and ID rules.
+    with pytest.raises(ProtocolError) as captured:
+        public_key_from_private(public_key, key_id)
+    assert captured.value.code == "invalid_configuration"
 
 
 def test_shared_key_record_fixture_gives_the_server_key() -> None:

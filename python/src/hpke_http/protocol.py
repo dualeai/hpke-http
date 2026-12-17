@@ -229,6 +229,26 @@ def generate_key_pair(key_id: bytes) -> KeyPair:
     return KeyPair(private_key=private_key, public_key=public_key)
 
 
+def public_key_from_private(private_key: str, key_id: bytes) -> str:
+    """Return the public key file of a server private key file, as PEM text.
+
+    A server private key file holds no key ID. So give the ID of this key: the
+    ID in its public key file or key record. With that ID, the result is the
+    public key file that :func:`generate_key_pair` gave for this key. Another
+    ID gives a file for the same key, not a new key. Use a new key ID for each key.
+
+    The call needs no root key. It uses no random source, so the same key and
+    ID always give the same text.
+
+    Raises:
+        ProtocolError: ``invalid_configuration`` if the text is not one valid
+            server private key file, or if the ID does not have 1 to 255 bytes.
+        TypeError: if ``private_key`` is not ``str``, or ``key_id`` is not a
+            bytes-like object.
+    """
+    return _call(_native.native_public_key_from_private, private_key, _as_bytes(key_id))
+
+
 def _native_roots(trusted_roots: Sequence[str]) -> _native.TrustedRoots:
     # A string is a sequence of strings, so a type checker cannot find this fault.
     if isinstance(trusted_roots, str):
@@ -1095,4 +1115,5 @@ __all__ = [
     "StreamRequestSealer",
     "StreamResponseRight",
     "generate_key_pair",
+    "public_key_from_private",
 ]

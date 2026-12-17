@@ -88,6 +88,32 @@ pub fn generate_key_pair(key_id: &[u8]) -> Result<KeyPair, Error> {
     ))
 }
 
+/// Return the public key file of a server private key file, as PEM text.
+///
+/// A server private key file holds no key ID. So give the ID of this key: the
+/// ID in its public key file or key record. With that ID, the result is the
+/// public key file that [`generate_key_pair`] gave for this key. Another ID
+/// gives a file for the same key, not a new key. Use a new key ID for each key.
+///
+/// The call needs no root key. It uses no random source, so the same key and
+/// ID always give the same text.
+///
+/// ```
+/// let (private_key, public_key) = hpke_http::generate_key_pair(b"api-2026")?.into_parts();
+/// assert_eq!(hpke_http::public_key_from_private(&private_key, b"api-2026")?, public_key);
+/// # Ok::<(), hpke_http::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidConfiguration`] if the text is not one valid server
+/// private key file, or if the ID does not have 1 to 255 bytes.
+pub fn public_key_from_private(private_key: &str, key_id: &[u8]) -> Result<String, Error> {
+    let mut public = public_prefix(key_id)?;
+    public.extend_from_slice(&load_private(private_key)?.1);
+    Ok(pem::encode(KeyFileKind::ServerPublic, &public).to_string())
+}
+
 /// Fields 1 to 5 of a key record.
 fn public_prefix(key_id: &[u8]) -> Result<Vec<u8>, Error> {
     let length = u8::try_from(key_id.len())
