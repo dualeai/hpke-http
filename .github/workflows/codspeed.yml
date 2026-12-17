@@ -86,6 +86,14 @@ jobs:
           npm --prefix typescript run build:ts
       - name: Measure Node transactions
         uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+        env:
+          # On arm64, Valgrind has 128 GiB of address space for the program.
+          # V8 puts small pages at random places in it, and also needs 8 GiB
+          # in one piece for each WASM memory of Vite and Vitest. About one
+          # start in ten found no such piece: "Cannot allocate Wasm memory".
+          # With this flag, V8 needs about 4 GiB or less in one piece. The
+          # benchmarks use the native add-on, not WASM.
+          NODE_OPTIONS: --disable-wasm-trap-handler
         with:
           mode: simulation
           run: make benchmark-typescript
