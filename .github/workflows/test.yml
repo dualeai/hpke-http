@@ -78,6 +78,9 @@ jobs:
       - name: Smoke-test the exact Python wheel
         run: make smoke-python-wheel
 
+      - name: Smoke-test the exact Python source distribution
+        run: make smoke-python-sdist
+
       - name: Smoke-test the exact npm tarball
         run: make smoke-typescript
 
