@@ -73,9 +73,16 @@ async def test_failed_get_clears_singleflight_for_next_caller() -> None:
 
 
 @pytest.mark.asyncio
-async def test_slow_get_cannot_return_an_expired_key() -> None:
+async def test_slow_get_cannot_return_an_expired_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [time.monotonic(), time.time()]
+    monkeypatch.setattr(
+        "hpke_http.middleware._shared_key.time",
+        SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[1]),
+    )
+
     async def fetch() -> ServerKey:
-        await asyncio.sleep(1.05)
+        now[0] += 1.05
+        now[1] += 1.05
         return _key(use_for_s=1)
 
     source = SharedKey(fetch, get_timeout_s=2)

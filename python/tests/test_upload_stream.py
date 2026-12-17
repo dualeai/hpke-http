@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import random
 import tempfile
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -291,12 +292,14 @@ async def test_file_backed_httpx_upload_over_64_mib_over_tls(tmp_path: Path, mon
     file_size = 64 * 1024 * 1024 + 1
     path = tmp_path / "large-upload.bin"
     expected_hash = hashlib.sha256()
+    # The data only needs to be incompressible and the same in each run.
+    source = random.Random(64)  # noqa: S311
     with path.open("wb") as output:
         for _ in range(64):
-            chunk = os.urandom(1024 * 1024)
+            chunk = source.randbytes(1024 * 1024)
             output.write(chunk)
             expected_hash.update(chunk)
-        last = os.urandom(1)
+        last = source.randbytes(1)
         output.write(last)
         expected_hash.update(last)
     keys = make_local_keys(KEY_ID)

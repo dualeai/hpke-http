@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import ssl
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 
 import aiohttp
@@ -57,15 +57,24 @@ async def live_host(app: HPKEMiddleware, path: Path) -> AsyncIterator[tuple[str,
             while not server.started:
                 if task.done():
                     await task
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0.001)
 
         await asyncio.wait_for(wait_until_started(), 5)
         listener = server.servers[0].sockets[0]
         port = listener.getsockname()[1]
         yield f"https://127.0.0.1:{port}/protected", client_tls
     finally:
-        server.should_exit = True
-        await asyncio.wait_for(task, 5)
+        # should_exit costs 0.1 to 0.2 s: uvicorn reads it every 0.1 s, then its shutdown sleeps 0.1 s.
+        # uvicorn has no public way to stop at once, so wait on its undocumented server_state, as its shutdown does.
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        server.servers[0].close()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5
+        while server.server_state.connections or server.server_state.tasks:
+            assert loop.time() < deadline, "the server kept a connection or call open"
+            await asyncio.sleep(0.001)
         app.close()
 
 
@@ -158,7 +167,9 @@ async def test_each_checked_block_arrives_before_app_finishes(library: str, tmp_
         app_finished.set()
 
     async with _live_client(app, library, tmp_path) as client:
-        async with client.stream("GET", "https://api.example.test/events") as response:
+        async with AsyncExitStack() as stack:
+            stream = client.stream("GET", "https://api.example.test/events")
+            response = await asyncio.wait_for(stack.enter_async_context(stream), 5)
             assert _status(response) == 200
             assert response.headers["content-type"].startswith("text/event-stream")
             blocks = response.iter_sse()
@@ -186,7 +197,9 @@ async def test_live_context_exit_stops_the_server_call(library: str, tmp_path: P
             app_stopped.set()
 
     async with _live_client(app, library, tmp_path) as client:
-        async with client.stream("GET", "https://api.example.test/events") as response:
+        async with AsyncExitStack() as stack:
+            stream = client.stream("GET", "https://api.example.test/events")
+            response = await asyncio.wait_for(stack.enter_async_context(stream), 5)
             assert await asyncio.wait_for(anext(response.iter_sse()), 5) == b": ready\n\n"
         await asyncio.wait_for(app_stopped.wait(), 5)
 

@@ -346,7 +346,9 @@ async def test_key_that_ends_before_sealing_gets_one_new_key() -> None:
         return Client(key, PSK, PSK_ID), KeyLease(key, time.monotonic(), time.time())
 
     ended = [await discover() for _ in range(3)]
-    await asyncio.sleep(2.1)
+    # The engine counts whole wall-clock seconds: keys read in second S end at S + 2.
+    # The 0.05 s margin covers the drift between the monotonic clock of asyncio.sleep and the wall clock.
+    await asyncio.sleep(int(time.time()) + 2.05 - time.time())
     sealer, _, lease = await start_request(*ended[0], discover, head)
     sealer.close()
     assert lease is not None

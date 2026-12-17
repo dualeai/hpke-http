@@ -391,8 +391,9 @@ async def test_aiohttp_adapter_maps_connection_failures() -> None:
             connector=aiohttp.TCPConnector(ssl=False),
             endpoint=f"https://127.0.0.1:{port}/protected",
         ) as session:
+            # Linux refuses a bound port that does not listen; macOS does not, so the request waits for the timeout.
             with pytest.raises(TransportError) as captured:
-                await session.get("https://api.example.test/items", timeout=aiohttp.ClientTimeout(total=1))
+                await session.get("https://api.example.test/items", timeout=aiohttp.ClientTimeout(total=0.1))
     assert captured.value.code == "network_error"
 
 
