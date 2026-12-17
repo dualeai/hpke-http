@@ -33,6 +33,7 @@ from hpke_http import (
     _native,
     generate_key_pair,
 )
+from hpke_http.keys import sign_key_record
 from hpke_http.protocol import validate_build_info
 from hpke_http.testing import make_local_keys
 from tests.local_keys import record_body
@@ -199,6 +200,30 @@ def test_each_bytes_argument_refuses_a_number_and_keeps_the_state() -> None:
     reader = request.into_opener()
     refused(lambda: reader.feed(NOT_BYTES))
     assert reader.feed(sse_start)[0] > 0
+    client.close()
+    server.close()
+
+
+def test_a_lone_surrogate_never_reaches_the_error() -> None:
+    # os.environ gives a lone surrogate for a byte that is not UTF-8. Its
+    # UnicodeEncodeError would hold the whole private key text.
+    keys = make_local_keys(KEY_ID)
+    private = keys.server_private_key + "\udc80"
+    calls: list[Callable[[], object]] = [
+        lambda: Server(private, keys.key_record),
+        lambda: Server(keys.server_private_key, keys.key_record, accepted_keys=[(private, keys.key_record)]),
+        lambda: sign_key_record(private, keys.server_public_key, expires_at=1, use_for_s=1),
+    ]
+    for call in calls:
+        with pytest.raises(ProtocolError) as caught:
+            call()
+        assert caught.value.code == "invalid_configuration"
+        assert caught.value.__context__ is None
+    # A path is not key text, but its query can hold a token.
+    client, server = _engines()
+    with pytest.raises(ValueError, match="ASCII") as path_error:
+        client.protect(replace(_request(), path="/items?token=\udc80"))
+    assert path_error.value.__context__ is None
     client.close()
     server.close()
 

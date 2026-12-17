@@ -1031,6 +1031,11 @@ def _call(function: Callable[..., _T], *args: object) -> _T:
         if str(error) == "continuation already consumed":
             raise StateError("continuation already consumed") from None
         raise
+    except UnicodeEncodeError:
+        # Text from os.environ can hold a lone surrogate. Then this error holds the whole text, and the text can
+        # be a private key. So raise after this block: then the new error has no context.
+        pass
+    raise ProtocolError("invalid_configuration", "invalid configuration")
 
 
 def _as_bytes(value: bytes) -> bytes:
@@ -1043,9 +1048,11 @@ def _as_bytes(value: bytes) -> bytes:
 def _ascii(value: str, field: str) -> bytes:
     try:
         return value.encode("ascii")
-    except UnicodeEncodeError as error:
-        msg = f"{field} must contain ASCII characters only"
-        raise ValueError(msg) from error
+    except UnicodeEncodeError:
+        # This error holds the whole text, and a query can hold a token. So raise after this block, with no context.
+        pass
+    msg = f"{field} must contain ASCII characters only"
+    raise ValueError(msg)
 
 
 def _export_headers(headers: Sequence[Header]) -> list[tuple[str, str]]:
