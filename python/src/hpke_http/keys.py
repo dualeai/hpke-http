@@ -48,7 +48,8 @@ def generate_root_key_pair() -> KeyPair:
     """Generate a root key pair as standard PKCS#8 and SPKI text.
 
     Raises:
-        ProtocolError: If the platform cannot provide secure entropy.
+        ProtocolError: ``entropy_unavailable`` if the platform cannot provide
+            secure entropy, or ``crypto_failure`` if the crypto library fails.
     """
     private_key, public_key = _call(_native.native_generate_root_key_pair)
     return KeyPair(private_key=private_key, public_key=public_key)
@@ -64,7 +65,8 @@ def sign_key_record(root_private_key: str, server_public_key: str, *, expires_at
     Raises:
         ProtocolError: ``invalid_configuration`` for a wrong key file, for
             ``expires_at`` outside 0 to 2**64 - 1, or for ``use_for_s``
-            outside 1 to 2**32 - 1.
+            outside 1 to 2**32 - 1. ``crypto_failure`` if the crypto library
+            cannot sign.
     """
     for value, maximum in ((expires_at, _MAX_UNIX_S), (use_for_s, _MAX_USE_FOR_S)):
         if type(value) is not int or not 0 <= value <= maximum:

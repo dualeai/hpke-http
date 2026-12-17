@@ -166,7 +166,8 @@ export function isInitialized(): boolean {
  *
  * @param keyId - Public ID with 1 to 255 bytes.
  * @throws {@link ProtocolError} with `invalid_configuration` for an invalid ID,
- * or `entropy_unavailable` when secure entropy fails.
+ * `entropy_unavailable` when secure entropy fails, or `crypto_failure` if the
+ * crypto library fails.
  */
 export function generateKeyPair(keyId: Uint8Array): KeyPair {
   const pair = callNative(() => requireNative().generateKeyPair(ownedBytes(keyId, "keyId")));

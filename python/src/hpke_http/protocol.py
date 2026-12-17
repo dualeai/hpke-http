@@ -221,8 +221,8 @@ def generate_key_pair(key_id: bytes) -> KeyPair:
 
     Raises:
         ProtocolError: ``invalid_configuration`` if the ID does not have 1 to
-            255 bytes, or ``entropy_unavailable`` if the platform cannot
-            provide secure entropy.
+            255 bytes, ``entropy_unavailable`` if the platform cannot provide
+            secure entropy, or ``crypto_failure`` if the crypto library fails.
         TypeError: if ``key_id`` is not a bytes-like object.
     """
     private_key, public_key = _call(_native.native_generate_key_pair, _as_bytes(key_id))

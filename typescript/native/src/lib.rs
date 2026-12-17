@@ -98,8 +98,8 @@ impl WasmKeyPair {
 ///
 /// # Errors
 ///
-/// Returns a stable JavaScript error value for an invalid ID or if secure
-/// entropy is unavailable.
+/// Returns a stable JavaScript error value for an invalid ID, if secure
+/// entropy is unavailable, or if the crypto library fails.
 #[wasm_bindgen(js_name = generateKeyPair)]
 pub fn generate_wasm_key_pair(key_id: &[u8]) -> Result<WasmKeyPair, JsValue> {
     let (private_key, public_key) = generate_key_pair(key_id).map_err(js_error)?.into_parts();

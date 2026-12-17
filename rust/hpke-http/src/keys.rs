@@ -74,8 +74,9 @@ impl KeyPair {
 ///
 /// # Errors
 ///
-/// Returns [`Error::InvalidConfiguration`] unless the ID has 1 to 255 bytes,
-/// and [`Error::EntropyUnavailable`] if the random source fails.
+/// - [`Error::InvalidConfiguration`]: the ID does not have 1 to 255 bytes.
+/// - [`Error::EntropyUnavailable`]: the random source fails.
+/// - [`Error::CryptoFailure`]: the crypto library fails.
 pub fn generate_key_pair(key_id: &[u8]) -> Result<KeyPair, Error> {
     let mut public = public_prefix(key_id)?;
     let seed = random::<SEED_LEN>()?;
