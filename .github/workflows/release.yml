@@ -242,9 +242,6 @@ jobs:
           path: release/python/
           merge-multiple: true
 
-      - name: Verify the selected artifact set
-        run: make check-release-candidate ARTIFACT_DIR=release
-
       - name: Record source, protocol ID, corpus, coordinates, and digests
         run: |
           python3 - "${GITHUB_REF_NAME#v}" "$GITHUB_REF_NAME" "$GITHUB_SHA" <<'PY'

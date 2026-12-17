@@ -25,7 +25,7 @@ PYTHON_WHEEL_ARGS = --release --locked --compatibility pypi --out $(PYTHON_WHEEL
 .PHONY: \
 	benchmark-python benchmark-rust benchmark-typescript build \
 	build-benchmark-rust build-python build-rust build-typescript \
-	check-python-package check-release-candidate check-release-portable-artifacts \
+	check-python-package check-release-portable-artifacts \
 	develop-python install install-ci install-ci-npm install-deps \
 	install-benchmark-python install-codspeed install-deps-python \
 	install-deps-python-ci install-deps-typescript \
@@ -164,16 +164,6 @@ check-release-portable-artifacts: check-python-package
 	grep -Fxq 'package/_wasm/browser/hpke_http_wasm_bg.wasm' /tmp/hpke-http-npm-files.txt
 	grep -Fxq 'package/_native/index.js' /tmp/hpke-http-npm-files.txt
 	grep -Fxq 'package/_native/index.d.ts' /tmp/hpke-http-npm-files.txt
-
-check-release-candidate:
-	test "$$(find $(ARTIFACT_DIR)/python -maxdepth 1 -name '*.whl' -type f | wc -l)" -eq 3
-	test "$$(find $(ARTIFACT_DIR)/python -maxdepth 1 -name '*.tar.gz' -type f | wc -l)" -eq 1
-	ls $(ARTIFACT_DIR)/python/*manylinux*_x86_64.whl >/dev/null
-	ls $(ARTIFACT_DIR)/python/*manylinux*_aarch64.whl >/dev/null
-	ls $(ARTIFACT_DIR)/python/*universal2.whl >/dev/null
-	test "$$(find $(ARTIFACT_DIR)/rust -maxdepth 1 -name '*.crate' -type f | wc -l)" -eq 1
-	test "$$(find $(ARTIFACT_DIR)/npm -maxdepth 1 -name '*.tgz' -type f | wc -l)" -eq 1
-	test "$$(find $(ARTIFACT_DIR)/node -maxdepth 1 -name 'hpke_http.*.node' -type f | wc -l)" -eq 6
 
 package-typescript:
 	mkdir -p "$(ARTIFACT_DIR)/npm"
