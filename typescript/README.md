@@ -526,3 +526,9 @@ browser tests over local HTTPS.
 
 `make package-typescript smoke-typescript` checks the npm archive in Node.js, and in
 Chrome with Vite.
+
+## License
+
+The library uses the [Apache 2.0 license](https://github.com/dualeai/hpke-http/blob/main/LICENSE).
+The packages also hold compiled code of other projects: see the
+[third-party licenses](https://github.com/dualeai/hpke-http/blob/main/README.md#third-party-licenses).

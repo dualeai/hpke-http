@@ -599,7 +599,6 @@ jobs:
               ;;
           esac
 
-      # npm adds a license file with no `files` entry only if its name has a dot.
       - name: Publish the Node add-on packages
         working-directory: typescript
         run: |
@@ -607,7 +606,6 @@ jobs:
           npm ci --ignore-scripts
           npx napi create-npm-dirs
           npx napi artifacts --output-dir ../release/node
-          for folder in npm/*/; do cp ../python/LICENSE-AWS-LC "$folder/LICENSE.AWS-LC"; done
           npx napi pre-publish --no-gh-release
 
       - name: Publish the main npm package

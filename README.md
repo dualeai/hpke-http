@@ -360,3 +360,21 @@ for supported releases and private reporting.
 ## License
 
 The library uses the [Apache 2.0 license](https://github.com/dualeai/hpke-http/blob/main/LICENSE).
+
+### Third-party licenses
+
+The packages hold compiled code from these projects:
+
+| License | Projects |
+| --- | --- |
+| MIT or Apache-2.0 | Most Rust crates: [RustCrypto](https://github.com/RustCrypto), [PyO3](https://github.com/pyo3/pyo3), [wasm-bindgen](https://github.com/wasm-bindgen/wasm-bindgen), [serde_json](https://github.com/serde-rs/json) |
+| MIT | [napi-rs](https://github.com/napi-rs/napi-rs), [slab](https://github.com/tokio-rs/slab), [zmij](https://github.com/dtolnay/zmij) |
+| BSD-3-Clause | [zstd](https://github.com/facebook/zstd) through [zstd-rs](https://github.com/gyscos/zstd-rs), [subtle](https://github.com/dalek-cryptography/subtle) |
+| ISC, Apache-2.0, MIT, BSD-3-Clause | [AWS-LC](https://github.com/aws/aws-lc) through [aws-lc-rs](https://github.com/aws/aws-lc-rs), native builds only |
+| ISC | [libloading](https://github.com/nagisa/rust_libloading) |
+| Unicode-3.0 | [unicode-ident](https://github.com/dtolnay/unicode-ident) |
+| Unlicense or MIT | [memchr](https://github.com/BurntSushi/memchr) |
+
+For the full list, run `cargo tree --target all -e normal,no-proc-macro --format '{p} {l}'`.
+It also shows BSD-2-Clause for zstd-sys: that license covers only the old zstd formats,
+which the build leaves out.

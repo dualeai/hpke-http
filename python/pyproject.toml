@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "HPKE-protected HTTP requests and checked live response records backed by Rust."
 readme = "README.md"
 license = "Apache-2.0"
-license-files = ["LICENSE", "LICENSE-AWS-LC"]
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [
     {name = "Duale AI"},

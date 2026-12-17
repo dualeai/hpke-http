@@ -530,3 +530,9 @@ x86-64 and AArch64 with glibc 2.28 or newer (`manylinux_2_28`), and macOS
 universal2. The [wheel platform tags](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/#manylinux)
 define Linux compatibility. Other Linux and macOS CPython targets need a source
 build, with Rust 1.100 or newer and a C compiler. Windows and PyPy are not supported.
+
+## License
+
+The library uses the [Apache 2.0 license](https://github.com/dualeai/hpke-http/blob/main/LICENSE).
+The wheels also hold compiled code of other projects: see the
+[third-party licenses](https://github.com/dualeai/hpke-http/blob/main/README.md#third-party-licenses).
