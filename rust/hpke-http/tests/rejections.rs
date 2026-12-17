@@ -63,6 +63,17 @@ fn protect_response(
     Ok((response_token, envelope))
 }
 
+/// Run `check` for each case in `0..count` on four threads, because a case can
+/// cost a P-384 key agreement. A failed case fails the test.
+fn each_case(count: usize, check: impl Fn(usize) + Sync) {
+    std::thread::scope(|scope| {
+        for first in 0..4 {
+            let check = &check;
+            scope.spawn(move || (first..count).step_by(4).for_each(check));
+        }
+    });
+}
+
 fn request_is_rejected(server: &Server, envelope: &[u8]) -> bool {
     match server.preparse(envelope) {
         Ok(preparsed) => match server.authenticate(preparsed.token, PSK) {
@@ -173,14 +184,20 @@ fn every_request_truncation_and_single_byte_mutation_is_rejected() -> Result<(),
         .envelope()
         .to_vec();
 
-    for length in 0..envelope.len() {
-        assert!(request_is_rejected(&server, &envelope[..length]));
-    }
-    for offset in 0..envelope.len() {
+    each_case(envelope.len(), |length| {
+        assert!(
+            request_is_rejected(&server, &envelope[..length]),
+            "cut to {length} bytes"
+        );
+    });
+    each_case(envelope.len(), |offset| {
         let mut mutated = envelope.clone();
         mutated[offset] ^= 1;
-        assert!(request_is_rejected(&server, &mutated));
-    }
+        assert!(
+            request_is_rejected(&server, &mutated),
+            "change at byte {offset}"
+        );
+    });
     Ok(())
 }
 
@@ -232,16 +249,19 @@ fn every_response_truncation_and_single_byte_mutation_is_rejected() -> Result<()
     let (client, server) = engines_with_limits(Limits::default())?;
     let (_, reference) = protect_response(&client, &server, 200)?;
 
-    for length in 0..reference.len() {
-        let (token, envelope) = protect_response(&client, &server, 200)?;
-        assert_eq!(envelope.len(), reference.len());
-        assert!(token.open_finite(&envelope[..length]).is_err());
-    }
-    for offset in 0..reference.len() {
-        let (token, mut envelope) = protect_response(&client, &server, 200)?;
-        envelope[offset] ^= 1;
-        assert!(token.open_finite(&envelope).is_err());
-    }
+    each_case(reference.len(), |length| {
+        let rejected = protect_response(&client, &server, 200).map(|(token, envelope)| {
+            envelope.len() == reference.len() && token.open_finite(&envelope[..length]).is_err()
+        });
+        assert_eq!(rejected, Ok(true), "cut to {length} bytes");
+    });
+    each_case(reference.len(), |offset| {
+        let rejected = protect_response(&client, &server, 200).map(|(token, mut envelope)| {
+            envelope[offset] ^= 1;
+            token.open_finite(&envelope).is_err()
+        });
+        assert_eq!(rejected, Ok(true), "change at byte {offset}");
+    });
     Ok(())
 }
 

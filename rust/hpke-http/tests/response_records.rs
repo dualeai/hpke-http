@@ -1,5 +1,7 @@
 //! Record order, byte-cut, and checked SSE block tests.
 
+use std::sync::OnceLock;
+
 use hpke_http::{
     Client, Error, HeaderField, Limits, Method, Request, Response, ResponseMode, ResponseRecord,
     Server, ServerKey, generate_key_pair,
@@ -9,7 +11,7 @@ const KEY_ID: &[u8] = b"response-record-test";
 const PSK_ID: &[u8] = b"tenant";
 const PSK: &[u8] = &[0x73; 32];
 
-fn pair() -> Result<(hpke_http::ResponseToken, hpke_http::ResponseCapability), Error> {
+fn engines() -> Result<(Client, Server), Error> {
     let (private, public) = generate_key_pair(KEY_ID)?.into_parts();
     let client = Client::new(
         ServerKey::pinned(&public)?,
@@ -18,6 +20,17 @@ fn pair() -> Result<(hpke_http::ResponseToken, hpke_http::ResponseCapability), E
         Limits::default(),
     )?;
     let server = Server::new(&private, &public, Limits::default())?;
+    Ok((client, server))
+}
+
+/// Make a new request. A new key costs more than a request, so the tests share one
+/// client and server.
+fn pair() -> Result<(hpke_http::ResponseToken, hpke_http::ResponseCapability), Error> {
+    static ENGINES: OnceLock<Result<(Client, Server), Error>> = OnceLock::new();
+    let (client, server) = ENGINES
+        .get_or_init(engines)
+        .as_ref()
+        .map_err(|&error| error)?;
     let request = Request {
         method: Method::Get,
         authority: b"api.example.test".to_vec(),
