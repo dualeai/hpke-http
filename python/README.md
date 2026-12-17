@@ -83,18 +83,24 @@ async def main():
 
     app = Starlette(routes=[Route("/echo", echo, methods=["POST"])])
     protected_app = HPKEMiddleware(
-        app, keys.server_private_key, keys.key_record, resolve_psk, admit_replay,
+        app,
+        keys.server_private_key,
+        keys.key_record,
+        resolve_psk,
+        admit_replay,
         transport_path="/protected",
     )
     try:
         transport = httpx.ASGITransport(app=protected_app)
         async with DiscoveredEndpoint(
             "https://api.example.test/protected",
-            trusted_roots=[keys.root_public_key], transport=transport,
+            trusted_roots=[keys.root_public_key],
+            transport=transport,
         ) as key_source:
             async with HPKEAsyncClient(key_source, psk, psk_id) as client:
                 reply = await client.post(
-                    "https://api.example.test/echo", json={"message": "hello"},
+                    "https://api.example.test/echo",
+                    json={"message": "hello"},
                 )
                 reply.raise_for_status()
                 print(reply.status_code, reply.json())
@@ -223,9 +229,7 @@ from hpke_http.middleware.httpx import DiscoveredEndpoint, HPKEAsyncClient
 endpoint = "https://api.example.test/protected"
 async with DiscoveredEndpoint(endpoint, trusted_roots=[root]) as key_source:
     async with HPKEAsyncClient(key_source, psk, b"tenant-42") as client:
-        response = await client.post(
-            "https://api.example.test/items", json={"name": "Ada"}
-        )
+        response = await client.post("https://api.example.test/items", json={"name": "Ada"})
         response.raise_for_status()
     async with HPKEAsyncClient(key_source, psk, b"tenant-42") as client:
         with open("large.bin", "rb") as file:
@@ -247,7 +251,9 @@ For an SSE reply, use `stream()` with an open client. Supply
 async with DiscoveredEndpoint(endpoint, trusted_roots=[root]) as key_source:
     async with HPKEAsyncClient(key_source, psk, b"tenant-42") as client:
         async with client.stream(
-            "GET", "https://api.example.test/events", timeout=30.0,
+            "GET",
+            "https://api.example.test/events",
+            timeout=30.0,
         ) as response:
             if response.mode != "sse":
                 await response.read()
@@ -287,7 +293,8 @@ Use a live context for SSE; supply `handle_sse_block` as above:
 async with DiscoveredEndpoint(endpoint, trusted_roots=[root]) as key_source:
     async with HPKEClientSession(key_source, psk, psk_id) as session:
         async with session.stream(
-            "GET", "https://api.example.test/events",
+            "GET",
+            "https://api.example.test/events",
             timeout=aiohttp.ClientTimeout(total=None, sock_read=30),
         ) as response:
             if response.mode != "sse":
@@ -513,5 +520,5 @@ For the server side of a custom transport:
 The package supports CPython 3.10 through 3.14. Release wheels target Linux
 x86-64 and AArch64 with glibc 2.28 or newer (`manylinux_2_28`), and macOS
 universal2. The [wheel platform tags](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/#manylinux)
-define Linux compatibility. Other Linux and macOS CPython targets need a Rust
-source build, which also needs a C compiler. Windows and PyPy are not supported.
+define Linux compatibility. Other Linux and macOS CPython targets need a source
+build, with Rust 1.100 or newer and a C compiler. Windows and PyPy are not supported.

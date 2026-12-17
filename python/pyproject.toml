@@ -48,7 +48,7 @@ dependencies = [
 dev = [
     "cryptography~=48.0",       # Independent check of the frozen vectors
     "maturin>=1.9,<2",           # Build and develop the private PyO3 extension
-    "pytest-codspeed==5.0.3",    # CI benchmarks for the Python binding
+    "pytest-codspeed~=5.1",      # CI benchmarks for the Python binding
     "pyright~=1.1",
     "pytest-asyncio~=0.24",
     "pytest-cov~=7.0",
@@ -163,7 +163,7 @@ select = [
     "UP",    # pyupgrade
     "W",     # pycodestyle warnings
 ]
-ignore = ["PLR0913", "RUF012"]
+ignore = ["PLR0913", "PLR0917", "RUF012"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/hpke_http/keys.py" = ["T201"]  # A command prints.

@@ -6,11 +6,10 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join, resolve, sep } from "node:path";
 
-import { build, version as viteVersion } from "vite8";
+import { build } from "vite";
 
 import { chromeArguments, findChrome, stop, withTimeout } from "./chrome.mjs";
 
-assert.equal(viteVersion, "8.2.2", "the artifact smoke test requires Vite 8.2.2");
 assert.equal(process.argv.length, 3, "pass exactly one npm tarball path");
 
 const archive = resolve(process.argv[2]);

@@ -151,7 +151,7 @@ same operation have the same effect as one call (**idempotency**).
 
 | Package | Supported runtime |
 | --- | --- |
-| Rust | Rust 1.87 or newer, and a C compiler |
+| Rust | Rust 1.100 or newer, and a C compiler |
 | Python | CPython 3.10–3.14; see [platform and wheel support](https://github.com/dualeai/hpke-http/blob/main/python/README.md#runtime-support) |
 | TypeScript | Node.js 24 and 26 on Linux and macOS, and browsers; see [browser requirements and entry points](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#build-and-runtime-support) |
 

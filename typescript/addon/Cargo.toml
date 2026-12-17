@@ -4,8 +4,7 @@ description = "Private Node-API boundary for the hpke-http TypeScript package"
 publish = false
 version.workspace = true
 edition.workspace = true
-# napi 3.17 needs it. This crate is not published.
-rust-version = "1.88"
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true

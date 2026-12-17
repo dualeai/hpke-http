@@ -55,11 +55,15 @@ impl Backend for AwsLc {
     /// 7.2, at the first encapsulation, which is too late to refuse a key.
     fn pq_public(bytes: &[u8; PQ_LEN]) -> Result<Self::PqPublic, Error> {
         // 1024 values of 12 bits, then the 32-byte seed of the matrix.
-        let reduced = bytes[..PQ_LEN - 32].chunks_exact(3).all(|three| {
-            let low = u16::from(three[0]) | (u16::from(three[1] & 0x0f) << 8);
-            let high = u16::from(three[1] >> 4) | (u16::from(three[2]) << 4);
-            low < 3329 && high < 3329
-        });
+        let reduced = bytes[..PQ_LEN - 32]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .all(|&[a, b, c]| {
+                let low = u16::from(a) | (u16::from(b & 0x0f) << 8);
+                let high = u16::from(b >> 4) | (u16::from(c) << 4);
+                low < 3329 && high < 3329
+            });
         if !reduced {
             return Err(Error::CryptoFailure);
         }

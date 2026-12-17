@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ssl
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 
@@ -31,7 +31,7 @@ PSK_ID = b"live-tenant"
 
 
 @asynccontextmanager
-async def live_host(app: HPKEMiddleware, path: Path) -> AsyncIterator[tuple[str, ssl.SSLContext]]:
+async def live_host(app: HPKEMiddleware, path: Path) -> AsyncGenerator[tuple[str, ssl.SSLContext], None]:
     ca = trustme.CA()
     cert = ca.issue_cert("127.0.0.1", "localhost")
     cert_path = path / "cert.pem"
@@ -122,7 +122,9 @@ async def test_both_clients_discover_over_https_and_reject_untrusted_tls(tmp_pat
 
 
 @asynccontextmanager
-async def _live_client(app: ASGIApp, library: str, path: Path) -> AsyncIterator[HPKEAsyncClient | HPKEClientSession]:
+async def _live_client(
+    app: ASGIApp, library: str, path: Path
+) -> AsyncGenerator[HPKEAsyncClient | HPKEClientSession, None]:
     """Serve one app over TLS and give a client of one library for it."""
     keys = make_local_keys(KEY_ID)
     pin = PinnedKey(keys.server_public_key)

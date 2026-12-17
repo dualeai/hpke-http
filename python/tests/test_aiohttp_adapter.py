@@ -10,7 +10,7 @@ import os
 import socket
 import ssl
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -54,7 +54,7 @@ _Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
 
 @asynccontextmanager
-async def _https_endpoint(handler: _Handler) -> AsyncIterator[tuple[URL, aiohttp.TCPConnector]]:
+async def _https_endpoint(handler: _Handler) -> AsyncGenerator[tuple[URL, aiohttp.TCPConnector], None]:
     """Serve one aiohttp handler over a trusted ephemeral TLS connection."""
     authority = trustme.CA()
     certificate = authority.issue_cert("127.0.0.1", "localhost")

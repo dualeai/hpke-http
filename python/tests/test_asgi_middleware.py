@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Literal, NoReturn, cast
 
@@ -78,7 +78,7 @@ def _exchange(
     resolve: PSKResolver = _resolve_psk,
     admit: ReplayAdmitter | None = None,
     expected_authority: str | None = None,
-) -> Iterator[tuple[HPKEMiddleware, ProtectedRequest]]:
+) -> Generator[tuple[HPKEMiddleware, ProtectedRequest], None, None]:
     """Give one middleware and one protected request for it."""
     keys = make_local_keys(KEY_ID)
     middleware = HPKEMiddleware(

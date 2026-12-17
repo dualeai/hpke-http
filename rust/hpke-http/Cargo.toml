@@ -51,7 +51,7 @@ aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zero
 p384 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "precomputed-tables"] }
 hpke-peer = { package = "hpke", version = "=0.15.3", default-features = false, features = ["alloc", "aes", "getrandom", "nistp", "mlkem"] }
 primeorder = { version = "0.14.0", default-features = false, features = ["std"] }
-divan = { package = "codspeed-divan-compat", version = "=5.0.2" }
+divan = { package = "codspeed-divan-compat", version = "=6.1.0" }
 serde_json.workspace = true
 wycheproof = { version = "0.7.0", default-features = false, features = ["aead", "ecdh", "ecdsa", "hkdf", "mldsa_verify", "mlkem"] }
 

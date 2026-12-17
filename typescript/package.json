@@ -69,12 +69,12 @@
     "access": "public"
   },
   "devDependencies": {
-    "@codspeed/vitest-plugin": "5.7.1",
+    "@codspeed/vitest-plugin": "6.1.1",
     "@napi-rs/cli": "3.12.0",
-    "@types/node": "24.13.6",
+    "@types/node": "24.19.5",
     "typescript": "7.0.2",
-    "vite8": "npm:vite@8.2.2",
-    "vitest": "4.1.11"
+    "vite": "8.4.4",
+    "vitest": "4.1.12"
   },
-  "packageManager": "npm@11.19.1"
+  "packageManager": "npm@11.21.3"
 }
