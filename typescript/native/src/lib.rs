@@ -80,8 +80,10 @@ impl WasmKeyPair {
     /// Return a copy of the private key file.
     #[wasm_bindgen(getter)]
     #[must_use]
-    pub fn private_key(&self) -> String {
-        self.private_key.as_str().to_owned()
+    pub fn private_key(&self) -> js_sys::JsString {
+        // JavaScript reads the text from the `Zeroizing` buffer. Rust clears that buffer on drop.
+        // A returned `String` is a second copy, and wasm-bindgen frees it without clearing it.
+        js_sys::JsString::from(self.private_key.as_str())
     }
 
     /// Return a copy of the public key file.
@@ -207,17 +209,12 @@ impl WasmClient {
     #[wasm_bindgen(constructor)]
     pub fn new(
         server_key: &WasmServerKey,
-        psk: &[u8],
-        psk_id: &[u8],
+        psk: Vec<u8>,
+        psk_id: Vec<u8>,
         limits: &WasmLimits,
     ) -> Result<WasmClient, JsValue> {
-        let inner = CoreClient::new(
-            server_key.0.clone(),
-            psk.to_vec(),
-            psk_id.to_vec(),
-            limits.0,
-        )
-        .map_err(js_error)?;
+        let inner =
+            CoreClient::new(server_key.0.clone(), psk, psk_id, limits.0).map_err(js_error)?;
         Ok(Self { inner })
     }
 
@@ -545,14 +542,17 @@ impl WasmServer {
     /// Returns a stable JavaScript error value for invalid configuration.
     #[wasm_bindgen(constructor)]
     pub fn new(
-        private_key: &str,
+        private_key: String,
         public_key: &str,
         accepted_keys: Vec<String>,
         limits: &WasmLimits,
     ) -> Result<WasmServer, JsValue> {
+        // Take an owned `String`, so that `Zeroizing` clears it on drop.
+        // wasm-bindgen frees a `&str` copy without clearing it.
+        let private_key = Zeroizing::new(private_key);
         let accepted_keys = Zeroizing::new(accepted_keys);
         let accepted = key_pairs(&accepted_keys)?;
-        let inner = CoreServer::with_accepted_keys(private_key, public_key, &accepted, limits.0)
+        let inner = CoreServer::with_accepted_keys(&private_key, public_key, &accepted, limits.0)
             .map_err(js_error)?;
         Ok(Self { inner })
     }
@@ -630,13 +630,14 @@ impl WasmPreparsedStreamRequest {
     pub fn authenticate(
         &mut self,
         server: &WasmServer,
-        psk: &[u8],
+        psk: Vec<u8>,
         now_unix_s: f64,
     ) -> Result<WasmAuthenticatedStreamRequest, JsValue> {
+        let psk = Zeroizing::new(psk);
         let token = self.token.take().ok_or_else(consumed_error)?;
         let authenticated = server
             .inner
-            .authenticate_stream_at(token, psk, unix_seconds(now_unix_s)?)
+            .authenticate_stream_at(token, &psk, unix_seconds(now_unix_s)?)
             .map_err(js_error)?;
         Ok(WasmAuthenticatedStreamRequest {
             replay: authenticated.replay,
@@ -833,13 +834,14 @@ impl WasmPreparsedRequest {
     pub fn authenticate(
         &mut self,
         server: &WasmServer,
-        psk: &[u8],
+        psk: Vec<u8>,
         now_unix_s: f64,
     ) -> Result<WasmAuthenticatedRequest, JsValue> {
+        let psk = Zeroizing::new(psk);
         let token = self.token.take().ok_or_else(consumed_error)?;
         let authenticated = server
             .inner
-            .authenticate_at(token, psk, unix_seconds(now_unix_s)?)
+            .authenticate_at(token, &psk, unix_seconds(now_unix_s)?)
             .map_err(js_error)?;
         Ok(WasmAuthenticatedRequest {
             replay: authenticated.replay,
