@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import stat
@@ -13,6 +14,7 @@ import pytest
 
 from hpke_http import ProtocolError, Server, ServerKey, generate_key_pair
 from hpke_http.keys import generate_root_key_pair, main, sign_key_record
+from hpke_http.testing import make_local_keys
 from tests.local_keys import pem_body
 
 
@@ -57,6 +59,50 @@ def test_operator_path_from_root_to_accepted_record(folder: Path, capsys: pytest
         assert shown["clients keep"] == "3600 seconds"
     assert main(["show", "api-2026.record.pem"]) == 0
     assert "NOT CHECKED" in capsys.readouterr().out
+
+
+KEY_BODY = "MHECAQAwFAYHKoZIzj0CAQYJKyQDAwIIAQELBFYwVAIB"
+KEY_TEXT = f"-----BEGIN PRIVATE KEY-----\n{KEY_BODY}\n-----END PRIVATE KEY-----\n"
+
+
+def test_key_text_in_place_of_a_path_is_never_printed(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (folder / "record.pem").write_text(make_local_keys(b"api").key_record)
+    (folder / "root.pem").write_text(generate_root_key_pair().private_key)
+    sign = ["sign", "--expires", "2999-01-31"]
+    for command, option in (
+        (["show", KEY_TEXT], "FILE"),
+        (["show", "record.pem", "--roots", KEY_TEXT], "--roots"),
+        ([*sign, "--root", KEY_TEXT, "--server", "x.pem"], "--root"),
+        ([*sign, "--root", "root.pem", "--server", KEY_TEXT], "--server"),
+    ):
+        assert main(command) == 1
+        captured = capsys.readouterr()
+        assert f"error: {option}: cannot read this file" in captured.err
+        assert KEY_BODY not in captured.out + captured.err
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        [KEY_BODY],  # invalid choice: '...'
+        ["show", "x.pem", *KEY_TEXT.split()],  # unrecognized arguments: ...
+        ["show", f"--help={KEY_BODY}"],  # ignored explicit argument '...'
+    ],
+)
+def test_argparse_never_shows_an_argument_value(
+    command: list[str], capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A host program can translate argparse. The rule must not depend on the English text.
+    def translated(text: str) -> str:
+        return text.replace("unrecognized", "unknown")
+
+    monkeypatch.setattr(argparse, "_", translated)
+    with pytest.raises(SystemExit) as stopped:
+        main(command)
+    assert stopped.value.code == 2
+    # A caller that logs the SystemExit with its chain must not get the key either.
+    assert stopped.value.__context__ is None
+    assert KEY_BODY not in capsys.readouterr().err
 
 
 def test_show_names_each_file_and_the_reason_of_a_refusal(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -153,7 +199,7 @@ def test_wrong_files_stop_the_command_with_the_file_name(folder: Path, capsys: p
     for command, message in (
         ([*sign, "--root", "server", "--server", "root"], "server: this is a server public key"),
         ([*sign, "--root", "root", "--server", "root"], "root: this is a root private key"),
-        ([*sign, "--root", "missing", "--server", "server"], "missing: No such file"),
+        ([*sign, "--root", "missing", "--server", "server"], "--root: cannot read this file: No such file"),
         ([*sign, "--root", "bytes", "--server", "server"], "bytes: this is not a PEM file"),
         (["sign", "--expires", "2001-01-01", "--root", "root", "--server", "server"], "--expires is in the past"),
         (["show", "text"], "text: this is not a valid hpke-http key file"),
