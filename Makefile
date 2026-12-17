@@ -10,10 +10,8 @@ ZIGBUILD_VERSION ?= 0.25.0
 EXPECTED_VERSION ?=
 CARGO_PACKAGE_FLAGS ?=
 PYTHON_BUILD_FLAGS ?=
-PYTHON_WHEEL_INTERPRETER ?=
 PYTHON_WHEEL_OUT ?= $(ARTIFACT_DIR)/python
 PYTHON_WHEEL_INPUT ?= $(ARTIFACT_DIR)/python/*.whl
-PYTHON_WHEEL_PIP_FLAGS ?=
 PYTHON_SMOKE_DIR ?= .artifact-smoke/python
 NPM_SMOKE_DIR ?= .artifact-smoke/npm
 PLATFORM_WHEEL_DIR ?= dist
@@ -22,7 +20,6 @@ PLATFORM_PYTHON ?= python
 UV_RUN_FLAGS ?= $(if $(filter true 1,$(CI)),--frozen --all-extras,--all-extras)
 
 PYTHON_WHEEL_ARGS = --release --locked --compatibility pypi --out $(PYTHON_WHEEL_OUT) \
-	$(if $(PYTHON_WHEEL_INTERPRETER),--interpreter $(PYTHON_WHEEL_INTERPRETER)) \
 	--manifest-path $(PYTHON_DIR)/native/Cargo.toml
 
 .PHONY: \
@@ -188,7 +185,7 @@ package-typescript:
 smoke-python-wheel:
 	uv venv $(PYTHON_SMOKE_DIR) --python "$(PYTHON_VERSION)"
 	@set -- $(PYTHON_WHEEL_INPUT); test "$$#" -eq 1 && \
-		uv pip install --python $(PYTHON_SMOKE_DIR)/bin/python $(PYTHON_WHEEL_PIP_FLAGS) \
+		uv pip install --python $(PYTHON_SMOKE_DIR)/bin/python \
 		"$$1[fastapi,aiohttp,httpx]"
 	$(PYTHON_SMOKE_DIR)/bin/python $(PYTHON_DIR)/tests/artifact_smoke.py $(if $(EXPECTED_VERSION),"$(EXPECTED_VERSION)")
 
