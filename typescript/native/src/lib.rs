@@ -299,7 +299,7 @@ impl WasmStreamRequestSealer {
     /// Accept some clear bytes and return at most one protected DATA record.
     ///
     /// # Errors
-    /// Returns a state, length, compression, or cryptographic error.
+    /// Returns a state, length, or cryptographic error.
     pub fn push(&mut self, input: &[u8]) -> Result<WasmStreamPush, JsValue> {
         let (consumed, record) = self
             .inner
@@ -313,7 +313,7 @@ impl WasmStreamRequestSealer {
     /// Flush the last DATA part, seal END, and transfer the response right.
     ///
     /// # Errors
-    /// Returns a state, length, compression, or cryptographic error.
+    /// Returns a state, length, or cryptographic error.
     pub fn finish(&mut self) -> Result<WasmProtectedRequest, JsValue> {
         let inner = self.inner.take().ok_or_else(consumed_error)?;
         let (envelope, response_token) = inner.finish().map_err(js_error)?;
@@ -1001,7 +1001,7 @@ impl WasmResponseSealer {
     /// Protect a finite body once. An empty body emits no DATA record.
     ///
     /// # Errors
-    /// Returns a validation, limit, compression, or cryptographic error.
+    /// Returns a validation, limit, or cryptographic error.
     pub fn seal_finite_body(&mut self, body: &[u8]) -> Result<Option<Vec<u8>>, JsValue> {
         self.inner.seal_finite_body(body).map_err(js_error)
     }

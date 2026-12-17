@@ -9,8 +9,11 @@
 //! [server duties](https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties).
 //!
 //! A protected message has three kinds of records: START holds the method or the
-//! status, and the headers; DATA holds the body; END is the last one. The PSK ID is
-//! public and untrusted until START passes its checks. An admitted request gives one
+//! status, and the headers; DATA holds the body; END is the last one. The writer
+//! compresses DATA with zstd when that makes it shorter, so the encrypted size depends
+//! on the content: see the
+//! [protection limits](https://github.com/dualeai/hpke-http/blob/main/README.md#protection-limits).
+//! The PSK ID is public and untrusted until START passes its checks. An admitted request gives one
 //! **response right**: an object that can encrypt one reply.
 //!
 //! # Keys

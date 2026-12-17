@@ -459,7 +459,8 @@ limits = Limits(max_request_bytes=64 * 1024 * 1024, max_body_len=4 * 1024 * 1024
 
 HTTPX and aiohttp uploads use `max_request_bytes`. `max_body_len` is for finite replies,
 for each SSE block, and for one-shot requests (`Client.protect()` and
-`Server.preparse()`).
+`Server.preparse()`). The limits count clear bytes, before zstd and encryption. A short
+zstd record can hold a body up to the limit.
 
 The wrapper keeps checked upload bytes in memory, then moves them to a temporary
 file above 256 KiB. One large ASGI event can use more memory than that. The limits of

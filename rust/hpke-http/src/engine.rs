@@ -732,7 +732,9 @@ fn max_stream_start_ciphertext(limits: Limits) -> usize {
     limits.max_header_bytes + limits.max_target_len + limits.max_header_count * 16 + 256 + TAG_LEN
 }
 
-/// The worst case has one clear byte in each DATA record.
+/// The worst case has one clear byte in each DATA record. This bound also counts the coded bytes of
+/// a record as at most its clear bytes. A peer that sends zstd frames longer than their content can go
+/// over the bound, and `preparse` then refuses the envelope with `LimitExceeded`.
 fn max_complete_envelope_len(limits: Limits) -> Result<usize, Error> {
     let records = limits
         .max_body_len
