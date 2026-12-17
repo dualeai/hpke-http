@@ -245,9 +245,11 @@ async def test_asgi_seals_a_body_over_1_kib_sent_in_two_messages(mode: Literal["
 
 @pytest.mark.asyncio
 async def test_asgi_middleware_forwards_disconnect_after_the_logical_body() -> None:
+    received: list[Message] = []
+
+    # Check outside the app: the middleware turns a failed assertion in the app into status 500.
     async def app(_scope: Scope, receive: Receive, send: Send) -> None:
-        assert (await receive())["body"] == b"logical body"
-        assert (await receive())["type"] == "http.disconnect"
+        received.extend([await receive() for _ in range(3)])
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
@@ -255,7 +257,12 @@ async def test_asgi_middleware_forwards_disconnect_after_the_logical_body() -> N
         app, Request(method=Method.POST, authority="api.example.test", path="/items", body=b"logical body")
     ) as (middleware, protected):
         messages = await _invoke(middleware, protected.envelope, disconnect_after_body=True)
-        assert messages[0]["status"] == 500
+    assert received == [
+        {"type": "http.request", "body": b"logical body", "more_body": True},
+        {"type": "http.request", "body": b"", "more_body": False},
+        {"type": "http.disconnect"},
+    ]
+    assert messages[0]["status"] == 200
 
 
 @pytest.mark.parametrize("mode", ["finite", "sse"])

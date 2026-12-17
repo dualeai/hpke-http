@@ -695,6 +695,7 @@ async def test_aiohttp_wrong_origin_fails_before_body_read_or_get() -> None:
 
 @pytest.mark.asyncio
 async def test_aiohttp_cancelled_key_get_sends_no_post() -> None:
+    keys = make_local_keys(KEY_ID)
     entered = asyncio.Event()
     release = asyncio.Event()
     methods: list[str] = []
@@ -703,10 +704,13 @@ async def test_aiohttp_cancelled_key_get_sends_no_post() -> None:
         methods.append(request.method)
         entered.set()
         await release.wait()
-        return web.Response(status=503)
+        # The key is valid, so only the cancel prevents the POST.
+        return web.Response(headers={"content-type": "application/octet-stream"}, body=record_body(keys))
 
     async with _https_endpoint(transport) as (endpoint, connector):
-        async with DiscoveredEndpoint(str(endpoint), trusted_roots=[UNUSED_ROOT], connector=connector) as source:
+        async with DiscoveredEndpoint(
+            str(endpoint), trusted_roots=[keys.root_public_key], connector=connector
+        ) as source:
             async with HPKEClientSession(source, PSK, PSK_ID) as client:
                 task = asyncio.ensure_future(client.get(str(endpoint.with_path("/items"))))
                 try:
