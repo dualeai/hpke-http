@@ -148,9 +148,11 @@
 //! }
 //! ```
 //!
-//! # AWS-LC
+//! # C code and AWS-LC
 //!
-//! Except for browsers, the build needs a C compiler.
+//! The build needs a C compiler: for AWS-LC, except in browsers, and for zstd. On
+//! `wasm32`, zstd needs a clang with the `wasm32` target and an `llvm-ar`: the one next
+//! to that clang, or the one that `AR_wasm32_unknown_unknown` names.
 //!
 //! Do not build a client with the `fips` feature of `aws-lc-rs`. Cargo joins
 //! the features of all crates, so another crate can set it. The FIPS module of

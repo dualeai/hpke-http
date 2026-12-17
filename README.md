@@ -250,9 +250,10 @@ before the next one. The servers take the other key as `accepted_keys`:
 ### Protection limits
 
 - **Compression:** the writer compresses body data with zstd when that makes it
-  smaller. If one body holds a secret and text from an attacker, its encrypted size
-  can help the attacker guess the secret. Keep the two apart, or add defenses in
-  your app. No option turns compression off. Headers are not compressed.
+  smaller. This includes each SSE block of 64 bytes or more. If one body or one
+  block holds a secret and text from an attacker, its encrypted size can help the
+  attacker guess the secret. Keep the two apart, or add defenses in your app. No
+  option turns compression off. Headers are not compressed.
 - **Clear data:** the client and the server hold clear data and secrets. Keep
   credentials, decrypted URLs, and bodies out of logs. Protect temporary upload
   storage.
@@ -265,7 +266,8 @@ before the next one. The servers take the other key as `accepted_keys`:
 ### Native engine
 
 Rust owns the message format, HPKE, the replay ID, and the record checks. It does no
-network I/O. Python and TypeScript have no cryptography of their own.
+network I/O. Python and TypeScript have no cryptography of their own. Each build, the
+browser build too, decodes DATA with the C zstd library, after the DATA tag passes.
 
 | Runtime | Binding | Cryptography |
 | --- | --- | --- |
@@ -323,12 +325,16 @@ version 5 package.
 ## Development
 
 You need a C compiler, `uv`, Node.js 24, Chrome or Chromium, and Rust from `rustup`.
-Put this Rust ahead of any Rust tools from another package manager:
+Put this Rust ahead of any Rust tools from another package manager. The WASM build
+compiles zstd with a clang that has the `wasm32` target, and takes the `llvm-ar` next
+to it. Apple clang has no `llvm-ar`, so on macOS install LLVM (`brew install llvm`) and
+use its clang:
 
 ```sh
 rustup update stable
 export PATH="$(dirname "$(rustup which cargo --toolchain stable)"):$PATH"
 rustup target add --toolchain stable wasm32-unknown-unknown
+export CC_wasm32_unknown_unknown="$(brew --prefix llvm)/bin/clang"  # macOS only
 make install
 make install-wasm-bindgen
 make build
