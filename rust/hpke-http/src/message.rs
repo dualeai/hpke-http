@@ -426,7 +426,7 @@ mod tests {
             assert_eq!(&encoded, expected);
             let mut input = *expected;
             assert_eq!(read_varint(&mut input), Ok(*value));
-            assert!(input.is_empty());
+            assert_eq!(input, b"");
         }
         let non_minimal = read_varint(&mut &[0x40, 0x01][..]);
         assert_eq!(non_minimal, Err(Error::MalformedEnvelope));
