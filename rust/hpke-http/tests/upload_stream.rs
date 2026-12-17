@@ -182,6 +182,20 @@ fn server_applies_its_own_request_limit() -> Result<(), Error> {
         let mut reader = opened_reader(&server, &first)?;
         assert_eq!(reader.feed(&wire).err(), error);
     }
+    // A zstd DATA counts its decoded size, not its coded size.
+    let zstd = Limits {
+        max_request_bytes: 4096,
+        ..Limits::default()
+    };
+    let (client, server) = pair(Limits::default(), zstd)?;
+    for (size, error) in [(4096, None), (4097, Some(Error::LimitExceeded))] {
+        let (mut writer, first) = client.begin_stream(&head(None))?;
+        append_push(&mut writer, &vec![b'a'; size], &mut Vec::new())?;
+        let (wire, _) = writer.finish()?;
+        assert!(wire.len() < 100);
+        let mut reader = opened_reader(&server, &first)?;
+        assert_eq!(reader.feed(&wire).err(), error, "{size}");
+    }
     Ok(())
 }
 

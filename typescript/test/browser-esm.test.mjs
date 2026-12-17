@@ -16,6 +16,12 @@ const KEY_ID = new TextEncoder().encode("primary-2026-09");
 const PSK = new TextEncoder().encode("a 32-byte minimum test credential!");
 const PSK_ID = new TextEncoder().encode("tenant-42");
 
+/** Read one JSON file of the shared test vectors. */
+const read = async (name) => JSON.parse(
+  await readFile(new URL(`../../rust/hpke-http/tests/vectors/${name}`, import.meta.url), "utf8"),
+);
+const hex = (value) => Uint8Array.from(Buffer.from(value, "hex"));
+
 test("browser ESM glue accepts explicit WASM bytes under Node", async () => {
   const wasm = await readFile(
     new URL("../_wasm/browser/hpke_http_wasm_bg.wasm", import.meta.url),
@@ -47,10 +53,6 @@ test("browser ESM glue accepts explicit WASM bytes under Node", async () => {
 
 test("browser WASM opens the fixed request and checks the fixed signed key", async (context) => {
   await initialize();
-  const read = async (name) => JSON.parse(
-    await readFile(new URL(`../../rust/hpke-http/tests/vectors/${name}`, import.meta.url), "utf8"),
-  );
-  const hex = (value) => Uint8Array.from(Buffer.from(value, "hex"));
   const keys = await read("key-discovery-v3.json");
   const corpus = await read("protocol-v4.json");
   context.mock.method(Date, "now", () => corpus.issued_at_unix_s * 1000);
@@ -66,6 +68,35 @@ test("browser WASM opens the fixed request and checks the fixed signed key", asy
   const authenticated = server.preparse(hex(corpus.request_envelope)).authenticate(hex(corpus.psk));
   assert.deepEqual(authenticated.replayId, hex(corpus.intermediates.replay_id));
   assert.deepEqual(authenticated.admit({ accepted: true }).request.body, hex(corpus.request.body));
+  server.close();
+});
+
+test("browser WASM reads and writes zstd DATA", async (context) => {
+  await initialize();
+  const keys = await read("key-discovery-v3.json");
+  const corpus = await read("protocol-v4.json");
+  const compressed = corpus.compressed_request;
+  // A frozen request from another zstd writer: the WASM build must decode it.
+  const now = context.mock.method(Date, "now", () => compressed.issued_at_unix_s * 1000);
+  const fixed = new Server(keys.server_private_key_pem, keys.key_record_pem);
+  const opened = fixed.preparse(hex(compressed.envelope)).authenticate(hex(corpus.psk)).admit({ accepted: true });
+  assert.deepEqual(
+    opened.request.body,
+    new Uint8Array(compressed.clear_body_size).fill(compressed.clear_body_byte),
+  );
+  fixed.close();
+  now.mock.restore();
+
+  // A body that compresses well: the WASM writer must make the envelope shorter than the body.
+  const pair = generateKeyPair(KEY_ID);
+  const client = new Client(ServerKey.pinned(pair.publicKey), PSK, PSK_ID);
+  const server = new Server(pair.privateKey, pair.publicKey);
+  const body = new Uint8Array(16 * 1024).fill(0x41);
+  const protectedRequest = client.protect({ method: "POST", authority: "api.example.test", path: "/upload", body });
+  assert.ok(protectedRequest.envelope.byteLength < body.byteLength);
+  const admitted = server.preparse(protectedRequest.envelope).authenticate(PSK).admit({ accepted: true });
+  assert.deepEqual(admitted.request.body, body);
+  client.close();
   server.close();
 });
 
