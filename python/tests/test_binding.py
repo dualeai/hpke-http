@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import importlib.machinery
 import time
+from dataclasses import replace
 from typing import cast
 
 import pytest
@@ -22,12 +23,15 @@ from hpke_http import (
     RequestHead,
     Response,
     Server,
+    ServerKey,
     StateError,
     StreamResponseRight,
     _native,
     generate_key_pair,
 )
 from hpke_http.protocol import validate_build_info
+from hpke_http.testing import make_local_keys
+from tests.local_keys import record_body
 
 KEY_ID = b"primary-2026-09"
 PSK = b"a 32-byte minimum test credential!"
@@ -35,10 +39,10 @@ PSK_ID = b"tenant-42"
 
 
 def _engines() -> tuple[Client, Server]:
-    key_pair = generate_key_pair()
+    key_pair = make_local_keys(KEY_ID)
     return (
-        Client(key_pair.public_key, KEY_ID, PSK, PSK_ID),
-        Server(key_pair.private_key, KEY_ID),
+        Client(ServerKey.pinned(key_pair.server_public_key), PSK, PSK_ID),
+        Server(key_pair.server_private_key, key_pair.key_record),
     )
 
 
@@ -61,13 +65,46 @@ def test_native_bootstrap_identity_and_extension_origin() -> None:
     assert any(_native.__file__.endswith(suffix) for suffix in importlib.machinery.EXTENSION_SUFFIXES)
 
 
-def test_server_public_key_matches_current_private_key_and_close_blocks_access() -> None:
-    keys = generate_key_pair()
-    server = Server(keys.private_key, KEY_ID)
-    assert server.public_key == keys.public_key
+def test_server_gives_its_key_record_until_it_closes() -> None:
+    keys = make_local_keys(KEY_ID)
+    server = Server(keys.server_private_key, keys.key_record)
+    assert server.key_record == record_body(keys)
     server.close()
     with pytest.raises(StateError):
-        _ = server.public_key
+        _ = server.key_record
+    with Server(keys.server_private_key, keys.server_public_key) as unsigned:
+        assert unsigned.key_record is None
+
+
+def test_wrong_key_files_have_stable_errors() -> None:
+    keys = make_local_keys(KEY_ID)
+    other = make_local_keys(KEY_ID)
+    for private_key, public_key in (
+        (keys.server_private_key, other.key_record),
+        (keys.server_private_key, other.server_public_key),
+        (keys.server_public_key, keys.server_private_key),
+        (keys.server_private_key, "not a key"),
+    ):
+        with pytest.raises(ProtocolError) as captured:
+            Server(private_key, public_key)
+        assert captured.value.code == "invalid_configuration"
+    for text in ("not a key", keys.key_record, keys.root_public_key):
+        with pytest.raises(ProtocolError) as captured:
+            ServerKey.pinned(text)
+        assert captured.value.code == "invalid_configuration"
+    with pytest.raises(ProtocolError) as captured:
+        generate_key_pair(b"")
+    assert captured.value.code == "invalid_configuration"
+
+
+def test_server_key_states_its_trust() -> None:
+    keys = make_local_keys(KEY_ID, use_for_s=90)
+    checked = ServerKey.from_record(record_body(keys), [keys.root_public_key])
+    assert (checked.key_id, checked.use_for_s) == (KEY_ID, 90)
+    assert checked.expires_at is not None
+    pinned = ServerKey.pinned(keys.server_public_key)
+    assert (pinned.key_id, pinned.use_for_s, pinned.expires_at) == (KEY_ID, None, None)
+    assert "PRIVATE" not in repr(generate_key_pair(KEY_ID))
 
 
 def test_removed_python_protocol_modules_are_not_importable() -> None:
@@ -165,9 +202,9 @@ def test_low_level_finite_response_sealer(body: bytes) -> None:
 
 
 def test_native_body_coding_preserves_logical_http() -> None:
-    keys = generate_key_pair()
-    client = Client(keys.public_key, KEY_ID, PSK, PSK_ID)
-    server = Server(keys.private_key, KEY_ID)
+    keys = make_local_keys(KEY_ID)
+    client = Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID)
+    server = Server(keys.server_private_key, keys.key_record)
     body = b"request-data-" * 1024
     expected_request = Request(
         method=Method.POST,
@@ -193,11 +230,28 @@ def test_native_body_coding_preserves_logical_http() -> None:
     server.close()
 
 
+@pytest.mark.parametrize(
+    "name", [None, "max_body_len", "max_header_bytes", "max_header_count", "max_target_len", "max_request_bytes"]
+)
+def test_each_limit_reaches_the_engine(name: str | None) -> None:
+    exact = Limits(max_body_len=2, max_header_bytes=3, max_header_count=1, max_target_len=5, max_request_bytes=2)
+    limits = exact if name is None else replace(exact, **{name: getattr(exact, name) - 1})
+    client = Client(ServerKey.pinned(make_local_keys().server_public_key), PSK, PSK_ID, limits=limits)
+    request = Request(Method.POST, "a.io", "/", (Header("x", "12"),), b"ab")
+    if name is None:
+        client.protect(request).close()
+    else:
+        with pytest.raises(ProtocolError) as captured:
+            client.protect(request)
+        assert captured.value.code == "limit_exceeded"
+    client.close()
+
+
 def test_binding_size_guards_preserve_one_shot_consumption() -> None:
-    keys = generate_key_pair()
+    keys = make_local_keys(KEY_ID)
     limits = Limits(max_body_len=1, max_request_bytes=1)
-    client = Client(keys.public_key, KEY_ID, PSK, PSK_ID, limits=limits)
-    server = Server(keys.private_key, KEY_ID, limits=limits)
+    client = Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID, limits=limits)
+    server = Server(keys.server_private_key, keys.key_record, limits=limits)
     with pytest.raises(ProtocolError) as oversized_request:
         client.protect(_request(b"ab"))
     assert oversized_request.value.code == "limit_exceeded"
@@ -211,7 +265,7 @@ def test_binding_size_guards_preserve_one_shot_consumption() -> None:
         opened.protect_response(Response(status=200, body=b"ab"))
     assert oversized_response.value.code == "limit_exceeded"
     assert opened.response_consumed
-    large_server = Server(keys.private_key, KEY_ID)
+    large_server = Server(keys.server_private_key, keys.key_record)
     large_opened = large_server.preparse(protected.envelope).authenticate(PSK).admit(accepted=True)
     valid_large_response = large_opened.protect_response(Response(status=200, body=b"ab"))
     with pytest.raises(ProtocolError) as oversized_protected_response:
@@ -235,9 +289,17 @@ def test_replay_rejection_never_releases_plaintext() -> None:
 def test_wrong_psk_and_invalid_headers_have_stable_errors() -> None:
     client, server = _engines()
     protected = client.protect(_request())
-    with pytest.raises(ProtocolError) as wrong_psk:
-        server.preparse(protected.envelope).authenticate(b"wrong credential with enough bytes!!")
-    assert wrong_psk.value.code == "authentication_failed"
+    for psk, code in (
+        (b"wrong credential with enough bytes!!", "authentication_failed"),
+        (b"short", "invalid_credential"),
+    ):
+        with pytest.raises(ProtocolError) as wrong_psk:
+            server.preparse(protected.envelope).authenticate(psk)
+        assert wrong_psk.value.code == code
+    other = make_local_keys(b"another-key")
+    with pytest.raises(ProtocolError) as unknown_key:
+        Server(other.server_private_key, other.key_record).preparse(protected.envelope)
+    assert unknown_key.value.code == "unknown_recipient_key"
 
     invalid = Request(
         method=Method.GET,
@@ -252,11 +314,10 @@ def test_wrong_psk_and_invalid_headers_have_stable_errors() -> None:
 
 @pytest.mark.parametrize("value", [-1, 1.5, True, 64 * 1024 * 1024 + 1])
 def test_invalid_python_limit_values_have_stable_errors(value: object) -> None:
-    key_pair = generate_key_pair()
+    key_pair = make_local_keys(KEY_ID)
     with pytest.raises(ProtocolError) as captured:
         Client(
-            key_pair.public_key,
-            KEY_ID,
+            ServerKey.pinned(key_pair.server_public_key),
             PSK,
             PSK_ID,
             limits=Limits(max_body_len=cast(int, value)),

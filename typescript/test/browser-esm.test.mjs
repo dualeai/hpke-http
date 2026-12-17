@@ -5,6 +5,7 @@ import test from "node:test";
 import {
   Client,
   Server,
+  ServerKey,
   generateKeyPair,
   initialize,
 } from "../dist/browser.js";
@@ -19,9 +20,9 @@ test("browser ESM glue accepts explicit WASM bytes under Node", async () => {
   );
   await initialize(wasm);
 
-  const keys = generateKeyPair();
-  const client = new Client(keys.publicKey, KEY_ID, PSK, PSK_ID);
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   const protectedRequest = client.protect({
     method: "GET",
     authority: "api.example.test",
@@ -39,5 +40,25 @@ test("browser ESM glue accepts explicit WASM bytes under Node", async () => {
   assert.equal(response.body?.byteLength, 0);
 
   client.close();
+  server.close();
+});
+
+test("browser WASM opens the fixed request and checks the fixed signed key", async (context) => {
+  await initialize();
+  const read = async (name) => JSON.parse(
+    await readFile(new URL(`../../rust/hpke-http/tests/vectors/${name}`, import.meta.url), "utf8"),
+  );
+  const hex = (value) => Uint8Array.from(Buffer.from(value, "hex"));
+  const keys = await read("key-discovery-v3.json");
+  const corpus = await read("protocol-v4.json");
+  context.mock.method(Date, "now", () => corpus.issued_at_unix_s * 1000);
+  const record = hex(keys.record);
+  assert.deepEqual(ServerKey.fromRecord(record, [keys.root_public_key_pem]).keyId, hex(corpus.recipient_key_id));
+  record[record.length - 1] ^= 1;
+  assert.throws(() => ServerKey.fromRecord(record, [keys.root_public_key_pem]), { code: "untrusted_key" });
+  const server = new Server(keys.server_private_key_pem, keys.key_record_pem);
+  const authenticated = server.preparse(hex(corpus.request_envelope)).authenticate(hex(corpus.psk));
+  assert.deepEqual(authenticated.replayId, hex(corpus.intermediates.replay_id));
+  assert.deepEqual(authenticated.admit({ accepted: true }).request.body, hex(corpus.request.body));
   server.close();
 });

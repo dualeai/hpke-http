@@ -416,7 +416,9 @@ $RECYCLE.BIN/
 
 # End of https://www.toptal.com/developers/gitignore/api/osx,rust,linux,windows,visualstudiocode,python,node
 
+_native/
 _wasm/
+typescript/npm/
 !Cargo.lock
 /typescript/src/_package-version.ts
 

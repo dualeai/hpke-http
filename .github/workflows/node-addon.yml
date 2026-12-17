@@ -1,0 +1,90 @@
+name: Node add-on
+
+# CI and the release call this file. The release tag sets the version.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: 1.100.1
+  MACOSX_DEPLOYMENT_TARGET: "13.5" # The oldest macOS of Node 24.
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, flags: --use-napi-cross }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, flags: --use-napi-cross }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, flags: --cross-compile }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, flags: --cross-compile }
+
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+
+      - name: Set up the pinned Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          target: ${{ matrix.target }}
+          cache: false
+          build-warnings: allow # The old linker of --use-napi-cross warns on arm64.
+
+      - name: Set up Zig, the compiler for Alpine
+        if: contains(matrix.target, 'musl')
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+
+      - name: Set up cargo-zigbuild
+        if: contains(matrix.target, 'musl')
+        run: make install-zigbuild
+
+      - name: Inject the exact tag version
+        if: github.ref_type == 'tag'
+        run: python3 cicd/prepare-release-version.py "$GITHUB_REF_NAME"
+
+      - name: Build the add-on
+        working-directory: typescript
+        run: |
+          npm ci --ignore-scripts
+          npm run build:addon -- --target ${{ matrix.target }} ${{ matrix.flags }}
+          npm run build:ts
+
+      - name: Test the add-on
+        if: ${{ !contains(matrix.target, 'musl') }}
+        working-directory: typescript
+        run: node --test test/node.test.mjs test/fetch.test.mjs
+
+      - name: Test the add-on on Alpine and Node.js 26
+        if: contains(matrix.target, 'musl')
+        run: >-
+          docker run --rm --volume "$PWD:/repo:ro" --workdir /repo/typescript node:26-alpine
+          node --test test/node.test.mjs test/fetch.test.mjs
+
+      - name: Upload the tested add-on
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-addon-${{ matrix.target }}-${{ github.sha }}
+          path: typescript/_native/*.node
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30

@@ -1,8 +1,8 @@
-//! The one v3 request wire: START, DATA, END, and true outer EOF.
+//! The one request wire: START, DATA, END, and true outer EOF.
 
 use hpke_http::{
-    Client, EntropySource, Error, HeaderField, Limits, Method, Request, RequestHead, Response,
-    Server, StreamRequestRecord, generate_key_pair,
+    Client, Error, HeaderField, Limits, Method, Request, RequestHead, Response, Server, ServerKey,
+    StreamRequestRecord, generate_key_pair,
 };
 
 const KEY_ID: &[u8] = b"upload-key";
@@ -10,16 +10,15 @@ const PSK_ID: &[u8] = b"upload-tenant";
 const PSK: &[u8] = b"a 32-byte minimum upload credential";
 
 fn pair(client_limits: Limits, server_limits: Limits) -> Result<(Client, Server), Error> {
-    let keys = generate_key_pair()?;
+    let (private_key, public_key) = generate_key_pair(KEY_ID)?.into_parts();
     Ok((
         Client::new(
-            keys.public_key(),
-            KEY_ID.to_vec(),
+            ServerKey::pinned(&public_key)?,
             PSK.to_vec(),
             PSK_ID.to_vec(),
             client_limits,
         )?,
-        Server::new(&keys.into_parts().0, KEY_ID.to_vec(), server_limits)?,
+        Server::new(&private_key, &public_key, server_limits)?,
     ))
 }
 
@@ -69,7 +68,7 @@ fn one_byte_pushes_coalesce_and_any_byte_cuts_open() -> Result<(), Error> {
     let data = vec![b'a'; 64 * 1024 + 9];
     let expected = head(Some(data.len()));
     let (mut writer, first) = client.begin_stream(&expected)?;
-    assert_eq!(first[4], 3);
+    assert_eq!(first[4], 4);
     assert_eq!(
         first[5],
         u8::try_from(KEY_ID.len()).map_err(|_| Error::LimitExceeded)?
@@ -101,7 +100,7 @@ fn one_byte_pushes_coalesce_and_any_byte_cuts_open() -> Result<(), Error> {
 }
 
 #[test]
-fn empty_request_and_one_shot_wrapper_use_v3_stream() -> Result<(), Error> {
+fn empty_request_and_one_shot_wrapper_use_v4_stream() -> Result<(), Error> {
     let (client, server) = pair(Limits::default(), Limits::default())?;
     let request = Request {
         method: Method::Post,
@@ -112,7 +111,7 @@ fn empty_request_and_one_shot_wrapper_use_v3_stream() -> Result<(), Error> {
     };
     let protected = client.protect(&request)?;
     let envelope = protected.envelope();
-    assert_eq!(envelope[4], 3);
+    assert_eq!(envelope[4], 4);
     assert_eq!(
         envelope[5],
         u8::try_from(KEY_ID.len()).map_err(|_| Error::LimitExceeded)?
@@ -169,18 +168,26 @@ fn checked_content_length_limits_bad_late_data_and_end_fail() -> Result<(), Erro
     Ok(())
 }
 
-#[derive(Default)]
-struct FixedEntropy;
-impl EntropySource for FixedEntropy {
-    fn fill(&mut self, output: &mut [u8]) -> Result<(), Error> {
-        output.fill(7);
-        Ok(())
+#[test]
+fn server_applies_its_own_request_limit() -> Result<(), Error> {
+    let small = Limits {
+        max_request_bytes: 3,
+        ..Limits::default()
+    };
+    let (client, server) = pair(Limits::default(), small)?;
+    for (body, error) in [(&b"abc"[..], None), (b"abcd", Some(Error::LimitExceeded))] {
+        let (mut writer, first) = client.begin_stream(&head(None))?;
+        append_push(&mut writer, body, &mut Vec::new())?;
+        let (wire, _) = writer.finish()?;
+        let mut reader = opened_reader(&server, &first)?;
+        assert_eq!(reader.feed(&wire).err(), error);
     }
+    Ok(())
 }
 
 #[test]
-fn complete_wrapper_matches_stream_writer_bytes() -> Result<(), Error> {
-    let (client, _) = pair(Limits::default(), Limits::default())?;
+fn complete_wrapper_matches_stream_writer_records() -> Result<(), Error> {
+    let (client, server) = pair(Limits::default(), Limits::default())?;
     let request = Request {
         method: Method::Post,
         authority: b"api.example.test".to_vec(),
@@ -188,19 +195,26 @@ fn complete_wrapper_matches_stream_writer_bytes() -> Result<(), Error> {
         headers: Vec::new(),
         body: vec![b'z'; 100_000],
     };
-    let complete = client.protect_at_with_entropy(&request, 1_000_000, &mut FixedEntropy)?;
+    let complete = client.protect_at(&request, 1_000_000)?;
     let head = RequestHead {
         method: request.method,
         authority: request.authority.clone(),
         path: request.path.clone(),
         headers: request.headers.clone(),
     };
-    let (mut writer, mut stream) =
-        client.begin_stream_at_with_entropy(&head, 1_000_000, &mut FixedEntropy)?;
+    let (mut writer, mut stream) = client.begin_stream_at(&head, 1_000_000)?;
     append_push(&mut writer, &request.body, &mut stream)?;
     let (tail, _) = writer.finish()?;
     stream.extend_from_slice(&tail);
-    assert_eq!(complete.envelope(), stream);
+    assert_eq!(complete.envelope().len(), stream.len());
+    for wire in [complete.envelope(), &stream] {
+        let parsed = server.preparse(wire)?;
+        let checked = server.authenticate_at(parsed.token, PSK, 1_000_000)?;
+        let opened = checked
+            .token
+            .admit_at(checked.replay.decision(true), 1_000_000)?;
+        assert_eq!(opened.request, request);
+    }
     Ok(())
 }
 

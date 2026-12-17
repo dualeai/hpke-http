@@ -1,14 +1,13 @@
-// CodSpeed measures public Node/WASM transactions without transport or setup.
+// CodSpeed measures public Node add-on transactions without transport or setup.
 
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 
 import { afterAll, beforeAll, bench, describe } from "vitest";
 
-import { Client, Server, generateKeyPair, initialize } from "../dist/node.js";
+import { Client, Server, ServerKey, generateKeyPair, initialize } from "../dist/node.js";
 
 const encoder = new TextEncoder();
-const keyId = encoder.encode("benchmark-key");
 const psk = encoder.encode("a 32-byte minimum benchmark credential");
 const pskId = encoder.encode("benchmark-tenant");
 let client;
@@ -16,9 +15,9 @@ let server;
 
 beforeAll(async () => {
   await initialize();
-  const keys = generateKeyPair();
-  client = new Client(keys.publicKey, keyId, psk, pskId);
-  server = new Server(keys.privateKey, keyId);
+  const keys = generateKeyPair(encoder.encode("benchmark-key"));
+  client = new Client(ServerKey.pinned(keys.publicKey), psk, pskId);
+  server = new Server(keys.privateKey, keys.publicKey);
 });
 
 afterAll(() => {

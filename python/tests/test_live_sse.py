@@ -4,23 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import ssl
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 
 import aiohttp
 import pytest
 import trustme
 import uvicorn
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-from hpke_http import TransportError, generate_key_pair
+from hpke_http import TransportError
 from hpke_http.middleware import PinnedKey
 from hpke_http.middleware.aiohttp import DiscoveredEndpoint as AiohttpDiscoveredEndpoint
 from hpke_http.middleware.aiohttp import HPKEClientSession
+from hpke_http.middleware.aiohttp import HPKEStreamResponse as AiohttpStreamResponse
 from hpke_http.middleware.fastapi import HPKEMiddleware
 from hpke_http.middleware.httpx import DiscoveredEndpoint as HttpxDiscoveredEndpoint
 from hpke_http.middleware.httpx import HPKEAsyncClient
+from hpke_http.middleware.httpx import HPKEStreamResponse as HttpxStreamResponse
+from hpke_http.testing import LocalKeys, make_local_keys
 
 KEY_ID = b"live-sse-key"
 PSK = b"a 32-byte minimum test credential!"
@@ -28,7 +31,7 @@ PSK_ID = b"live-tenant"
 
 
 @asynccontextmanager
-async def live_host(app: HPKEMiddleware, path: Path) -> AsyncIterator[tuple[str, ssl.SSLContext]]:
+async def live_host(app: HPKEMiddleware, path: Path) -> AsyncGenerator[tuple[str, ssl.SSLContext], None]:
     ca = trustme.CA()
     cert = ca.issue_cert("127.0.0.1", "localhost")
     cert_path = path / "cert.pem"
@@ -54,16 +57,37 @@ async def live_host(app: HPKEMiddleware, path: Path) -> AsyncIterator[tuple[str,
             while not server.started:
                 if task.done():
                     await task
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0.001)
 
         await asyncio.wait_for(wait_until_started(), 5)
         listener = server.servers[0].sockets[0]
         port = listener.getsockname()[1]
         yield f"https://127.0.0.1:{port}/protected", client_tls
     finally:
-        server.should_exit = True
-        await asyncio.wait_for(task, 5)
+        # should_exit costs 0.1 to 0.2 s: uvicorn reads it every 0.1 s, then its shutdown sleeps 0.1 s.
+        # uvicorn has no public way to stop at once, so wait on its undocumented server_state, as its shutdown does.
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        server.servers[0].close()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5
+        while server.server_state.connections or server.server_state.tasks:
+            assert loop.time() < deadline, "the server kept a connection or call open"
+            await asyncio.sleep(0.001)
         app.close()
+
+
+def _middleware(app: ASGIApp, keys: LocalKeys) -> HPKEMiddleware:
+    return HPKEMiddleware(
+        app,
+        keys.server_private_key,
+        keys.key_record,
+        lambda _id, _scope: PSK,
+        lambda _id, _deadline, _scope: True,
+        transport_path="/protected",
+        expected_authority="api.example.test",
+    )
 
 
 @pytest.mark.asyncio
@@ -74,41 +98,55 @@ async def test_both_clients_discover_over_https_and_reject_untrusted_tls(tmp_pat
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"discovered", "more_body": False})
 
-    keys = generate_key_pair()
-    middleware = HPKEMiddleware(
-        app,
-        keys.private_key,
-        KEY_ID,
-        lambda _id, _scope: PSK,
-        lambda _id, _deadline, _scope: True,
-        key_use_for_s=60,
-        transport_path="/protected",
-        expected_authority="api.example.test",
-    )
-    async with live_host(middleware, tmp_path) as (endpoint, client_tls):
-        async with HttpxDiscoveredEndpoint(endpoint, verify=client_tls) as source:
+    keys = make_local_keys(KEY_ID)
+    async with live_host(_middleware(app, keys), tmp_path) as (endpoint, client_tls):
+        async with HttpxDiscoveredEndpoint(endpoint, trusted_roots=[keys.root_public_key], verify=client_tls) as source:
             async with HPKEAsyncClient(source, PSK, PSK_ID, target_origin="https://api.example.test") as client:
                 assert (await client.get("https://api.example.test/items")).content == b"discovered"
         connector = aiohttp.TCPConnector(ssl=client_tls)
-        async with AiohttpDiscoveredEndpoint(endpoint, connector=connector) as source:
+        async with AiohttpDiscoveredEndpoint(
+            endpoint, trusted_roots=[keys.root_public_key], connector=connector
+        ) as source:
             async with HPKEClientSession(source, PSK, PSK_ID, target_origin="https://api.example.test") as client:
                 assert await (await client.get("https://api.example.test/items")).read() == b"discovered"
-        async with HttpxDiscoveredEndpoint(endpoint) as source:
+        async with HttpxDiscoveredEndpoint(endpoint, trusted_roots=[keys.root_public_key]) as source:
             async with HPKEAsyncClient(source, PSK, PSK_ID, target_origin="https://api.example.test") as client:
                 with pytest.raises(TransportError) as captured:
                     await client.get("https://api.example.test/items")
                 assert captured.value.code == "discovery_network"
-        async with AiohttpDiscoveredEndpoint(endpoint) as source:
+        async with AiohttpDiscoveredEndpoint(endpoint, trusted_roots=[keys.root_public_key]) as source:
             async with HPKEClientSession(source, PSK, PSK_ID, target_origin="https://api.example.test") as client:
                 with pytest.raises(TransportError) as captured:
                     await client.get("https://api.example.test/items")
                 assert captured.value.code == "discovery_network"
+
+
+@asynccontextmanager
+async def _live_client(
+    app: ASGIApp, library: str, path: Path
+) -> AsyncGenerator[HPKEAsyncClient | HPKEClientSession, None]:
+    """Serve one app over TLS and give a client of one library for it."""
+    keys = make_local_keys(KEY_ID)
+    pin = PinnedKey(keys.server_public_key)
+    origin = "https://api.example.test"
+    async with live_host(_middleware(app, keys), path) as (endpoint, tls):
+        async with (
+            HPKEAsyncClient(pin, PSK, PSK_ID, target_origin=origin, verify=tls, endpoint=endpoint)
+            if library == "httpx"
+            else HPKEClientSession(
+                pin, PSK, PSK_ID, target_origin=origin, connector=aiohttp.TCPConnector(ssl=tls), endpoint=endpoint
+            )
+        ) as client:
+            yield client
+
+
+def _status(response: HttpxStreamResponse | AiohttpStreamResponse) -> int:
+    return response.status if isinstance(response, AiohttpStreamResponse) else response.status_code
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("library", ["httpx", "aiohttp"])
 async def test_each_checked_block_arrives_before_app_finishes(library: str, tmp_path: Path) -> None:
-    first_sent = asyncio.Event()
     release_second = asyncio.Event()
     release_end = asyncio.Event()
     app_finished = asyncio.Event()
@@ -124,74 +162,27 @@ async def test_each_checked_block_arrives_before_app_finishes(library: str, tmp_
             }
         )
         await send({"type": "http.response.body", "body": b": keepalive\r\n\r\n", "more_body": True})
-        first_sent.set()
         await release_second.wait()
         await send({"type": "http.response.body", "body": b"data: two\n\n", "more_body": True})
         await release_end.wait()
         await send({"type": "http.response.body", "body": b"", "more_body": False})
         app_finished.set()
 
-    keys = generate_key_pair()
-    middleware = HPKEMiddleware(
-        app,
-        keys.private_key,
-        KEY_ID,
-        lambda _id, _scope: PSK,
-        lambda _id, _deadline, _scope: True,
-        key_use_for_s=60,
-        transport_path="/protected",
-        expected_authority="api.example.test",
-    )
-    async with live_host(middleware, tmp_path) as (endpoint, client_tls):
-        try:
-            if library == "httpx":
-                async with HPKEAsyncClient(
-                    PinnedKey(keys.public_key, KEY_ID),
-                    PSK,
-                    PSK_ID,
-                    target_origin="https://api.example.test",
-                    verify=client_tls,
-                    endpoint=endpoint,
-                ) as client:
-                    async with client.stream("GET", "https://api.example.test/events") as response:
-                        assert response.status_code == 200
-                        assert response.headers["content-type"].startswith("text/event-stream")
-                        blocks = response.iter_sse()
-                        assert await asyncio.wait_for(anext(blocks), 5) == b": keepalive\n\n"
-                        await asyncio.wait_for(first_sent.wait(), 5)
-                        assert not app_finished.is_set()
-                        release_second.set()
-                        assert await asyncio.wait_for(anext(blocks), 5) == b"data: two\n\n"
-                        assert not app_finished.is_set()
-                        release_end.set()
-                        with pytest.raises(StopAsyncIteration):
-                            await asyncio.wait_for(anext(blocks), 5)
-            else:
-                connector = aiohttp.TCPConnector(ssl=client_tls)
-                async with HPKEClientSession(
-                    PinnedKey(keys.public_key, KEY_ID),
-                    PSK,
-                    PSK_ID,
-                    target_origin="https://api.example.test",
-                    connector=connector,
-                    endpoint=endpoint,
-                ) as client:
-                    async with client.stream("GET", "https://api.example.test/events") as response:
-                        assert response.status == 200
-                        assert response.headers["content-type"].startswith("text/event-stream")
-                        blocks = response.iter_sse()
-                        assert await asyncio.wait_for(anext(blocks), 5) == b": keepalive\n\n"
-                        await asyncio.wait_for(first_sent.wait(), 5)
-                        assert not app_finished.is_set()
-                        release_second.set()
-                        assert await asyncio.wait_for(anext(blocks), 5) == b"data: two\n\n"
-                        assert not app_finished.is_set()
-                        release_end.set()
-                        with pytest.raises(StopAsyncIteration):
-                            await asyncio.wait_for(anext(blocks), 5)
-        finally:
+    async with _live_client(app, library, tmp_path) as client:
+        async with AsyncExitStack() as stack:
+            stream = client.stream("GET", "https://api.example.test/events")
+            response = await asyncio.wait_for(stack.enter_async_context(stream), 5)
+            assert _status(response) == 200
+            assert response.headers["content-type"].startswith("text/event-stream")
+            blocks = response.iter_sse()
+            assert await asyncio.wait_for(anext(blocks), 5) == b": keepalive\n\n"
+            assert not app_finished.is_set()
             release_second.set()
+            assert await asyncio.wait_for(anext(blocks), 5) == b"data: two\n\n"
+            assert not app_finished.is_set()
             release_end.set()
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(anext(blocks), 5)
 
 
 @pytest.mark.asyncio
@@ -207,89 +198,22 @@ async def test_live_context_exit_stops_the_server_call(library: str, tmp_path: P
         finally:
             app_stopped.set()
 
-    keys = generate_key_pair()
-    middleware = HPKEMiddleware(
-        app,
-        keys.private_key,
-        KEY_ID,
-        lambda _id, _scope: PSK,
-        lambda _id, _deadline, _scope: True,
-        key_use_for_s=60,
-        transport_path="/protected",
-        expected_authority="api.example.test",
-    )
-    async with live_host(middleware, tmp_path) as (endpoint, client_tls):
-        if library == "httpx":
-            async with HPKEAsyncClient(
-                PinnedKey(keys.public_key, KEY_ID),
-                PSK,
-                PSK_ID,
-                target_origin="https://api.example.test",
-                verify=client_tls,
-                endpoint=endpoint,
-            ) as client:
-                async with client.stream("GET", "https://api.example.test/events") as response:
-                    assert await asyncio.wait_for(anext(response.iter_sse()), 5) == b": ready\n\n"
-        else:
-            connector = aiohttp.TCPConnector(ssl=client_tls)
-            async with HPKEClientSession(
-                PinnedKey(keys.public_key, KEY_ID),
-                PSK,
-                PSK_ID,
-                target_origin="https://api.example.test",
-                connector=connector,
-                endpoint=endpoint,
-            ) as client:
-                async with client.stream("GET", "https://api.example.test/events") as response:
-                    assert await asyncio.wait_for(anext(response.iter_sse()), 5) == b": ready\n\n"
+    async with _live_client(app, library, tmp_path) as client:
+        async with AsyncExitStack() as stack:
+            stream = client.stream("GET", "https://api.example.test/events")
+            response = await asyncio.wait_for(stack.enter_async_context(stream), 5)
+            assert await asyncio.wait_for(anext(response.iter_sse()), 5) == b": ready\n\n"
         await asyncio.wait_for(app_stopped.wait(), 5)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("library", ["httpx", "aiohttp"])
 async def test_finite_status_is_checked_at_stream_entry(library: str, tmp_path: Path) -> None:
-    body_sent = asyncio.Event()
-
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
         await send({"type": "http.response.start", "status": 422, "headers": [(b"content-type", b"text/plain")]})
         await send({"type": "http.response.body", "body": b"invalid", "more_body": False})
-        body_sent.set()
 
-    keys = generate_key_pair()
-    middleware = HPKEMiddleware(
-        app,
-        keys.private_key,
-        KEY_ID,
-        lambda _id, _scope: PSK,
-        lambda _id, _deadline, _scope: True,
-        key_use_for_s=60,
-        transport_path="/protected",
-        expected_authority="api.example.test",
-    )
-    async with live_host(middleware, tmp_path) as (endpoint, client_tls):
-        if library == "httpx":
-            async with HPKEAsyncClient(
-                PinnedKey(keys.public_key, KEY_ID),
-                PSK,
-                PSK_ID,
-                target_origin="https://api.example.test",
-                verify=client_tls,
-                endpoint=endpoint,
-            ) as client:
-                async with client.stream("GET", "https://api.example.test/invalid") as response:
-                    assert response.status_code == 422 and response.mode == "finite"
-                    assert await response.read() == b"invalid"
-        else:
-            connector = aiohttp.TCPConnector(ssl=client_tls)
-            async with HPKEClientSession(
-                PinnedKey(keys.public_key, KEY_ID),
-                PSK,
-                PSK_ID,
-                target_origin="https://api.example.test",
-                connector=connector,
-                endpoint=endpoint,
-            ) as client:
-                async with client.stream("GET", "https://api.example.test/invalid") as response:
-                    assert response.status == 422 and response.mode == "finite"
-                    assert await response.read() == b"invalid"
-        assert body_sent.is_set()
+    async with _live_client(app, library, tmp_path) as client:
+        async with client.stream("GET", "https://api.example.test/invalid") as response:
+            assert _status(response) == 422 and response.mode == "finite"
+            assert await response.read() == b"invalid"

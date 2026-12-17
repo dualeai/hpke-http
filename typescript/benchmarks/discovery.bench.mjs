@@ -3,10 +3,10 @@
 import assert from "node:assert/strict";
 import { afterAll, beforeAll, bench, describe } from "vitest";
 
-import { DiscoveredEndpoint, Server, createHpkeFetch, generateKeyPair, initialize, RESPONSE_MEDIA_TYPE } from "../dist/node.js";
+import { DiscoveredEndpoint, Server, createHpkeFetch, initialize, RESPONSE_MEDIA_TYPE } from "../dist/node.js";
+import { signedKey } from "../test/keys.mjs";
 
 const encoder = new TextEncoder();
-const keyId = encoder.encode("benchmark-key");
 const psk = encoder.encode("a 32-byte minimum benchmark credential");
 const pskId = encoder.encode("benchmark-tenant");
 const endpoint = "https://api.example.test/protected";
@@ -18,13 +18,11 @@ let source;
 
 beforeAll(async () => {
   await initialize();
-  const keys = generateKeyPair();
-  server = new Server(keys.privateKey, keyId);
-  const record = new Uint8Array([0x48, 0x48, 0x4b, 0x44, 2, keyId.length, ...keyId, ...keys.publicKey, 0, 0, 0, 60]);
+  server = new Server(signedKey.privateKey, signedKey.publicKey);
   const transport = async (input, init) => {
     const request = new Request(input, init);
     if (request.method === "GET") {
-      return new Response(record, { headers: { "content-type": "application/octet-stream" } });
+      return new Response(signedKey.record, { headers: { "content-type": "application/octet-stream" } });
     }
     const opened = server.preparse(new Uint8Array(await request.arrayBuffer()))
       .authenticate(psk).admit({ accepted: true });
@@ -32,8 +30,8 @@ beforeAll(async () => {
       headers: { "content-type": RESPONSE_MEDIA_TYPE },
     });
   };
-  pinned = createHpkeFetch({ endpoint, key: { kind: "pin", publicKey: keys.publicKey, keyId }, psk, pskId, fetch: transport });
-  source = new DiscoveredEndpoint(endpoint, { fetch: transport });
+  pinned = createHpkeFetch({ endpoint, key: { kind: "pin", publicKey: signedKey.publicKey }, psk, pskId, fetch: transport });
+  source = new DiscoveredEndpoint(endpoint, { fetch: transport, trustedRoots: [signedKey.root] });
   discovered = createHpkeFetch({ key: source, psk, pskId });
 });
 

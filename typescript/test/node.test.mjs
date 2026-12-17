@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { promisify } from "node:util";
+import { runInNewContext } from "node:vm";
 
 import {
   BINDING_ABI_VERSION,
@@ -9,11 +12,14 @@ import {
   Client,
   ProtocolError,
   Server,
+  ServerKey,
   StateError,
+  createHpkeFetch,
   generateKeyPair,
   initialize,
   isInitialized,
 } from "../dist/node.js";
+import { otherRoot, signedKey } from "./keys.mjs";
 
 const packageMetadata = JSON.parse(
   await readFile(new URL("../package.json", import.meta.url), "utf8"),
@@ -23,8 +29,10 @@ const KEY_ID = new TextEncoder().encode("primary-2026-09");
 const PSK = new TextEncoder().encode("a 32-byte minimum test credential!");
 const PSK_ID = new TextEncoder().encode("tenant-42");
 const WIRE_CORPUS = JSON.parse(
-  await readFile(new URL("../../rust/hpke-http/tests/vectors/protocol-v3.json", import.meta.url), "utf8"),
+  await readFile(new URL("../../rust/hpke-http/tests/vectors/protocol-v4.json", import.meta.url), "utf8"),
 );
+
+const execFileAsync = promisify(execFile);
 
 function fromHex(value) {
   return Uint8Array.from(Buffer.from(value, "hex"));
@@ -34,12 +42,12 @@ test("Node loader and complete hpke-http transaction", async () => {
   await initialize();
   assert.equal(isInitialized(), true);
   assert.equal(PACKAGE_VERSION, packageMetadata.version);
-  assert.equal(PROTOCOL_ID, "hpke-http/3");
-  assert.equal(BINDING_ABI_VERSION, 8);
+  assert.equal(PROTOCOL_ID, "hpke-http/4");
+  assert.equal(BINDING_ABI_VERSION, 9);
 
-  const keys = generateKeyPair();
-  const client = new Client(keys.publicKey, KEY_ID, PSK, PSK_ID);
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   const request = {
     method: "POST",
     authority: "api.example.test",
@@ -77,11 +85,11 @@ test("Node loader and complete hpke-http transaction", async () => {
   server.close();
 });
 
-test("Node binding opens the independent v3 request corpus", async (context) => {
+test("Node binding opens the independent v4 request corpus", async (context) => {
   await initialize();
   // Make the fixed issue time current for the native request-time check.
   context.mock.method(Date, "now", () => WIRE_CORPUS.issued_at_unix_s * 1000);
-  const server = new Server(fromHex(WIRE_CORPUS.recipient_private_key), fromHex(WIRE_CORPUS.recipient_key_id));
+  const server = new Server(signedKey.privateKey, signedKey.recordPem);
   try {
     const preparsed = server.preparse(fromHex(WIRE_CORPUS.request_envelope));
     assert.deepEqual(preparsed.pskId, fromHex(WIRE_CORPUS.psk_id));
@@ -101,13 +109,12 @@ test("Node binding opens the independent v3 request corpus", async (context) => 
 
 test("server accepts the old KID while it advertises a new key", async () => {
   await initialize();
-  const oldKeys = generateKeyPair();
-  const newKeys = generateKeyPair();
-  const oldId = new TextEncoder().encode("old-key");
-  const newId = new TextEncoder().encode("new-key");
-  const server = new Server(newKeys.privateKey, newId, {}, [[oldKeys.privateKey, oldId]]);
-  const oldClient = new Client(oldKeys.publicKey, oldId, PSK, PSK_ID);
-  const newClient = new Client(newKeys.publicKey, newId, PSK, PSK_ID);
+  const oldKeys = generateKeyPair(new TextEncoder().encode("old-key"));
+  const newKeys = generateKeyPair(new TextEncoder().encode("new-key"));
+  const sameIdKeys = generateKeyPair(new TextEncoder().encode("new-key"));
+  const server = new Server(newKeys.privateKey, newKeys.publicKey, {}, [[oldKeys.privateKey, oldKeys.publicKey]]);
+  const oldClient = new Client(ServerKey.pinned(oldKeys.publicKey), PSK, PSK_ID);
+  const newClient = new Client(ServerKey.pinned(newKeys.publicKey), PSK, PSK_ID);
   try {
     for (const client of [oldClient, newClient]) {
       const protectedRequest = client.protect({ method: "GET", authority: "api.example.test", path: "/items" });
@@ -115,7 +122,7 @@ test("server accepts the old KID while it advertises a new key", async () => {
       assert.equal(opened.request.path, "/items");
       protectedRequest.openResponse(opened.protectResponse({ status: 200 }));
     }
-    assert.throws(() => new Server(newKeys.privateKey, newId, {}, [[oldKeys.privateKey, newId]]), ProtocolError);
+    assert.throws(() => new Server(newKeys.privateKey, newKeys.publicKey, {}, [[sameIdKeys.privateKey, sameIdKeys.publicKey]]), ProtocolError);
   } finally {
     oldClient.close();
     newClient.close();
@@ -123,13 +130,13 @@ test("server accepts the old KID while it advertises a new key", async () => {
   }
 });
 
-test("native request writer accepts uneven cuts and one v3 wire form", async () => {
+test("native request writer accepts uneven cuts and one v4 wire form", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const client = new Client(keys.publicKey, KEY_ID, PSK, PSK_ID, {
+  const keys = generateKeyPair(KEY_ID);
+  const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID, {
     maxRequestBytes: 512 * 1024,
   });
-  const server = new Server(keys.privateKey, KEY_ID, { maxRequestBytes: 512 * 1024 });
+  const server = new Server(keys.privateKey, keys.publicKey, { maxRequestBytes: 512 * 1024 });
   const body = new Uint8Array(256 * 1024).fill(0x41);
   const writer = client.beginStream({
     method: "POST", authority: "api.example.test", path: "/stream",
@@ -171,10 +178,10 @@ test("native request writer accepts uneven cuts and one v3 wire form", async () 
 
 test("staged TypeScript server reads a request beyond the one-shot body limit", async () => {
   await initialize();
-  const keys = generateKeyPair();
+  const keys = generateKeyPair(KEY_ID);
   const limits = { maxBodyLength: 32, maxRequestBytes: 256 * 1024 };
-  const client = new Client(keys.publicKey, KEY_ID, PSK, PSK_ID, limits);
-  const server = new Server(keys.privateKey, KEY_ID, limits);
+  const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID, limits);
+  const server = new Server(keys.privateKey, keys.publicKey, limits);
   const body = new Uint8Array(128 * 1024 + 7).fill(0x61);
   const writer = client.beginStream({ method: "POST", authority: "api.example.test", path: "/large" });
   const records = [];
@@ -229,9 +236,9 @@ test("staged TypeScript server reads a request beyond the one-shot body limit", 
 test("low-level finite response sealer handles empty and nonempty bodies", async () => {
   await initialize();
   for (const body of [new Uint8Array(), new TextEncoder().encode("finite body")]) {
-    const keys = generateKeyPair();
-    const client = new Client(keys.publicKey, KEY_ID, PSK, PSK_ID);
-    const server = new Server(keys.privateKey, KEY_ID);
+    const keys = generateKeyPair(KEY_ID);
+    const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID);
+    const server = new Server(keys.privateKey, keys.publicKey);
     try {
       const protectedRequest = client.protect({
         method: "POST", authority: "api.example.test", path: "/finite",
@@ -256,9 +263,9 @@ test("low-level finite response sealer handles empty and nonempty bodies", async
 
 test("native zstd request and response coding preserves logical HTTP", async () => {
     await initialize();
-    const keys = generateKeyPair();
-    const client = new Client(keys.publicKey, KEY_ID, PSK, PSK_ID);
-    const server = new Server(keys.privateKey, KEY_ID);
+    const keys = generateKeyPair(KEY_ID);
+    const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID);
+    const server = new Server(keys.privateKey, keys.publicKey);
     const body = new Uint8Array(16 * 1024).fill(0x41);
     const request = {
       method: "POST",
@@ -285,27 +292,31 @@ test("native zstd request and response coding preserves logical HTTP", async () 
     server.close();
 });
 
-test("empty request can receive a native zstd response", async () => {
+test("each limit reaches the engine", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const client = new Client(keys.publicKey, KEY_ID, PSK, PSK_ID);
-  const server = new Server(keys.privateKey, KEY_ID);
-  const protectedRequest = client.protect({ method: "GET", authority: "api.example.test", path: "/" });
-  const opened = server.preparse(protectedRequest.envelope).authenticate(PSK).admit({ accepted: true });
-  assert.deepEqual(opened.request.body, new Uint8Array());
-  const body = new Uint8Array(16 * 1024).fill(0x42);
-  const envelope = opened.protectResponse({ status: 200, body });
-  assert.ok(envelope.byteLength < body.byteLength);
-  assert.deepEqual(protectedRequest.openResponse(envelope).body, body);
-  client.close();
-  server.close();
+  const key = ServerKey.pinned(generateKeyPair(KEY_ID).publicKey);
+  const exact = { maxBodyLength: 2, maxHeaderBytes: 3, maxHeaderCount: 1, maxTargetLength: 5, maxRequestBytes: 2 };
+  const protect = (limits) => {
+    const client = new Client(key, PSK, PSK_ID, limits);
+    try {
+      client.protect({
+        method: "POST", authority: "a.io", path: "/", headers: [{ name: "x", value: "12" }], body: new Uint8Array(2),
+      }).close();
+    } finally {
+      client.close();
+    }
+  };
+  protect(exact);
+  for (const [name, value] of Object.entries(exact)) {
+    assert.throws(() => protect({ ...exact, [name]: value - 1 }), { code: "limit_exceeded" }, name);
+  }
 });
 
 test("binding size guards reject before copying and preserve one-shot consumption", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const client = new Client(keys.publicKey, KEY_ID, PSK, PSK_ID, { maxBodyLength: 1, maxRequestBytes: 1 });
-  const server = new Server(keys.privateKey, KEY_ID, { maxBodyLength: 1, maxRequestBytes: 1 });
+  const keys = generateKeyPair(KEY_ID);
+  const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID, { maxBodyLength: 1, maxRequestBytes: 1 });
+  const server = new Server(keys.privateKey, keys.publicKey, { maxBodyLength: 1, maxRequestBytes: 1 });
   const oversizedBody = new Uint8Array(2);
   const oversizedEnvelope = new Uint8Array(100_000);
 
@@ -325,7 +336,7 @@ test("binding size guards reject before copying and preserve one-shot consumptio
     (error) => error instanceof ProtocolError && error.code === "limit_exceeded",
   );
   assert.equal(opened.responseConsumed, true);
-  const largeServer = new Server(keys.privateKey, KEY_ID);
+  const largeServer = new Server(keys.privateKey, keys.publicKey);
   const largeOpened = largeServer.preparse(protectedRequest.envelope).authenticate(PSK).admit({ accepted: true });
   const validLargeResponse = largeOpened.protectResponse({ status: 200, body: oversizedBody });
   assert.throws(
@@ -340,10 +351,10 @@ test("binding size guards reject before copying and preserve one-shot consumptio
 
 test("preparse keeps room for many request records", async () => {
   await initialize();
-  const keys = generateKeyPair();
+  const keys = generateKeyPair(KEY_ID);
   const limits = { maxBodyLength: 10_000, maxRequestBytes: 10_000 };
-  const client = new Client(keys.publicKey, KEY_ID, PSK, PSK_ID, limits);
-  const server = new Server(keys.privateKey, KEY_ID, limits);
+  const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID, limits);
+  const server = new Server(keys.privateKey, keys.publicKey, limits);
   const protectedRequest = client.protect({ method: "POST", authority: "api.example.test", path: "/" });
   const envelope = Buffer.concat([protectedRequest.envelope, Buffer.alloc(100_000 - protectedRequest.envelope.byteLength)]);
   const preparsed = server.preparse(envelope);
@@ -356,9 +367,9 @@ test("preparse keeps room for many request records", async () => {
 
 test("replay rejection stays a stable protocol error", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const client = new Client(keys.publicKey, KEY_ID, PSK, PSK_ID);
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   const protectedRequest = client.protect({
     method: "GET",
     authority: "api.example.test",
@@ -376,9 +387,9 @@ test("replay rejection stays a stable protocol error", async () => {
 
 test("closing a server revokes pending pre-authentication stages", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const client = new Client(keys.publicKey, KEY_ID, PSK, PSK_ID);
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   const protectedRequest = client.protect({
     method: "GET",
     authority: "api.example.test",
@@ -398,9 +409,9 @@ test("closing a server revokes pending pre-authentication stages", async () => {
 
 test("replay admission rechecks the authenticated deadline", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const client = new Client(keys.publicKey, KEY_ID, PSK, PSK_ID);
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   const protectedRequest = client.protect({
     method: "GET",
     authority: "api.example.test",
@@ -422,11 +433,11 @@ test("replay admission rechecks the authenticated deadline", async () => {
   server.close();
 });
 
-test("response statuses are validated before WebAssembly coercion", async () => {
+test("response statuses are validated before the native module converts them", async () => {
   await initialize();
-  const keys = generateKeyPair();
-  const client = new Client(keys.publicKey, KEY_ID, PSK, PSK_ID);
-  const server = new Server(keys.privateKey, KEY_ID);
+  const keys = generateKeyPair(KEY_ID);
+  const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
   const protectedRequest = client.protect({
     method: "GET",
     authority: "api.example.test",
@@ -448,4 +459,191 @@ test("response statuses are validated before WebAssembly coercion", async () => 
 
   client.close();
   server.close();
+});
+
+test("server key record and pinned key state their trust", async () => {
+  await initialize();
+  for (const [record, seconds] of [
+    [signedKey.record, signedKey.useForSeconds], [signedKey.longRecord, signedKey.longUseForSeconds],
+  ]) {
+    const key = ServerKey.fromRecord(record, [otherRoot, signedKey.root]);
+    assert.deepEqual(key.keyId, signedKey.keyId);
+    assert.equal(key.useForSeconds, seconds);
+    assert.equal(key.expiresAt, signedKey.expiresAt);
+  }
+  const server = new Server(signedKey.privateKey, signedKey.recordPem);
+  assert.deepEqual(server.keyRecord, signedKey.record);
+  server.close();
+  assert.throws(() => server.keyRecord, StateError);
+
+  const pinned = ServerKey.pinned(signedKey.publicKey);
+  assert.deepEqual([pinned.keyId, pinned.useForSeconds, pinned.expiresAt], [signedKey.keyId, undefined, undefined]);
+  const unsigned = new Server(signedKey.privateKey, signedKey.publicKey);
+  assert.equal(unsigned.keyRecord, undefined);
+  unsigned.close();
+});
+
+test("wrong keys have stable errors", async (context) => {
+  await initialize();
+  const { record, root, privateKey, publicKey } = signedKey;
+  const code = (expected) => (error) => error instanceof ProtocolError && error.code === expected;
+  const changed = Uint8Array.from(record);
+  changed[changed.length - 1] ^= 1;
+  assert.throws(() => ServerKey.fromRecord(changed, [root]), code("untrusted_key"));
+  assert.throws(() => ServerKey.fromRecord(record, [otherRoot]), code("untrusted_key"));
+  assert.throws(() => ServerKey.fromRecord(record.subarray(1), [root]), code("malformed_envelope"));
+  assert.throws(() => ServerKey.fromRecord(Uint8Array.of(0x48, 0x48, 0x4b, 0x44, 2), [root]), code("unsupported_key_record"));
+  assert.throws(() => ServerKey.fromRecord(record, []), code("invalid_configuration"));
+  assert.throws(() => ServerKey.fromRecord(record, [publicKey]), code("invalid_configuration"));
+  assert.throws(() => ServerKey.fromRecord(record, root), TypeError);
+  assert.throws(() => ServerKey.pinned(root), code("invalid_configuration"));
+  assert.throws(() => new Server(privateKey, generateKeyPair(KEY_ID).publicKey), code("invalid_configuration"));
+  assert.throws(() => generateKeyPair(new Uint8Array()), code("invalid_configuration"));
+  assert.throws(() => new Client({ publicKey }, PSK, PSK_ID), TypeError);
+
+  // Each way ends the key: its use time, then its end date.
+  const start = Date.now();
+  let now = start;
+  context.mock.method(Date, "now", () => now);
+  const client = new Client(ServerKey.fromRecord(record, [root]), PSK, PSK_ID);
+  const request = { method: "GET", authority: "api.example.test", path: "/items" };
+  client.protect(request).close();
+  now = start + (signedKey.useForSeconds + 1) * 1000;
+  assert.throws(() => client.protect(request), code("expired_key"));
+  client.close();
+  now = signedKey.expiresAt * 1000;
+  assert.throws(() => ServerKey.fromRecord(record, [root]), code("expired_key"));
+});
+
+test("text and number lists are never taken for secret bytes", async () => {
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  const serverKey = ServerKey.pinned(keys.publicKey);
+  const text = "a 32-byte minimum test credential!";
+  for (const wrong of [text, [...PSK], new Uint16Array(32), new DataView(PSK.buffer), PSK.buffer, { length: 32 }, undefined]) {
+    assert.throws(() => new Client(serverKey, wrong, PSK_ID), TypeError);
+    assert.throws(() => new Client(serverKey, PSK, wrong), TypeError);
+    assert.throws(() => generateKeyPair(wrong), TypeError);
+    assert.throws(() => createHpkeFetch({
+      endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: wrong, pskId: PSK_ID,
+    }), TypeError);
+  }
+  const server = new Server(keys.privateKey, keys.publicKey);
+  const other = runInNewContext("new Uint8Array(bytes)", { bytes: [...PSK] });
+  assert.equal(other instanceof Uint8Array, false);
+  for (const psk of [Buffer.from(PSK), other]) {
+    const client = new Client(serverKey, psk, PSK_ID);
+    const protectedRequest = client.protect({ method: "GET", authority: "api.example.test", path: "/items" });
+    const preparsed = server.preparse(protectedRequest.envelope);
+    assert.throws(() => preparsed.authenticate(text), TypeError);
+    server.preparse(protectedRequest.envelope).authenticate(PSK).close();
+    protectedRequest.close();
+    client.close();
+  }
+  server.close();
+});
+
+/** Run `initialize` in a new process, because it keeps its result. */
+async function initializeError(setup) {
+  const script = `${setup}; const { initialize } = await import("./dist/node.js");
+    try { await initialize(); console.log("loaded"); } catch (error) { console.log(error.name, error.message); }`;
+  const options = { cwd: new URL("..", import.meta.url), encoding: "utf8" };
+  return (await execFileAsync(process.execPath, ["--input-type=module", "-e", script], options)).stdout;
+}
+
+test("a missing Node add-on gives an initialization error", async () => {
+  const otherCpu = process.arch === "arm64" ? "x64" : "arm64";
+  // The two processes are independent, so they run at the same time.
+  const [loaded, missing] = await Promise.all([
+    initializeError(""),
+    initializeError(`Object.defineProperty(process, "arch", { value: "${otherCpu}" })`),
+  ]);
+  assert.equal(loaded, "loaded\n");
+  assert.match(missing, /^InitializationError could not initialize the hpke-http Node add-on: .*Cannot find native binding/);
+});
+
+test("native byte results are plain arrays that own their memory", async () => {
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
+  try {
+    const sent = client.protect({ method: "POST", authority: "a.example.test", path: "/", body: Uint8Array.of(1, 2) });
+    const opened = server.preparse(sent.envelope).authenticate(PSK).admit({ accepted: true });
+    const reply = opened.protectResponse({ status: 200 });
+    for (const bytes of [sent.envelope, opened.request.body, reply, sent.openResponse(reply).body]) {
+      assert.equal(Object.getPrototypeOf(bytes), Uint8Array.prototype);
+      assert.equal(bytes.byteLength, bytes.buffer.byteLength);
+      // Only memory that belongs to JavaScript can go to a worker.
+      assert.deepEqual(structuredClone(bytes.slice(), { transfer: [] }), structuredClone(bytes, { transfer: [bytes.buffer] }));
+    }
+  } finally {
+    client.close();
+    server.close();
+  }
+});
+
+test("the add-on reads bodies and replay decisions as the browser module does", async () => {
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
+  const head = { method: "POST", authority: "a.example.test", path: "/" };
+  const authenticate = (body) => server.preparse(client.protect({ ...head, body }).envelope).authenticate(PSK);
+  try {
+    for (const body of [[1, 2, 3], Uint8ClampedArray.of(1, 2, 3), Buffer.from([1, 2, 3])]) {
+      assert.deepEqual(authenticate(body).admit({ accepted: 1 }).request.body, Uint8Array.of(1, 2, 3));
+    }
+    const moved = Uint8Array.of(1, 2, 3);
+    structuredClone(moved, { transfer: [moved.buffer] });
+    assert.throws(() => client.protect({ ...head, body: moved }), TypeError);
+    assert.throws(() => authenticate().admit({ accepted: true }).protectResponse({ status: 200, body: moved }), TypeError);
+    for (const accepted of [false, 0, null, undefined, "OK"]) {
+      assert.throws(() => authenticate().admit({ accepted }), { code: "replay_rejected" });
+    }
+  } finally {
+    client.close();
+    server.close();
+  }
+});
+
+test("an engine panic has one stable code, whatever its text", async () => {
+  // Another query gives a second module, so a replacement can be its native part.
+  const facade = await import("../dist/index.js?panic");
+  let thrown;
+  facade.installNative({
+    protocol_id: () => PROTOCOL_ID, binding_abi: () => BINDING_ABI_VERSION, engine_version: () => PACKAGE_VERSION,
+    generateKeyPair: () => { throw thrown; },
+  });
+  for (const [text, code] of [
+    ["assertion `left == right` failed\n  left: 1\n right: 2", "native_error"],
+    ["index out of bounds", "native_error"],
+    ["limit_exceeded\nlimit exceeded", "limit_exceeded"],
+  ]) {
+    for (thrown of [text, Object.assign(new Error(text), { code: "GenericFailure" })]) {
+      assert.throws(() => facade.generateKeyPair(KEY_ID), { name: "ProtocolError", code });
+    }
+  }
+});
+
+test("free drops the clear content of the add-on objects now", async () => {
+  const addon = await import("../_native/index.js");
+  const now = Math.floor(Date.now() / 1000);
+  const keys = addon.generateKeyPair(KEY_ID);
+  const limits = new addon.Limits();
+  const client = new addon.Client(addon.ServerKey.pinned(keys.public_key), PSK, PSK_ID, limits);
+  const server = new addon.Server(keys.private_key, keys.public_key, [], limits);
+  const headers = JSON.stringify([["authorization", "secret"]]);
+  const sent = client.protect("POST", "a.example.test", "/secret", headers, PSK, now);
+  const opened = server.preparse(sent.take_envelope()).authenticate(server, PSK, now).admit(true, now);
+  const opener = sent.into_opener();
+  for (let rest = opened.protect_response(200, headers, PSK); rest.length > 0;) {
+    rest = rest.subarray(opener.feed(rest).consumed);
+  }
+  const reply = opener.finish_eof();
+  assert.deepEqual([opened.path, opened.headers_json, reply.headers_json, reply.body.length], ["/secret", headers, headers, PSK.length]);
+  opened.free();
+  reply.free();
+  assert.deepEqual([opened.authority, opened.path, opened.headers_json, opened.take_body().length], ["", "", "", 0]);
+  assert.deepEqual([reply.headers_json, reply.body.length], ["", 0]);
 });

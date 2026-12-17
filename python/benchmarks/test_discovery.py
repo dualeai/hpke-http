@@ -8,10 +8,10 @@ from typing import Any, Literal
 import httpx
 import pytest
 
-from hpke_http import Response, Server, generate_key_pair
+from hpke_http import Response, Server
 from hpke_http.middleware import PinnedKey
-from hpke_http.middleware._discovery import encode_key_record
 from hpke_http.middleware.httpx import DiscoveredEndpoint, HPKEAsyncClient
+from hpke_http.testing import make_local_keys
 from hpke_http.transport import RESPONSE_MEDIA_TYPE
 
 pytestmark = pytest.mark.benchmark
@@ -19,12 +19,11 @@ pytestmark = pytest.mark.benchmark
 
 @pytest.mark.parametrize("mode", ["pin", "discover"])
 def test_httpx_adapter_roundtrip(benchmark: Any, mode: Literal["pin", "discover"]) -> None:
-    keys = generate_key_pair()
-    key_id = b"benchmark-key"
+    keys = make_local_keys(b"benchmark-key")
     psk = b"a 32-byte minimum benchmark credential"
     psk_id = b"benchmark-tenant"
-    server = Server(keys.private_key, key_id)
-    record = encode_key_record(key_id, server.public_key, 60)
+    server = Server(keys.server_private_key, keys.key_record)
+    record = server.key_record or b""
 
     async def transport(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
@@ -35,10 +34,14 @@ def test_httpx_adapter_roundtrip(benchmark: Any, mode: Literal["pin", "discover"
 
     loop = asyncio.new_event_loop()
     endpoint = "https://api.example.test/protected"
-    source = DiscoveredEndpoint(endpoint, transport=httpx.MockTransport(transport)) if mode == "discover" else None
+    source = (
+        DiscoveredEndpoint(endpoint, trusted_roots=[keys.root_public_key], transport=httpx.MockTransport(transport))
+        if mode == "discover"
+        else None
+    )
     if source is None:
         client = HPKEAsyncClient(
-            PinnedKey(keys.public_key, key_id),
+            PinnedKey(keys.server_public_key),
             psk,
             psk_id,
             transport=httpx.MockTransport(transport),
@@ -64,7 +67,11 @@ def test_httpx_adapter_roundtrip(benchmark: Any, mode: Literal["pin", "discover"
 def test_httpx_shared_client_lifecycle(benchmark: Any) -> None:
     """Measure client setup and close when a long-lived source owns the pool."""
     endpoint = "https://api.example.test/protected"
-    source = DiscoveredEndpoint(endpoint, transport=httpx.MockTransport(lambda _request: httpx.Response(503)))
+    source = DiscoveredEndpoint(
+        endpoint,
+        trusted_roots=[make_local_keys().root_public_key],
+        transport=httpx.MockTransport(lambda _request: httpx.Response(503)),
+    )
     loop = asyncio.new_event_loop()
 
     def lifecycle() -> None:

@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import ipaddress
 import json
+import signal
 import sys
 from pathlib import Path
 
-import trustme
 import uvicorn
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request as StarletteRequest
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from hpke_http import generate_key_pair
 from hpke_http.middleware.fastapi import HPKEMiddleware
+from hpke_http.testing import make_local_keys
 
 KEY_ID = b"browser-key"
 PSK = b"a 32-byte minimum browser credential"
@@ -58,15 +63,29 @@ class Probe:
         await self.app(scope, receive, send_with_coding)
 
 
+def write_certificate(key_path: Path, cert_path: Path) -> None:
+    """Sign a certificate for the TLS key of the test script, because Chrome gets its pin before this host starts."""
+    key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
+    assert isinstance(key, ec.EllipticCurvePrivateKey)
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "127.0.0.1")])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.datetime(2000, 1, 1, tzinfo=datetime.timezone.utc))
+        .not_valid_after(datetime.datetime(3000, 1, 1, tzinfo=datetime.timezone.utc))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+
+
 async def main(directory: Path) -> None:
-    ca = trustme.CA()
-    cert = ca.issue_cert("127.0.0.1", "localhost")
     cert_path = directory / "cert.pem"
     key_path = directory / "key.pem"
-    ca_path = directory / "ca.pem"
-    cert.cert_chain_pems[0].write_to_path(cert_path)
-    cert.private_key_pem.write_to_path(key_path)
-    ca.cert_pem.write_to_path(ca_path)
+    write_certificate(key_path, cert_path)
     probe: Probe
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
@@ -99,7 +118,7 @@ async def main(directory: Path) -> None:
         await send({"type": "http.response.start", "status": status, "headers": headers})
         await send({"type": "http.response.body", "body": body, "more_body": False})
 
-    keys = generate_key_pair()
+    keys = make_local_keys(KEY_ID)
     seen: set[bytes] = set()
 
     def resolve(psk_id: bytes, _scope: Scope) -> bytes:
@@ -115,11 +134,10 @@ async def main(directory: Path) -> None:
 
     middleware = HPKEMiddleware(
         app,
-        keys.private_key,
-        KEY_ID,
+        keys.server_private_key,
+        keys.key_record,
         resolve,
         admit,
-        key_use_for_s=60,
         transport_path="/protected",
         expected_authority="api.example.test",
     )
@@ -148,10 +166,16 @@ async def main(directory: Path) -> None:
             if task.done():
                 await task
             await asyncio.sleep(0.01)
+        # Stop at once on SIGTERM. uvicorn waits for its next 0.1 s tick, and this host keeps nothing.
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         port = server.servers[0].sockets[0].getsockname()[1]
         sys.stdout.write(
             json.dumps(
-                {"endpoint": f"https://127.0.0.1:{port}/protected", "cert": str(cert_path), "key": str(key_path)}
+                {
+                    "endpoint": f"https://127.0.0.1:{port}/protected",
+                    "cert": str(cert_path),
+                    "root": keys.root_public_key,
+                }
             )
             + "\n"
         )

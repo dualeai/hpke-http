@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
+from typing import Generic, Protocol, TypeVar
 
-from hpke_http.middleware._native_async import run_native
+from hpke_http.middleware._native_async import INLINE_LEN, run_native
+from hpke_http.middleware._shared_key import KeyLease
 from hpke_http.protocol import (
     STREAM_DATA_LEN,
     CheckedRecord,
     Header,
+    ProtectedRequest,
     ProtocolError,
     Response,
     ResponseOpener,
@@ -19,17 +23,64 @@ from hpke_http.protocol import (
 from hpke_http.transport import TransportError
 
 
-async def seal_request_chunk(sealer: StreamRequestSealer, chunk: bytes) -> AsyncIterator[bytes]:
-    """Send one source chunk to the native writer and yield complete records."""
-    data = bytes(chunk)
-    offset = 0
-    while offset < len(data):
-        used, frame = await run_native(sealer.push, data[offset : offset + STREAM_DATA_LEN])
-        if used == 0 and frame is None:
-            raise RuntimeError("native request writer made no progress")
-        offset += used
-        if frame is not None:
-            yield frame
+async def seal_request(
+    sealer: StreamRequestSealer,
+    first: bytes,
+    chunks: AsyncGenerator[bytes, None],
+    lease: KeyLease | None,
+    response_right: list[ProtectedRequest],
+) -> AsyncIterator[bytes]:
+    """Yield START, the DATA frames of the clear chunks, and END of one request. Put its response right in the list."""
+    try:
+        if lease is not None and not lease.valid():
+            raise TransportError("discovery_expired", "key lifetime ended before protected POST")
+        yield first
+        # The writer holds these clear bytes. It seals a DATA record when it holds STREAM_DATA_LEN bytes.
+        held = 0
+        async with aclosing(chunks):
+            async for chunk in chunks:
+                data = bytes(chunk)
+                offset = 0
+                while offset < len(data):
+                    part = data[offset : offset + STREAM_DATA_LEN]
+                    if held + len(part) < STREAM_DATA_LEN:
+                        # Let other tasks run between parts, as the wait for a worker thread did.
+                        await asyncio.sleep(0)
+                        used, frame = sealer.push(part)
+                    else:
+                        used, frame = await run_native(sealer.push, part)
+                    offset += used
+                    held = 0 if frame is not None else held + used
+                    if frame is not None:
+                        yield frame
+        end, right = sealer.finish() if held <= INLINE_LEN else await run_native(sealer.finish)
+        response_right.append(right)
+        yield end
+    finally:
+        sealer.close()
+
+
+class _Closable(Protocol):
+    async def aclose(self) -> None: ...
+
+
+_StreamT = TypeVar("_StreamT", bound=_Closable)
+
+
+class StreamContext(Generic[_StreamT]):
+    """Open a reply in ``async with`` and close it after the block."""
+
+    def __init__(self, open_stream: Callable[[], Awaitable[_StreamT]]) -> None:
+        self._open_stream = open_stream
+        self._stream: _StreamT | None = None
+
+    async def __aenter__(self) -> _StreamT:
+        self._stream = await self._open_stream()
+        return self._stream
+
+    async def __aexit__(self, *_exc_info: object) -> None:
+        if self._stream is not None:
+            await self._stream.aclose()
 
 
 class CheckedStream:
@@ -48,7 +99,6 @@ class CheckedStream:
         self._offset = 0
         self._closed = False
         self._claimed = False
-        self._eof = False
         self._finite: Response | None = None
         self.status = 0
         self.headers: tuple[Header, ...] = ()
@@ -67,24 +117,18 @@ class CheckedStream:
         if self._closed:
             raise StateError("response stream is closed")
         while True:
-            if self._offset < len(self._pending):
+            while self._offset < len(self._pending):
                 used, record = self._opener.feed(self._pending, self._offset)
                 self._offset += used
                 if record is not None:
                     return record
-                if used == 0:
-                    raise ProtocolError("malformed_envelope", "record reader made no progress")
-                continue
             self._pending = b""
             self._offset = 0
             try:
                 chunk = await anext(self._chunks)
             except StopAsyncIteration:
                 self._finite = self._opener.finish_eof()
-                self._eof = True
                 return None
-            except asyncio.CancelledError:
-                raise
             except (ProtocolError, TransportError):
                 raise
             except Exception as error:
@@ -98,10 +142,8 @@ class CheckedStream:
         if self._claimed:
             raise StateError("response body already has a reader")
         self._claimed = True
-        while not self._eof:
-            record = await self._next_record()
-            if record is not None and record.kind == "data":
-                raise ProtocolError("malformed_envelope", "SSE data in finite response")
+        while await self._next_record() is not None:
+            pass
         if self._finite is None:
             raise ProtocolError("malformed_envelope", "finite response body is missing")
         return self._finite.body
@@ -113,10 +155,7 @@ class CheckedStream:
         if self._claimed:
             raise StateError("response body already has a reader")
         self._claimed = True
-        while not self._eof:
-            record = await self._next_record()
-            if record is None:
-                return
+        while (record := await self._next_record()) is not None:
             if record.kind == "data":
                 yield record.block
 

@@ -1,0 +1,26 @@
+[package]
+name = "hpke-http-node"
+description = "Private Node-API boundary for the hpke-http TypeScript package"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hpke-http = { path = "../../rust/hpke-http" }
+napi = { version = "3.17.0", default-features = false, features = ["napi8"] }
+napi-derive = { version = "3.8.0", default-features = false, features = ["strict", "type-def"] }
+serde_json.workspace = true
+zeroize.workspace = true
+
+[build-dependencies]
+napi-build = "2.7.0"
+
+[lints]
+workspace = true

@@ -1,35 +1,36 @@
-//! Bounded-input policy for protocol version 3.
+//! Bounded-input policy for protocol version 4.
 
 use crate::Error;
 
-/// Absolute body limit accepted by the implementation (64 MiB).
+/// Largest value of [`Limits::max_body_len`] (64 MiB).
 pub const HARD_MAX_BODY_LEN: usize = 64 * 1024 * 1024;
-/// Absolute combined header-name and header-value limit (64 KiB).
+/// Largest value of [`Limits::max_header_bytes`] (64 KiB).
 pub const HARD_MAX_HEADER_BYTES: usize = 64 * 1024;
-/// Absolute number of header fields accepted in one message.
+/// Largest value of [`Limits::max_header_count`].
 pub const HARD_MAX_HEADER_COUNT: usize = 256;
-/// Absolute combined authority and path limit (8 KiB).
+/// Largest value of [`Limits::max_target_len`] (8 KiB).
 pub const HARD_MAX_TARGET_LEN: usize = 8 * 1024;
-/// Absolute public identifier limit accepted by the implementation.
+/// Largest size of a server key ID or a PSK ID, in bytes.
 pub const HARD_MAX_ID_LEN: usize = 255;
-/// Absolute clear request body limit (4 GiB).
+/// Largest value of [`Limits::max_request_bytes`] (4 GiB).
 pub const HARD_MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Per-engine limits. Set values within the hard limits.
 ///
 /// All sizes count bytes. Each value can be zero except `max_request_bytes`,
-/// which must be at least one. Defaults appear in `Default::default`.
+/// which must be at least one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
-    /// Maximum body for complete request helpers, finite replies, and SSE blocks.
+    /// Largest body of a complete request, a finite reply, or an SSE block. A
+    /// complete request must also fit `max_request_bytes`. Default: 8 MiB.
     pub max_body_len: usize,
-    /// Maximum combined header-name and header-value bytes per message.
+    /// Largest sum of header name and value bytes in one message. Default: 16 KiB.
     pub max_header_bytes: usize,
-    /// Maximum number of header fields per message.
+    /// Largest number of header fields in one message. Default: 64.
     pub max_header_count: usize,
-    /// Maximum combined request authority and path size.
+    /// Largest sum of authority and path bytes. Default: 8 KiB.
     pub max_target_len: usize,
-    /// Maximum clear request body across all DATA records.
+    /// Largest clear request body over all DATA records. Default: 1 GiB.
     pub max_request_bytes: u64,
 }
 
@@ -50,8 +51,8 @@ impl Limits {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidConfiguration`] if a value exceeds its hard
-    /// implementation limit.
+    /// Returns [`Error::InvalidConfiguration`] if a value is larger than its hard
+    /// limit or `max_request_bytes` is zero.
     pub fn validate(self) -> Result<Self, Error> {
         if self.max_body_len > HARD_MAX_BODY_LEN
             || self.max_header_bytes > HARD_MAX_HEADER_BYTES

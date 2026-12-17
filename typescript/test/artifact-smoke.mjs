@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 
 const binding = await import("@dualeai/hpke-http/node");
 const browser = await import("@dualeai/hpke-http/browser");
 await binding.initialize();
 assert.equal(binding.isInitialized(), true);
-assert.equal(binding.PROTOCOL_ID, "hpke-http/3");
-assert.equal(binding.BINDING_ABI_VERSION, 8);
+assert.equal(binding.PROTOCOL_ID, "hpke-http/4");
+assert.equal(binding.BINDING_ABI_VERSION, 9);
 assert.equal(typeof browser.createHpkeFetch, "function");
 if (process.env.EXPECTED_VERSION !== undefined) {
   assert.equal(binding.PACKAGE_VERSION, process.env.EXPECTED_VERSION);
@@ -15,9 +16,9 @@ const text = new TextEncoder();
 const keyId = text.encode("artifact-key");
 const psk = text.encode("a 32-byte minimum artifact credential");
 const pskId = text.encode("artifact-tenant");
-const keys = binding.generateKeyPair();
-const client = new binding.Client(keys.publicKey, keyId, psk, pskId);
-const server = new binding.Server(keys.privateKey, keyId);
+const keys = binding.generateKeyPair(keyId);
+const client = new binding.Client(binding.ServerKey.pinned(keys.publicKey), psk, pskId);
+const server = new binding.Server(keys.privateKey, keys.publicKey);
 try {
   const protectedRequest = client.protect({
     method: "GET",
@@ -39,8 +40,8 @@ try {
 }
 
 const body = text.encode("artifact-compression-".repeat(1024));
-const compressedClient = new binding.Client(keys.publicKey, keyId, psk, pskId);
-const compressedServer = new binding.Server(keys.privateKey, keyId);
+const compressedClient = new binding.Client(binding.ServerKey.pinned(keys.publicKey), psk, pskId);
+const compressedServer = new binding.Server(keys.privateKey, keys.publicKey);
 try {
   const protectedRequest = compressedClient.protect({
     method: "POST",
@@ -62,8 +63,8 @@ try {
   compressedServer.close();
 }
 
-const liveClient = new binding.Client(keys.publicKey, keyId, psk, pskId);
-const liveServer = new binding.Server(keys.privateKey, keyId);
+const liveClient = new binding.Client(binding.ServerKey.pinned(keys.publicKey), psk, pskId);
+const liveServer = new binding.Server(keys.privateKey, keys.publicKey);
 try {
   const protectedRequest = liveClient.protect({
     method: "GET", authority: "artifact.example.test", path: "/events",
@@ -95,16 +96,18 @@ try {
   liveServer.close();
 }
 
-const discoveryServer = new binding.Server(keys.privateKey, keyId);
+// The package cannot sign, so the Makefile puts the fixed signed key next to this file.
+const fixed = JSON.parse(await readFile(new URL("key-discovery-v3.json", import.meta.url), "utf8"));
+const discoveryServer = new binding.Server(fixed.server_private_key_pem, fixed.key_record_pem);
 const calls = [];
 const endpoint = "https://artifact.example.test/protected";
 const source = new binding.DiscoveredEndpoint(endpoint, {
+  trustedRoots: [fixed.root_public_key_pem],
   fetch: async (input, init) => {
     const request = new Request(input, init);
     calls.push(request.method);
     if (request.method === "GET") {
-      const record = new Uint8Array([0x48, 0x48, 0x4b, 0x44, 2, keyId.byteLength, ...keyId, ...keys.publicKey, 0, 0, 0, 60]);
-      return new Response(record, { status: 200, headers: { "content-type": "application/octet-stream" } });
+      return new Response(discoveryServer.keyRecord, { status: 200, headers: { "content-type": "application/octet-stream" } });
     }
     const opened = discoveryServer.preparse(new Uint8Array(await request.arrayBuffer()))
       .authenticate(psk).admit({ accepted: true });

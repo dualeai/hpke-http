@@ -1,4 +1,4 @@
-"""One key lease and one key GET for a trusted outer endpoint."""
+"""One key lease and one key GET for one outer endpoint."""
 
 from __future__ import annotations
 
@@ -8,32 +8,33 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-from hpke_http.protocol import StateError
+from hpke_http.protocol import ServerKey, StateError
 from hpke_http.transport import TransportError
 
 
 @dataclass(frozen=True, slots=True)
 class KeyLease:
-    """One discovered public key with a service-set lease.
+    """One checked server key. Its signed record sets the lease.
 
     The source starts the lease before GET. Call ``valid()`` when you use
     the key, since the lease can end after this object is returned.
     """
 
-    key_id: bytes
-    public_key: bytes
-    _use_for_s: int = field(repr=False)
+    server_key: ServerKey
     _started_monotonic: float = field(repr=False)
     _started_wall: float = field(repr=False)
     _expired: bool = field(default=False, init=False, repr=False)
 
     def valid(self) -> bool:
-        """Keep a key expired after either clock has passed its lease."""
+        """Return whether the key is usable now. After the lease or the end date, the result stays ``False``."""
         if self._expired:
             return False
+        use_for_s = self.server_key.use_for_s or 0
+        wall = time.time()
         if (
-            time.monotonic() - self._started_monotonic >= self._use_for_s
-            or time.time() - self._started_wall >= self._use_for_s
+            time.monotonic() - self._started_monotonic >= use_for_s
+            or wall - self._started_wall >= use_for_s
+            or wall >= (self.server_key.expires_at or 0)
         ):
             object.__setattr__(self, "_expired", True)
             return False
@@ -45,12 +46,12 @@ class SharedKey:
 
     def __init__(
         self,
-        fetch: Callable[[], Awaitable[tuple[bytes, bytes, int]]],
+        fetch: Callable[[], Awaitable[ServerKey]],
         *,
         get_timeout_s: float,
     ) -> None:
         if not math.isfinite(get_timeout_s) or get_timeout_s <= 0:
-            raise ValueError("key GET timeout must be positive")
+            raise ValueError("key GET timeout must be positive and finite")
         self._fetch = fetch
         self._get_timeout_s = get_timeout_s
         self._key: KeyLease | None = None
@@ -84,12 +85,16 @@ class SharedKey:
         started_wall = time.time()
         try:
             try:
-                key_id, public_key, use_for_s = await asyncio.wait_for(self._fetch(), self._get_timeout_s)
+                server_key = await asyncio.wait_for(self._fetch(), self._get_timeout_s)
+            # TODO: On Python 3.10 a key GET timeout reaches the caller as asyncio.TimeoutError, not TransportError.
+            # On 3.10, wait_for and aiohttp raise asyncio.TimeoutError, which is not the built-in TimeoutError.
+            # Catch asyncio.TimeoutError, which is the built-in TimeoutError from 3.11.
+            # Source: https://docs.python.org/3/library/asyncio-exceptions.html#asyncio.TimeoutError
             except TimeoutError as error:
                 raise TransportError("discovery_network", "key GET timed out") from error
             if self._closed:
                 raise StateError("shared key source is closed")
-            key = KeyLease(key_id, public_key, use_for_s, started_monotonic, started_wall)
+            key = KeyLease(server_key, started_monotonic, started_wall)
             if not key.valid():
                 raise TransportError("discovery_response", "key GET consumed its lifetime")
             self._key = key

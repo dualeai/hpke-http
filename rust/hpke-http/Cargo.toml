@@ -13,26 +13,47 @@ keywords = ["hpke", "http", "encryption", "rfc9180"]
 categories = ["cryptography", "web-programming"]
 
 [dependencies]
-chacha20poly1305.workspace = true
+base64ct.workspace = true
 getrandom.workspace = true
-hkdf.workspace = true
-hpke.workspace = true
-rand_chacha.workspace = true
-rand_core.workspace = true
+ml-kem = { version = "0.3.7", default-features = false, features = ["alloc", "zeroize"] }
 ruzstd.workspace = true
-sha2.workspace = true
+sha3 = { version = "0.12", default-features = false, features = ["zeroize"] }
+shake = { version = "0.1", default-features = false, features = ["zeroize"] }
 thiserror.workspace = true
 zeroize.workspace = true
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { workspace = true, features = ["wasm_js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom = { workspace = true, features = ["std"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.aws-lc-rs]
+version = "1.20.0"
+default-features = false
+# "unstable" gives ML-DSA with a context, which RFC 10073 needs.
+features = ["aws-lc-sys", "unstable"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zeroize"] }
+getrandom = { workspace = true, features = ["wasm_js"] }
+hkdf.workspace = true
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "zeroize"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "precomputed-tables"] }
+# "precomputed-tables" of `p384` needs "std" in this crate.
+primeorder = { version = "0.14.0", default-features = false, features = ["std"] }
+# "zeroize" also clears the HMAC state, which is as secret as the key.
+sha2 = { workspace = true, features = ["zeroize"] }
+
 [dev-dependencies]
-divan = { package = "codspeed-divan-compat", version = "=5.0.2" }
+# The tests also build the browser library.
+hkdf.workspace = true
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "zeroize"] }
+sha2.workspace = true
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zeroize"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "precomputed-tables"] }
+hpke-peer = { package = "hpke", version = "=0.15.3", default-features = false, features = ["alloc", "aes", "getrandom", "nistp", "mlkem"] }
+primeorder = { version = "0.14.0", default-features = false, features = ["std"] }
+divan = { package = "codspeed-divan-compat", version = "=6.1.0" }
 serde_json.workspace = true
+wycheproof = { version = "0.7.0", default-features = false, features = ["aead", "ecdh", "ecdsa", "hkdf", "mldsa_verify", "mlkem"] }
 
 [[bench]]
 name = "transactions"

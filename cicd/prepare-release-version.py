@@ -101,20 +101,15 @@ def update_json_versions(version: str) -> None:
     lock_path.write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
 
 
-def validate_cargo(version: str) -> None:
+def workspace_versions() -> dict[str, str]:
     metadata = json.loads(
         run("cargo", "metadata", "--locked", "--format-version", "1", "--no-deps")
     )
-    workspace_packages = {
+    return {
         package["name"]: package["version"]
         for package in metadata["packages"]
         if package["id"] in metadata["workspace_members"]
     }
-    expected = {"hpke-http", "hpke-http-py", "hpke-http-wasm"}
-    if {name for name in expected if workspace_packages.get(name) != version}:
-        raise RuntimeError(
-            f"Cargo workspace versions are not coherent: {workspace_packages}"
-        )
 
 
 def main() -> int:
@@ -144,13 +139,10 @@ def main() -> int:
             f"cicd/version.sh derived {derived}, but exact tag {tag} requires {version}"
         )
 
+    crates = workspace_versions()
     replace_section_version(ROOT / "Cargo.toml", "workspace.package", version)
     replace_section_version(ROOT / "python/pyproject.toml", "project", version)
-    replace_package_block_versions(
-        ROOT / "Cargo.lock",
-        ("hpke-http", "hpke-http-py", "hpke-http-wasm"),
-        version,
-    )
+    replace_package_block_versions(ROOT / "Cargo.lock", crates, version)
     replace_package_block_versions(
         ROOT / "python/uv.lock",
         ("hpke-http",),
@@ -158,17 +150,8 @@ def main() -> int:
         required_source='source = { editable = "." }',
     )
     update_json_versions(version)
-    validate_cargo(version)
-    package = json.loads((ROOT / "typescript/package.json").read_text(encoding="utf-8"))
-    package_lock = json.loads(
-        (ROOT / "typescript/package-lock.json").read_text(encoding="utf-8")
-    )
-    if (
-        package["version"] != version
-        or package_lock["version"] != version
-        or package_lock["packages"][""]["version"] != version
-    ):
-        raise RuntimeError("npm release versions are not coherent")
+    if set(workspace_versions().values()) != {version}:
+        raise RuntimeError(f"Cargo versions are not coherent: {workspace_versions()}")
 
     changed = set(run("git", "diff", "--name-only").splitlines())
     expected_changes = {

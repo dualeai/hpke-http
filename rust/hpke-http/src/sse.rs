@@ -2,7 +2,8 @@
 
 use crate::Error;
 
-/// One bounded partial SSE block. Line endings on the wire are LF.
+/// Splits an event stream into blocks for [`crate::ResponseSealer::seal_sse_block`].
+/// It changes CR and CRLF to LF.
 #[derive(Debug)]
 pub struct SseSplitter {
     pending: Vec<u8>,
@@ -13,7 +14,7 @@ pub struct SseSplitter {
 }
 
 impl SseSplitter {
-    /// Start a splitter with the same limit used for a response DATA record.
+    /// Start a splitter. `max_block_len` is in bytes. Use [`crate::Limits::max_body_len`].
     #[must_use]
     pub fn new(max_block_len: usize) -> Self {
         Self {
@@ -29,31 +30,35 @@ impl SseSplitter {
     /// Pass the unread suffix to the next call.
     ///
     /// # Errors
-    /// Returns [`Error::LimitExceeded`] if one block exceeds its bound, or
+    /// Returns [`Error::LimitExceeded`] if one block is too large, which closes the splitter, or
     /// [`Error::InvalidConfiguration`] if the splitter is closed.
     pub fn feed(&mut self, input: &[u8]) -> Result<(usize, Option<Vec<u8>>), Error> {
         if self.closed {
             return Err(Error::InvalidConfiguration);
         }
-        for (index, &byte) in input.iter().enumerate() {
-            if self.skip_lf {
-                self.skip_lf = false;
-                if byte == b'\n' {
-                    continue;
-                }
+        let mut index = 0;
+        while let Some(&byte) = input.get(index) {
+            if std::mem::take(&mut self.skip_lf) && byte == b'\n' {
+                index += 1;
+                continue;
             }
             if byte == b'\r' || byte == b'\n' {
-                if byte == b'\r' {
-                    self.skip_lf = true;
-                }
-                self.push(b'\n')?;
+                index += 1;
+                self.skip_lf = byte == b'\r';
+                self.push(b"\n")?;
                 if !self.line_has_data {
-                    return Ok((index + 1, Some(std::mem::take(&mut self.pending))));
+                    return Ok((index, Some(std::mem::take(&mut self.pending))));
                 }
                 self.line_has_data = false;
             } else {
-                self.push(byte)?;
+                // The rest of the line, in one copy.
+                let line = input[index..]
+                    .split(|byte| matches!(byte, b'\r' | b'\n'))
+                    .next()
+                    .unwrap_or_default();
+                self.push(line)?;
                 self.line_has_data = true;
+                index += line.len();
             }
         }
         Ok((input.len(), None))
@@ -65,13 +70,13 @@ impl SseSplitter {
         self.closed = true;
     }
 
-    fn push(&mut self, byte: u8) -> Result<(), Error> {
-        if self.pending.len() >= self.max_block_len {
+    fn push(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() > self.max_block_len - self.pending.len() {
             self.closed = true;
             self.pending.clear();
             return Err(Error::LimitExceeded);
         }
-        self.pending.push(byte);
+        self.pending.extend_from_slice(bytes);
         Ok(())
     }
 }
@@ -80,23 +85,20 @@ pub(crate) fn validate_block(block: &[u8], max_block_len: usize) -> Result<(), E
     if block.len() > max_block_len {
         return Err(Error::LimitExceeded);
     }
-    if block.is_empty() || block.contains(&b'\r') || !block.ends_with(b"\n") {
+    // One blank line, at the end: the block is one LF, or it ends with its only LF LF. The count
+    // has no early exit, so that the compiler can use vector instructions.
+    let pairs = block
+        .iter()
+        .zip(block.iter().skip(1))
+        .fold(0_u32, |count, (first, second)| {
+            count + u32::from(*first == b'\n' && *second == b'\n')
+        });
+    let one_blank_line =
+        block == b"\n" || (pairs == 1 && block.ends_with(b"\n\n") && !block.starts_with(b"\n"));
+    if block.contains(&b'\r') || !one_blank_line {
         return Err(Error::MalformedEnvelope);
     }
-    let mut line_start = 0;
-    for (index, &byte) in block.iter().enumerate() {
-        if byte == b'\n' {
-            if index == line_start {
-                return if index + 1 == block.len() {
-                    Ok(())
-                } else {
-                    Err(Error::MalformedEnvelope)
-                };
-            }
-            line_start = index + 1;
-        }
-    }
-    Err(Error::MalformedEnvelope)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -137,7 +139,15 @@ mod tests {
     #[test]
     fn rejects_non_single_blocks() {
         assert!(validate_block(b"\n", 1).is_ok());
-        for value in [b"data:x\n".as_slice(), b"data:x\n\n\n", b"data:x\r\n\r\n"] {
+        assert!(validate_block(b"data:x\ndata:y\n\n", 100).is_ok());
+        for value in [
+            b"".as_slice(),
+            b"\n\n",
+            b"\ndata:x\n\n",
+            b"data:x\n",
+            b"data:x\n\n\n",
+            b"data:x\r\n\r\n",
+        ] {
             assert_eq!(validate_block(value, 100), Err(Error::MalformedEnvelope));
         }
     }
@@ -149,6 +159,7 @@ mod tests {
         let mut short = SseSplitter::new(2);
         assert_eq!(short.feed(b"x\n\n"), Err(Error::LimitExceeded));
         assert!(short.feed(b"\n").is_err());
+        assert_eq!(SseSplitter::new(2).feed(b"xyz"), Err(Error::LimitExceeded));
         Ok(())
     }
 }

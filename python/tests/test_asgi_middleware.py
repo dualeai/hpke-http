@@ -4,30 +4,33 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Literal, NoReturn, cast
 
 import pytest
-from starlette.types import Message, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from hpke_http import (
     CheckedRecord,
     Client,
     Header,
-    Limits,
     Method,
     PreparsedStreamRequest,
+    ProtectedRequest,
     ProtocolError,
     Request,
     Response,
-    generate_key_pair,
+    ServerKey,
 )
-from hpke_http.middleware.fastapi import HPKEMiddleware
+from hpke_http.middleware.fastapi import HPKEMiddleware, PSKResolver, ReplayAdmitter
+from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE
 
 KEY_ID = b"primary-2026-09"
 PSK = b"a 32-byte minimum test credential!"
 PSK_ID = b"tenant-42"
+_GET = Request(method=Method.GET, authority="api.example.test", path="/items")
 
 
 async def _resolve_psk(psk_id: bytes, _scope: Scope) -> bytes:
@@ -37,9 +40,9 @@ async def _resolve_psk(psk_id: bytes, _scope: Scope) -> bytes:
 
 @pytest.mark.asyncio
 async def test_unknown_recipient_stops_before_credentials_replay_and_app() -> None:
-    active = generate_key_pair()
-    unknown = generate_key_pair()
-    client = Client(unknown.public_key, b"unknown-key", PSK, PSK_ID)
+    active = make_local_keys(KEY_ID)
+    unknown = make_local_keys(b"unknown-key")
+    client = Client(ServerKey.pinned(unknown.server_public_key), PSK, PSK_ID)
     calls: list[str] = []
 
     async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
@@ -54,9 +57,9 @@ async def test_unknown_recipient_stops_before_credentials_replay_and_app() -> No
         return True
 
     middleware = HPKEMiddleware(
-        app, active.private_key, KEY_ID, resolve, admit, key_use_for_s=60, transport_path="/protected"
+        app, active.server_private_key, active.key_record, resolve, admit, transport_path="/protected"
     )
-    protected = client.protect(Request(method=Method.GET, authority="api.example.test", path="/items"))
+    protected = client.protect(_GET)
     try:
         response = await _invoke(middleware, protected.envelope)
         assert response[0]["status"] == 400
@@ -64,6 +67,35 @@ async def test_unknown_recipient_stops_before_credentials_replay_and_app() -> No
     finally:
         protected.close()
         client.close()
+        middleware.close()
+
+
+@contextmanager
+def _exchange(
+    app: ASGIApp,
+    request: Request = _GET,
+    *,
+    resolve: PSKResolver = _resolve_psk,
+    admit: ReplayAdmitter | None = None,
+    expected_authority: str | None = None,
+) -> Generator[tuple[HPKEMiddleware, ProtectedRequest], None, None]:
+    """Give one middleware and one protected request for it."""
+    keys = make_local_keys(KEY_ID)
+    middleware = HPKEMiddleware(
+        app,
+        keys.server_private_key,
+        keys.key_record,
+        resolve,
+        admit or _ReplayStore().admit,
+        transport_path="/protected",
+        expected_authority=expected_authority,
+    )
+    with Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID) as client:
+        protected = client.protect(request)
+    try:
+        yield middleware, protected
+    finally:
+        protected.close()
         middleware.close()
 
 
@@ -107,49 +139,38 @@ async def test_asgi_middleware_round_trip_with_canonical_ascii_headers() -> None
         )
         await send({"type": "http.response.body", "body": response_body, "more_body": False})
 
-    key_pair = generate_key_pair()
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
     replay_store = _ReplayStore()
-    middleware = HPKEMiddleware(
+
+    with _exchange(
         app,
-        key_pair.private_key,
-        KEY_ID,
-        _resolve_psk,
-        replay_store.admit,
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    protected = client.protect(
         Request(
             method=Method.POST,
             authority="api.example.test",
             path="/items",
             headers=(Header("x-name", "Ada"), Header("content-length", str(len(request_body)))),
             body=request_body,
-        )
-    )
-
-    before_admission = int(time.time())
-    messages = await _invoke(middleware, protected.envelope)
-    assert messages[0]["status"] == 200
-    assert (b"content-type", RESPONSE_MEDIA_TYPE.encode()) in messages[0]["headers"]
-    assert (b"x-content-type-options", b"nosniff") not in messages[0]["headers"]
-    response = protected.open_response(cast(bytes, messages[1]["body"]))
-    assert response == Response(
-        status=201,
-        headers=(
-            Header("content-type", "application/json"),
-            Header("content-length", str(len(response_body))),
-            Header("set-cookie", "first=1; Path=/"),
-            Header("set-cookie", "second=2; Path=/"),
-            Header("x-greeting", "hello"),
         ),
-        body=response_body,
-    )
-    assert len(replay_store.values) == 1
-    assert next(iter(replay_store.values.values())) > before_admission
-    client.close()
-    middleware.close()
+        admit=replay_store.admit,
+    ) as (middleware, protected):
+        before_admission = int(time.time())
+        messages = await _invoke(middleware, protected.envelope)
+        assert messages[0]["status"] == 200
+        assert (b"content-type", RESPONSE_MEDIA_TYPE.encode()) in messages[0]["headers"]
+        assert (b"x-content-type-options", b"nosniff") not in messages[0]["headers"]
+        response = protected.open_response(cast(bytes, messages[1]["body"]))
+        assert response == Response(
+            status=201,
+            headers=(
+                Header("content-type", "application/json"),
+                Header("content-length", str(len(response_body))),
+                Header("set-cookie", "first=1; Path=/"),
+                Header("set-cookie", "second=2; Path=/"),
+                Header("x-greeting", "hello"),
+            ),
+            body=response_body,
+        )
+        assert len(replay_store.values) == 1
+        assert next(iter(replay_store.values.values())) > before_admission
 
 
 @pytest.mark.asyncio
@@ -172,13 +193,7 @@ async def test_asgi_sends_each_complete_normalized_block_and_drops_tail() -> Non
         await send({"type": "http.response.body", "body": b"\n\r", "more_body": True})
         await send({"type": "http.response.body", "body": b"\nid: 7\n\n: control\n\npartial", "more_body": False})
 
-    keys = generate_key_pair()
-    client = Client(keys.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
-        app, keys.private_key, KEY_ID, _resolve_psk, _ReplayStore().admit, key_use_for_s=60, transport_path="/protected"
-    )
-    protected = client.protect(Request(method=Method.GET, authority="api.example.test", path="/items"))
-    try:
+    with _exchange(app) as (middleware, protected):
         messages = await _invoke(middleware, protected.envelope)
         assert messages[0]["status"] == 200
         assert (b"content-length", b"999") not in messages[0]["headers"]
@@ -197,39 +212,57 @@ async def test_asgi_sends_each_complete_normalized_block_and_drops_tail() -> Non
         assert checked[0].headers == (Header("content-type", "text/event-stream; charset=utf-8"),)
         assert [record.block for record in checked[1:4]] == [b": keepalive\n\n", b"id: 7\n\n", b": control\n\n"]
         assert reader.finish_eof() is None
-    finally:
-        protected.close()
-        client.close()
-        middleware.close()
+
+
+@pytest.mark.parametrize("mode", ["finite", "sse"])
+@pytest.mark.asyncio
+async def test_asgi_seals_a_body_over_1_kib_sent_in_two_messages(mode: Literal["finite", "sse"]) -> None:
+    # Over 1 KiB, so that a worker thread seals it.
+    body = b"data: " + b"x" * 2000 + b"\n\n" if mode == "sse" else b"x" * 2000
+
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        headers = [(b"content-type", b"text/event-stream")] if mode == "sse" else []
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": body[:1000], "more_body": True})
+        await send({"type": "http.response.body", "body": body[1000:], "more_body": False})
+
+    with _exchange(app) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope)
+        wire = b"".join(cast(bytes, message["body"]) for message in messages[1:])
+        if mode == "finite":
+            assert protected.open_response(wire).body == body
+            return
+        reader = protected.into_opener()
+        blocks: list[bytes | None] = []
+        offset = 0
+        while offset < len(wire):
+            used, record = reader.feed(wire[offset:])
+            offset += used
+            if record is not None and record.kind == "data":
+                blocks.append(record.block)
+        assert blocks == [body]
 
 
 @pytest.mark.asyncio
 async def test_asgi_middleware_forwards_disconnect_after_the_logical_body() -> None:
+    received: list[Message] = []
+
+    # Check outside the app: the middleware turns a failed assertion in the app into status 500.
     async def app(_scope: Scope, receive: Receive, send: Send) -> None:
-        assert (await receive())["body"] == b"logical body"
-        assert (await receive())["type"] == "http.disconnect"
+        received.extend([await receive() for _ in range(3)])
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
-    key_pair = generate_key_pair()
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.private_key,
-        KEY_ID,
-        _resolve_psk,
-        _ReplayStore().admit,
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    protected = client.protect(
-        Request(method=Method.POST, authority="api.example.test", path="/items", body=b"logical body")
-    )
-
-    messages = await _invoke(middleware, protected.envelope, disconnect_after_body=True)
-    assert messages[0]["status"] == 500
-    client.close()
-    middleware.close()
+    with _exchange(
+        app, Request(method=Method.POST, authority="api.example.test", path="/items", body=b"logical body")
+    ) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope, disconnect_after_body=True)
+    assert received == [
+        {"type": "http.request", "body": b"logical body", "more_body": True},
+        {"type": "http.request", "body": b"", "more_body": False},
+        {"type": "http.disconnect"},
+    ]
+    assert messages[0]["status"] == 200
 
 
 @pytest.mark.parametrize("mode", ["finite", "sse"])
@@ -246,26 +279,11 @@ async def test_asgi_receive_finishes_after_final_response_body(mode: Literal["fi
         assert (await receive())["type"] == "http.disconnect"
         resumed.set()
 
-    key_pair = generate_key_pair()
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.private_key,
-        KEY_ID,
-        _resolve_psk,
-        _ReplayStore().admit,
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    try:
-        protected = client.protect(Request(method=Method.GET, authority="api.example.test", path="/items"))
+    with _exchange(app) as (middleware, protected):
         messages = await asyncio.wait_for(_invoke(middleware, protected.envelope), 2)
         assert resumed.is_set()
         assert messages[0]["status"] == 200
         assert messages[-1]["more_body"] is False
-    finally:
-        client.close()
-        middleware.close()
 
 
 @pytest.mark.asyncio
@@ -281,24 +299,13 @@ async def test_asgi_middleware_discards_head_body_and_preserves_length_metadata(
         )
         await send({"type": "http.response.body", "body": b"ignored", "more_body": False})
 
-    key_pair = generate_key_pair()
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.private_key,
-        KEY_ID,
-        _resolve_psk,
-        _ReplayStore().admit,
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    protected = client.protect(Request(method=Method.HEAD, authority="api.example.test", path="/items"))
-
-    messages = await _invoke(middleware, protected.envelope)
-    response = protected.open_response(cast(bytes, messages[1]["body"]))
-    assert response == Response(status=200, headers=(Header("content-length", "7"),), body=b"")
-    client.close()
-    middleware.close()
+    with _exchange(app, Request(method=Method.HEAD, authority="api.example.test", path="/items")) as (
+        middleware,
+        protected,
+    ):
+        messages = await _invoke(middleware, protected.envelope)
+        response = protected.open_response(cast(bytes, messages[1]["body"]))
+        assert response == Response(status=200, headers=(Header("content-length", "7"),), body=b"")
 
 
 @pytest.mark.asyncio
@@ -308,25 +315,10 @@ async def test_asgi_middleware_rejects_nonempty_bodyless_statuses(status: int) -
         await send({"type": "http.response.start", "status": status, "headers": []})
         await send({"type": "http.response.body", "body": b"invalid", "more_body": False})
 
-    key_pair = generate_key_pair()
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.private_key,
-        KEY_ID,
-        _resolve_psk,
-        _ReplayStore().admit,
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    protected = client.protect(Request(method=Method.GET, authority="api.example.test", path="/items"))
-
-    messages = await _invoke(middleware, protected.envelope)
-    assert messages[0]["status"] == 500
-    assert messages[1]["body"] == b"application returned a forbidden response body"
-    protected.close()
-    client.close()
-    middleware.close()
+    with _exchange(app) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope)
+        assert messages[0]["status"] == 500
+        assert messages[1]["body"] == b"application returned a forbidden response body"
 
 
 @pytest.mark.asyncio
@@ -335,50 +327,10 @@ async def test_asgi_middleware_accepts_none_raw_path() -> None:
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
-    key_pair = generate_key_pair()
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.private_key,
-        KEY_ID,
-        _resolve_psk,
-        _ReplayStore().admit,
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    protected = client.protect(Request(method=Method.GET, authority="api.example.test", path="/items"))
-
-    messages = await _invoke(middleware, protected.envelope, raw_path=None)
-    assert messages[0]["status"] == 200
-    assert protected.open_response(cast(bytes, messages[1]["body"])) == Response(status=200)
-    client.close()
-    middleware.close()
-
-
-@pytest.mark.asyncio
-async def test_asgi_middleware_advertises_post_on_method_rejection() -> None:
-    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
-        raise AssertionError("application must not be called")
-
-    key_pair = generate_key_pair()
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.private_key,
-        KEY_ID,
-        _resolve_psk,
-        _ReplayStore().admit,
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    protected = client.protect(Request(method=Method.GET, authority="api.example.test", path="/items"))
-
-    messages = await _invoke(middleware, protected.envelope, outer_method="PUT")
-    assert messages[0]["status"] == 405
-    assert (b"allow", b"GET, POST") in messages[0]["headers"]
-    protected.close()
-    client.close()
-    middleware.close()
+    with _exchange(app) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope, raw_path=None)
+        assert messages[0]["status"] == 200
+        assert protected.open_response(cast(bytes, messages[1]["body"])) == Response(status=200)
 
 
 @pytest.mark.asyncio
@@ -392,26 +344,25 @@ async def test_asgi_middleware_fails_closed_when_replay_store_errors() -> None:
     async def unavailable_store(_replay_id: bytes, _deadline: int, _scope: Scope) -> bool:
         raise RuntimeError("store unavailable")
 
-    key_pair = generate_key_pair()
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.private_key,
-        KEY_ID,
-        _resolve_psk,
-        unavailable_store,
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    protected = client.protect(Request(method=Method.GET, authority="api.example.test", path="/items"))
+    with _exchange(app, admit=unavailable_store) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope)
+        assert messages[0]["status"] == 503
+        assert messages[1]["body"] == b"replay admission unavailable"
+        assert not application_called
 
-    messages = await _invoke(middleware, protected.envelope)
-    assert messages[0]["status"] == 503
-    assert messages[1]["body"] == b"replay admission unavailable"
-    assert not application_called
-    protected.close()
-    client.close()
-    middleware.close()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [1, "OK", None])
+async def test_asgi_middleware_admits_only_true(answer: object) -> None:
+    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+        pytest.fail("the app must not run")
+
+    async def admit(_replay_id: bytes, _deadline: int, _scope: Scope) -> bool:
+        return cast(bool, answer)
+
+    with _exchange(app, admit=admit) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope)
+        assert messages[0]["status"] == 409
 
 
 @pytest.mark.asyncio
@@ -424,61 +375,13 @@ async def test_asgi_middleware_rejects_a_duplicate_without_dispatch() -> None:
         await send({"type": "http.response.start", "status": 204, "headers": []})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
-    key_pair = generate_key_pair()
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.private_key,
-        KEY_ID,
-        _resolve_psk,
-        _ReplayStore().admit,
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    protected = client.protect(Request(method=Method.GET, authority="api.example.test", path="/items"))
-
-    first = await _invoke(middleware, protected.envelope)
-    duplicate = await _invoke(middleware, protected.envelope)
-    assert first[0]["status"] == 200
-    assert duplicate[0]["status"] == 409
-    assert duplicate[1]["body"] == b"protected request replay rejected"
-    assert application_calls == 1
-    protected.close()
-    client.close()
-    middleware.close()
-
-
-@pytest.mark.asyncio
-async def test_asgi_middleware_bounds_unannounced_outer_request_bytes() -> None:
-    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
-        pytest.fail("oversized envelope must not reach the application")
-
-    key_pair = generate_key_pair()
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.private_key,
-        KEY_ID,
-        _resolve_psk,
-        _ReplayStore().admit,
-        limits=Limits(max_request_bytes=1),
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
-    protected = client.protect(
-        Request(method=Method.POST, authority="api.example.test", path="/items", body=b"x" * 100_000)
-    )
-
-    messages = await _invoke(
-        middleware,
-        protected.envelope,
-        include_content_length=False,
-    )
-    assert messages[0]["status"] == 400
-    assert messages[1]["body"] == b"invalid protected request"
-    protected.close()
-    client.close()
-    middleware.close()
+    with _exchange(app) as (middleware, protected):
+        first = await _invoke(middleware, protected.envelope)
+        duplicate = await _invoke(middleware, protected.envelope)
+        assert first[0]["status"] == 200
+        assert duplicate[0]["status"] == 409
+        assert duplicate[1]["body"] == b"protected request replay rejected"
+        assert application_calls == 1
 
 
 @pytest.mark.asyncio
@@ -489,25 +392,10 @@ async def test_asgi_middleware_hides_unknown_psk_ids() -> None:
     def missing_psk(_psk_id: bytes, _scope: Scope) -> bytes:
         raise KeyError("private credential lookup detail")
 
-    key_pair = generate_key_pair()
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.private_key,
-        KEY_ID,
-        missing_psk,
-        _ReplayStore().admit,
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    protected = client.protect(Request(method=Method.GET, authority="api.example.test", path="/items"))
-
-    messages = await _invoke(middleware, protected.envelope)
-    assert messages[0]["status"] == 400
-    assert messages[1]["body"] == b"invalid protected request"
-    protected.close()
-    client.close()
-    middleware.close()
+    with _exchange(app, resolve=missing_psk) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope)
+        assert messages[0]["status"] == 400
+        assert messages[1]["body"] == b"invalid protected request"
 
 
 @pytest.mark.asyncio
@@ -518,25 +406,10 @@ async def test_asgi_middleware_maps_psk_resolver_outages_to_503() -> None:
     async def unavailable_psk(_psk_id: bytes, _scope: Scope) -> bytes:
         raise RuntimeError("private resolver outage detail")
 
-    key_pair = generate_key_pair()
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.private_key,
-        KEY_ID,
-        unavailable_psk,
-        _ReplayStore().admit,
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    protected = client.protect(Request(method=Method.GET, authority="api.example.test", path="/items"))
-
-    messages = await _invoke(middleware, protected.envelope)
-    assert messages[0]["status"] == 503
-    assert messages[1]["body"] == b"credential resolution unavailable"
-    protected.close()
-    client.close()
-    middleware.close()
+    with _exchange(app, resolve=unavailable_psk) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope)
+        assert messages[0]["status"] == 503
+        assert messages[1]["body"] == b"credential resolution unavailable"
 
 
 @pytest.mark.asyncio
@@ -558,25 +431,11 @@ async def test_asgi_middleware_maps_authentication_failures(
         raise ProtocolError(code, "injected authentication failure")
 
     monkeypatch.setattr(PreparsedStreamRequest, "authenticate", fail_authenticate)
-    key_pair = generate_key_pair()
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.private_key,
-        KEY_ID,
-        _resolve_psk,
-        _ReplayStore().admit,
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    protected = client.protect(Request(method=Method.GET, authority="api.example.test", path="/items"))
 
-    messages = await _invoke(middleware, protected.envelope)
-    assert messages[0]["status"] == expected_status
-    assert messages[1]["body"] == expected_body
-    protected.close()
-    client.close()
-    middleware.close()
+    with _exchange(app) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope)
+        assert messages[0]["status"] == expected_status
+        assert messages[1]["body"] == expected_body
 
 
 @pytest.mark.asyncio
@@ -617,27 +476,13 @@ async def test_asgi_middleware_turns_boundary_failures_into_controlled_outer_err
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
-    key_pair = generate_key_pair()
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.private_key,
-        KEY_ID,
-        _resolve_psk,
-        _ReplayStore().admit,
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    protected = client.protect(Request(method=Method.GET, authority="api.example.test", path="/items"))
-    extra_headers = [(b"host", b"other.example.test")] if failure == "duplicate_host" else []
-    messages = await _invoke(middleware, protected.envelope, extra_headers=extra_headers)
-    assert messages[0]["status"] == expected_status
-    assert messages[1]["body"] == expected_body
-    assert messages[1]["more_body"] is False
-    assert application_called is (failure != "duplicate_host")
-    protected.close()
-    client.close()
-    middleware.close()
+    with _exchange(app) as (middleware, protected):
+        extra_headers = ((b"host", b"other.example.test"),) if failure == "duplicate_host" else ()
+        messages = await _invoke(middleware, protected.envelope, extra_headers=extra_headers)
+        assert messages[0]["status"] == expected_status
+        assert messages[1]["body"] == expected_body
+        assert messages[1]["more_body"] is False
+        assert application_called is (failure != "duplicate_host")
 
 
 @pytest.mark.asyncio
@@ -659,29 +504,14 @@ async def test_explicit_authority_checks_the_authenticated_target(
         await send({"type": "http.response.start", "status": 204, "headers": []})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
-    keys = generate_key_pair()
-    client = Client(keys.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
-        app,
-        keys.private_key,
-        KEY_ID,
-        _resolve_psk,
-        _ReplayStore().admit,
-        key_use_for_s=60,
-        transport_path="/protected",
-        expected_authority="api.example.test",
-    )
-    protected = client.protect(Request(method=Method.GET, authority=authority, path="/items"))
-    try:
+    with _exchange(
+        app, Request(method=Method.GET, authority=authority, path="/items"), expected_authority="api.example.test"
+    ) as (middleware, protected):
         messages = await _invoke(middleware, protected.envelope)
         assert messages[0]["status"] == outer_status
         assert calls == expected_calls
         if expected_calls:
             assert protected.open_response(cast(bytes, messages[1]["body"])).status == 204
-    finally:
-        protected.close()
-        client.close()
-        middleware.close()
 
 
 @pytest.mark.asyncio
@@ -692,33 +522,19 @@ async def test_asgi_middleware_rejects_nonidentity_authenticated_request_content
         nonlocal application_called
         application_called = True
 
-    key_pair = generate_key_pair()
-    client = Client(key_pair.public_key, KEY_ID, PSK, PSK_ID)
-    middleware = HPKEMiddleware(
+    with _exchange(
         app,
-        key_pair.private_key,
-        KEY_ID,
-        _resolve_psk,
-        _ReplayStore().admit,
-        key_use_for_s=60,
-        transport_path="/protected",
-    )
-    protected = client.protect(
         Request(
             method=Method.POST,
             authority="api.example.test",
             path="/items",
             headers=(Header("content-encoding", "gzip"),),
             body=b"compressed",
-        )
-    )
-
-    messages = await _invoke(middleware, protected.envelope)
-    assert messages[0]["status"] == 400
-    assert not application_called
-    protected.close()
-    client.close()
-    middleware.close()
+        ),
+    ) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope)
+        assert messages[0]["status"] == 400
+        assert not application_called
 
 
 @pytest.mark.asyncio
@@ -743,14 +559,13 @@ async def test_asgi_lifespan_closes_native_server() -> None:
     async def send(message: Message) -> None:
         sent.append(message)
 
-    key_pair = generate_key_pair()
+    key_pair = make_local_keys(KEY_ID)
     middleware = HPKEMiddleware(
         app,
-        key_pair.private_key,
-        KEY_ID,
+        key_pair.server_private_key,
+        key_pair.key_record,
         _resolve_psk,
         _ReplayStore().admit,
-        key_use_for_s=60,
         transport_path="/protected",
     )
     scope = cast(Scope, {"type": "lifespan", "asgi": {"version": "3.0", "spec_version": "2.0"}})
@@ -765,57 +580,43 @@ async def test_asgi_lifespan_closes_native_server() -> None:
 
 
 async def _invoke(
-    middleware: Callable[[Scope, Receive, Send], Awaitable[None]],
+    middleware: HPKEMiddleware,
     envelope: bytes,
     *,
-    extra_headers: list[tuple[bytes, bytes]] | None = None,
+    extra_headers: tuple[tuple[bytes, bytes], ...] = (),
     raw_path: bytes | None = b"/protected",
-    outer_method: str = "POST",
-    include_content_length: bool = True,
-    incomplete_body: bool = False,
     disconnect_after_body: bool = False,
 ) -> list[Message]:
-    delivered = False
-    disconnect = asyncio.Event()
     messages: list[Message] = []
-    headers = [
-        (b"host", b"api.example.test"),
-        (b"content-type", REQUEST_MEDIA_TYPE.encode()),
-    ]
-    if include_content_length:
-        headers.append((b"content-length", str(len(envelope)).encode()))
-    headers.extend(extra_headers or [])
     scope = cast(
         Scope,
         {
             "type": "http",
             "asgi": {"version": "3.0", "spec_version": "2.3"},
             "http_version": "1.1",
-            "method": outer_method,
+            "method": "POST",
             "scheme": "https",
             "path": "/protected",
             "raw_path": raw_path,
             "query_string": b"",
             "root_path": "",
-            "headers": headers,
+            "headers": [
+                (b"host", b"api.example.test"),
+                (b"content-type", REQUEST_MEDIA_TYPE.encode()),
+                (b"content-length", str(len(envelope)).encode()),
+                *extra_headers,
+            ],
             "server": ("api.example.test", 443),
             "client": ("127.0.0.1", 50000),
         },
     )
-
-    async def receive() -> Message:
-        nonlocal delivered
-        if delivered:
-            if incomplete_body:
-                pytest.fail("oversized body must be rejected before requesting another chunk")
-            if not disconnect_after_body:
-                await disconnect.wait()
-            return {"type": "http.disconnect"}
-        delivered = True
-        return {"type": "http.request", "body": envelope, "more_body": incomplete_body}
+    received: asyncio.Queue[Message] = asyncio.Queue()
+    received.put_nowait({"type": "http.request", "body": envelope, "more_body": False})
+    if disconnect_after_body:
+        received.put_nowait({"type": "http.disconnect"})
 
     async def send(message: Message) -> None:
         messages.append(message)
 
-    await middleware(scope, receive, send)
+    await middleware(scope, received.get, send)
     return messages

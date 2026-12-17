@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import ExitStack
+from functools import partial
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from typing import Any
 
@@ -15,14 +16,16 @@ from hpke_http.middleware._discovery import (
     PinnedKey,
     make_discovered_client,
     read_key_record,
+    reject_options,
     same_origin,
+    start_request,
     validate_client_configuration,
     validate_endpoint,
     validate_key_response,
     validate_target_origin,
+    validate_trusted_roots,
 )
-from hpke_http.middleware._native_async import run_native
-from hpke_http.middleware._records import CheckedStream, seal_request_chunk
+from hpke_http.middleware._records import CheckedStream, StreamContext, seal_request
 from hpke_http.middleware._shared_key import KeyLease, SharedKey
 from hpke_http.protocol import (
     Client,
@@ -31,8 +34,8 @@ from hpke_http.protocol import (
     ProtectedRequest,
     ProtocolError,
     RequestHead,
+    ServerKey,
     StateError,
-    StreamRequestSealer,
 )
 from hpke_http.transport import (
     REQUEST_MEDIA_TYPE,
@@ -44,6 +47,15 @@ from hpke_http.transport import (
 )
 
 _DEFAULT_LIMITS = Limits()
+_FORBIDDEN_OPTIONS = {
+    "auth",
+    "base_url",
+    "cookies",
+    "event_hooks",
+    "follow_redirects",
+    "proxy",
+    "transport_endpoint",
+}
 
 
 class _RejectAllCookiePolicy(DefaultCookiePolicy):
@@ -65,35 +77,32 @@ class _RequestOnlyTransport(httpx.AsyncBaseTransport):
 
 
 class DiscoveredEndpoint:
-    """Share one checked key and one HTTPX pool for one HTTPS endpoint.
+    """Share one checked server key and one HTTPX pool for one HTTPS endpoint.
 
-    Set TLS and pool options here. Use this source on one event loop. A
-    cancelled caller does not stop a key GET needed by other callers.
+    ``trusted_roots`` holds the root public keys of the service as PEM text.
+    The client uses only a server key that one of them signed.
+    ``get_timeout_s`` limits one key GET, in seconds. Set TLS and pool options
+    here. Use this source on one event loop. A cancelled caller does not stop a
+    key GET needed by other callers.
+
+    Raises:
+        TransportError: ``invalid_target`` for a wrong endpoint URL.
+        ProtocolError: ``invalid_configuration`` for a wrong or empty root list.
     """
 
     def __init__(
         self,
         endpoint: str,
         *,
+        trusted_roots: Sequence[str],
         get_timeout_s: float = 10.0,
         transport: httpx.AsyncBaseTransport | None = None,
         **transport_options: Any,
     ) -> None:
         endpoint = validate_endpoint(endpoint)
-        forbidden = {
-            "auth",
-            "cookies",
-            "event_hooks",
-            "follow_redirects",
-            "transport",
-            "base_url",
-            "headers",
-            "params",
-            "transport_endpoint",
-            "proxy",
-        }.intersection(transport_options)
-        if forbidden:
-            raise ValueError(f"outer transport cannot use request defaults: {', '.join(sorted(forbidden))}")
+        self._trusted_roots = validate_trusted_roots(trusted_roots)
+        forbidden = _FORBIDDEN_OPTIONS | {"headers", "params"}
+        reject_options(transport_options, forbidden, "outer transport cannot use request defaults")
         if transport_options.pop("trust_env", False) is not False:
             raise ValueError("outer transport cannot use ambient proxy credentials: trust_env")
         self._endpoint = httpx.URL(endpoint)
@@ -112,7 +121,7 @@ class DiscoveredEndpoint:
         """Return the full HTTPS endpoint bound to this source."""
         return str(self._endpoint)
 
-    async def _fetch_key(self) -> tuple[bytes, bytes, int]:
+    async def _fetch_key(self) -> ServerKey:
         request = httpx.Request(
             "GET",
             self._endpoint,
@@ -129,7 +138,7 @@ class DiscoveredEndpoint:
                 response.headers.get_list("content-type"),
                 response.headers.get_list("content-encoding"),
             )
-            return await read_key_record(_raw_chunks(response))
+            return await read_key_record(_raw_chunks(response), self._trusted_roots)
         except httpx.HTTPError as error:
             raise TransportError("discovery_network", "key GET failed") from error
         finally:
@@ -138,7 +147,7 @@ class DiscoveredEndpoint:
     async def get_key(self) -> KeyLease:
         """Get a lease and share a needed GET with other callers.
 
-        The lease has ``key_id``, ``public_key``, and ``valid()``.
+        The lease has ``server_key`` and ``valid()``.
         Its remaining life can end before the caller starts a POST.
         """
         return await self._key.get()
@@ -168,6 +177,8 @@ class HPKEAsyncClient:
     It also supplies the endpoint URL. Set TLS and pool options on that source.
     ``PinnedKey`` uses its fixed key and requires ``endpoint=``;
     ``transport``, TLS, and pool options then set the outer connection.
+    Request URLs must have the origin of the endpoint, or ``target_origin`` if
+    you set it.
     Default headers and params become logical request fields and target bytes.
     Logical headers are authenticated after transport fields are removed.
     Ambient auth, cookies, event hooks, redirects, and environment
@@ -200,20 +211,7 @@ class HPKEAsyncClient:
             endpoint = validate_endpoint(endpoint)
         target_key = validate_target_origin(target_origin, endpoint)
         validate_client_configuration(psk, psk_id, limits)
-        forbidden = {
-            "auth",
-            "cookies",
-            "event_hooks",
-            "follow_redirects",
-            "transport",
-            "base_url",
-            "transport_endpoint",
-            "proxy",
-        }.intersection(client_options)
-        if forbidden:
-            names = ", ".join(sorted(forbidden))
-            msg = f"outer transport cannot use ambient request state: {names}"
-            raise ValueError(msg)
+        reject_options(client_options, _FORBIDDEN_OPTIONS, "outer transport cannot use ambient request state")
         if client_options.pop("trust_env", False) is not False:
             raise ValueError("outer transport cannot use ambient proxy credentials: trust_env")
         if isinstance(key_source, DiscoveredEndpoint):
@@ -223,7 +221,7 @@ class HPKEAsyncClient:
 
         with ExitStack() as cleanup:
             client = (
-                Client(key_source.public_key, key_source.key_id, psk, psk_id, limits=limits)
+                Client(ServerKey.pinned(key_source.public_key), psk, psk_id, limits=limits)
                 if isinstance(key_source, PinnedKey)
                 else None
             )
@@ -270,9 +268,14 @@ class HPKEAsyncClient:
             self._client.close()
         await self._http.aclose()
 
-    def stream(self, method: str, url: str | httpx.URL, **request_options: Any) -> _StreamContext:
-        """Open a context-owned response after its START record passes."""
-        return _StreamContext(self, method, url, request_options)
+    def stream(self, method: str, url: str | httpx.URL, **request_options: Any) -> StreamContext[HPKEStreamResponse]:
+        """Open a reply with ``async with`` after its START record passes.
+
+        Without ``timeout=`` there is no read timeout. Read the body
+        once: use ``iter_sse()`` if ``mode`` is ``"sse"``, or ``read()`` if it
+        is ``"finite"``.
+        """
+        return StreamContext(partial(self._open_stream, method, url, request_options, live=True))
 
     async def request(
         self,
@@ -282,12 +285,17 @@ class HPKEAsyncClient:
     ) -> httpx.Response:
         """Protect one logical request and authenticate its complete response.
 
-        The method must be supported by ``hpke-http/3`` and the resolved target
-        must be absolute HTTPS without embedded credentials. The returned
-        ``httpx.Response`` is fully buffered and authenticated. ``TransportError``
-        reports target, network, outer-response, content-coding, and request-body
-        size errors. ``ProtocolError`` reports protected-message failures,
-        including response record limits.
+        The method must be supported by ``hpke-http/4``. The resolved target
+        must be absolute HTTPS on the target origin, without embedded
+        credentials. The returned ``httpx.Response`` is fully buffered and
+        authenticated. The app may have run the request even if this call fails.
+
+        Raises:
+            TransportError: For target, key GET, network, outer-response, and
+                content-coding errors.
+            ProtocolError: For protected-message failures. A request body or a
+                response over its limit gives ``limit_exceeded``.
+            StateError: If the client is closed or the reply is SSE.
         """
         stream = await self._open_stream(method, url, request_options, live=False)
         try:
@@ -303,7 +311,7 @@ class HPKEAsyncClient:
         finally:
             await stream.aclose()
 
-    async def _open_stream(  # noqa: PLR0912, PLR0915
+    async def _open_stream(  # noqa: PLR0912
         self,
         method: str,
         url: str | httpx.URL,
@@ -323,66 +331,18 @@ class HPKEAsyncClient:
             raise ProtocolError("unsupported_method", "request method is not supported by hpke-http") from error
         logical_headers = filter_request_headers(logical.headers.multi_items())
 
-        protected: ProtectedRequest | None = None
-        sealer: StreamRequestSealer | None = None
-        response_right: list[ProtectedRequest] = []
-        discovered: Client | None = None
+        head = RequestHead(
+            method=protocol_method,
+            authority=target.netloc.decode("ascii"),
+            path=target.raw_path.decode("ascii"),
+            headers=logical_headers,
+        )
+        client = self._client
         lease: KeyLease | None = None
-        try:
-            client = self._client
-            if client is None:
-                discovered, lease = await self._discover_client()
-                client = discovered
-            head = RequestHead(
-                method=protocol_method,
-                authority=target.netloc.decode("ascii"),
-                path=target.raw_path.decode("ascii"),
-                headers=logical_headers,
-            )
-
-            async def begin(selected: Client) -> tuple[StreamRequestSealer, bytes]:
-                try:
-                    return await run_native(selected.begin_stream, head)
-                except ProtocolError as error:
-                    if discovered is not None and error.code in {"invalid_configuration", "crypto_failure"}:
-                        raise TransportError(
-                            "discovery_response", "key endpoint returned an unusable public key"
-                        ) from error
-                    raise
-
-            sealer, first = await begin(client)
-            if lease is not None and not lease.valid():
-                sealer.close()
-                if discovered is not None:
-                    discovered.close()
-                discovered, lease = await self._discover_client()
-                sealer, first = await begin(discovered)
-            writer = sealer
-            source = logical.stream
-
-            async def encoded_request() -> AsyncIterator[bytes]:
-                try:
-                    if lease is not None and not lease.valid():
-                        raise TransportError("discovery_expired", "key lifetime ended before protected POST")
-                    yield first
-                    async for chunk in _request_chunks(source):
-                        async for frame in seal_request_chunk(writer, chunk):
-                            yield frame
-                    end, right = await run_native(writer.finish)
-                    response_right.append(right)
-                    yield end
-                finally:
-                    writer.close()
-
-            outer_content: AsyncIterator[bytes] = encoded_request()
-        except BaseException:
-            await _close_request_stream(logical.stream)
-            if sealer is not None:
-                sealer.close()
-            raise
-        finally:
-            if discovered is not None:
-                discovered.close()
+        if client is None:
+            client, lease = await self._discover_client()
+        sealer, first, lease = await start_request(client, lease, self._discover_client, head)
+        response_right: list[ProtectedRequest] = []
         try:
             if self._closed:
                 raise StateError("client is closed")
@@ -395,7 +355,7 @@ class HPKEAsyncClient:
                     "cache-control": "no-store",
                     "content-type": REQUEST_MEDIA_TYPE,
                 },
-                content=outer_content,
+                content=seal_request(sealer, first, _request_chunks(logical.stream), lease, response_right),
             )
             timeout = dict(logical.extensions.get("timeout", self._http.timeout.as_dict()))
             if live and "timeout" not in request_options:
@@ -410,8 +370,7 @@ class HPKEAsyncClient:
                 _check_outer(response)
                 if not response_right:
                     raise TransportError("network_error", "request ended before its protected END")
-                protected = response_right.pop()
-                driver = CheckedStream(protected.into_opener(), _raw_chunks(response), response.aclose)
+                driver = CheckedStream(response_right[0].into_opener(), _raw_chunks(response), response.aclose)
                 await driver.start()
                 headers = filter_response_headers((field.name, field.value) for field in driver.headers)
                 handle = HPKEStreamResponse(
@@ -431,18 +390,15 @@ class HPKEAsyncClient:
                 raise
         finally:
             sealer.close()
-            if protected is not None:
-                protected.close()
             for right in response_right:
                 right.close()
-            await _close_request_stream(logical.stream)
 
     async def _discover_client(self) -> tuple[Client, KeyLease]:
         source = self._source
         if source is None:
             raise StateError("client has no discovered endpoint")
         lease = await source.get_key()
-        client = make_discovered_client(lease.public_key, lease.key_id, self._psk, self._psk_id, self._limits)
+        client = make_discovered_client(lease.server_key, self._psk, self._psk_id, self._limits)
         return client, lease
 
     async def get(self, url: str | httpx.URL, **options: Any) -> httpx.Response:
@@ -475,7 +431,11 @@ class HPKEAsyncClient:
 
 
 class HPKEStreamResponse:
-    """Checked response head plus one context-owned body reader."""
+    """Checked response head plus one context-owned body reader.
+
+    ``mode`` is ``"sse"`` or ``"finite"``. The wrong reader or a second reader
+    raises ``StateError``.
+    """
 
     def __init__(
         self,
@@ -511,23 +471,6 @@ class HPKEStreamResponse:
         await self._driver.aclose()
 
 
-class _StreamContext:
-    def __init__(self, client: HPKEAsyncClient, method: str, url: str | httpx.URL, options: dict[str, Any]) -> None:
-        self._client = client
-        self._method = method
-        self._url = url
-        self._options = options
-        self._handle: HPKEStreamResponse | None = None
-
-    async def __aenter__(self) -> HPKEStreamResponse:
-        self._handle = await self._client._open_stream(self._method, self._url, self._options, live=True)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-        return self._handle
-
-    async def __aexit__(self, *_exc_info: object) -> None:
-        if self._handle is not None:
-            await self._handle.aclose()
-
-
 def _check_outer(response: httpx.Response) -> None:
     validate_outer_response(
         response.status_code,
@@ -537,6 +480,7 @@ def _check_outer(response: httpx.Response) -> None:
 
 
 async def _raw_chunks(response: httpx.Response) -> AsyncIterator[bytes]:
+    # A custom transport can return a reply that is already read.
     if response.is_stream_consumed:
         yield response.content
     else:
@@ -544,20 +488,13 @@ async def _raw_chunks(response: httpx.Response) -> AsyncIterator[bytes]:
             yield chunk
 
 
-async def _request_chunks(source: httpx.SyncByteStream | httpx.AsyncByteStream) -> AsyncIterator[bytes]:
+async def _request_chunks(source: httpx.SyncByteStream | httpx.AsyncByteStream) -> AsyncGenerator[bytes, None]:
     if isinstance(source, httpx.AsyncByteStream):
         async for chunk in source:
             yield chunk
     else:
         for chunk in source:
             yield chunk
-
-
-async def _close_request_stream(source: httpx.SyncByteStream | httpx.AsyncByteStream) -> None:
-    if isinstance(source, httpx.AsyncByteStream):
-        await source.aclose()
-    else:
-        source.close()
 
 
 def _https_url(value: httpx.URL) -> httpx.URL:

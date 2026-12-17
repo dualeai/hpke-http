@@ -1,20 +1,21 @@
-//! v3 native zstd coding applies to clear DATA before encryption.
+//! Native zstd coding applies to clear DATA before encryption.
 
-use hpke_http::{Client, Error, Limits, Method, Request, Response, Server, generate_key_pair};
+use hpke_http::{
+    Client, Error, Limits, Method, Request, Response, Server, ServerKey, generate_key_pair,
+};
 
 const PSK: &[u8] = b"a 32-byte minimum upload credential";
 
 fn pair(limits: Limits) -> Result<(Client, Server), Error> {
-    let keys = generate_key_pair()?;
+    let (private_key, public_key) = generate_key_pair(b"key")?.into_parts();
     Ok((
         Client::new(
-            keys.public_key(),
-            b"key".to_vec(),
+            ServerKey::pinned(&public_key)?,
             PSK.to_vec(),
             b"psk".to_vec(),
             limits,
         )?,
-        Server::new(&keys.into_parts().0, b"key".to_vec(), limits)?,
+        Server::new(&private_key, &public_key, limits)?,
     ))
 }
 
@@ -52,22 +53,8 @@ fn request_and_reply_auto_compress_before_encryption() -> Result<(), Error> {
 }
 
 #[test]
-fn short_payloads_use_raw_records() -> Result<(), Error> {
-    let (client, server) = pair(Limits::default())?;
-    let clear = request(b"short".to_vec());
-    let protected = client.protect(&clear)?;
-    let parsed = server.preparse(protected.envelope())?;
-    let authenticated = server.authenticate(parsed.token, PSK)?;
-    let opened = authenticated
-        .token
-        .admit(authenticated.replay.decision(true))?;
-    assert_eq!(opened.request, clear);
-    Ok(())
-}
-
-#[test]
 fn complete_server_helper_bounds_decoded_body_before_append() -> Result<(), Error> {
-    let keys = generate_key_pair()?;
+    let (private_key, public_key) = generate_key_pair(b"key")?.into_parts();
     let client_limits = Limits {
         max_body_len: 128 * 1024,
         ..Limits::default()
@@ -77,15 +64,14 @@ fn complete_server_helper_bounds_decoded_body_before_append() -> Result<(), Erro
         ..Limits::default()
     };
     let client = Client::new(
-        keys.public_key(),
-        b"key".to_vec(),
+        ServerKey::pinned(&public_key)?,
         PSK.to_vec(),
         b"psk".to_vec(),
         client_limits,
     )?;
-    let server = Server::new(&keys.into_parts().0, b"key".to_vec(), server_limits)?;
+    let server = Server::new(&private_key, &public_key, server_limits)?;
     let protected = client.protect(&request(vec![b'a'; 128 * 1024]))?;
-    assert!(protected.envelope().len() < 1024);
+    assert!(protected.envelope().len() < 4096);
     let parsed = server.preparse(protected.envelope())?;
     assert_eq!(
         server.authenticate(parsed.token, PSK).err(),

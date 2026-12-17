@@ -2,8 +2,10 @@
 
 use hpke_http::{
     Client, Error, HeaderField, Limits, Method, Request, RequestHead, Response, ResponseRecord,
-    Server, generate_key_pair,
+    Server, ServerKey, generate_key_pair,
 };
+
+const PSK: &[u8] = b"a 32-byte minimum benchmark credential";
 
 fn main() {
     divan::main();
@@ -24,6 +26,29 @@ fn transaction(
         .admit(authenticated.replay.decision(true))?;
     let protected_response = opened.response.protect_finite(response)?;
     Ok(response_token.open_finite(&protected_response)?.body.len())
+}
+
+fn engines() -> Result<(Client, Server), Error> {
+    let (private_key, public_key) = generate_key_pair(b"benchmark-key")?.into_parts();
+    Ok((
+        Client::new(
+            ServerKey::pinned(&public_key)?,
+            PSK.to_vec(),
+            b"benchmark-tenant".to_vec(),
+            Limits::default(),
+        )?,
+        Server::new(&private_key, &public_key, Limits::default())?,
+    ))
+}
+
+fn engines_or_exit() -> (Client, Server) {
+    match engines() {
+        Ok(engines) => engines,
+        Err(error) => {
+            eprintln!("benchmark setup failed: {error}");
+            std::process::exit(1);
+        }
+    }
 }
 
 #[divan::bench(args = [0, 1024, 1024 * 1024, 8 * 1024 * 1024])]
@@ -49,36 +74,7 @@ fn varied_bytes(size: usize) -> Vec<u8> {
 }
 
 fn bench_roundtrip(bencher: divan::Bencher, size: usize, random: bool) {
-    let keys = match generate_key_pair() {
-        Ok(keys) => keys,
-        Err(error) => {
-            eprintln!("benchmark setup failed: {error}");
-            std::process::exit(1);
-        }
-    };
-    let (private_key, public_key) = keys.into_parts();
-    let key_id = b"benchmark-key".to_vec();
-    let psk = b"a 32-byte minimum benchmark credential".to_vec();
-    let client = match Client::new(
-        &public_key,
-        key_id.clone(),
-        psk.clone(),
-        b"benchmark-tenant".to_vec(),
-        Limits::default(),
-    ) {
-        Ok(client) => client,
-        Err(error) => {
-            eprintln!("benchmark setup failed: {error}");
-            std::process::exit(1);
-        }
-    };
-    let server = match Server::new(&private_key, key_id, Limits::default()) {
-        Ok(server) => server,
-        Err(error) => {
-            eprintln!("benchmark setup failed: {error}");
-            std::process::exit(1);
-        }
-    };
+    let (client, server) = engines_or_exit();
     let request = Request {
         method: Method::Post,
         authority: b"api.example.test".to_vec(),
@@ -101,33 +97,14 @@ fn bench_roundtrip(bencher: divan::Bencher, size: usize, random: bool) {
     };
 
     bencher.bench(|| {
-        let result = divan::black_box(transaction(&client, &server, &request, &response, &psk));
+        let result = divan::black_box(transaction(&client, &server, &request, &response, PSK));
         assert_eq!(result, Ok(size));
     });
 }
 
 #[divan::bench(args = [false, true])]
 fn upload_stream_1_mib(bencher: divan::Bencher, random: bool) {
-    let keys = match generate_key_pair() {
-        Ok(keys) => keys,
-        Err(error) => {
-            eprintln!("benchmark setup failed: {error}");
-            std::process::exit(1);
-        }
-    };
-    let client = match Client::new(
-        keys.public_key(),
-        b"benchmark-key".to_vec(),
-        b"a 32-byte minimum benchmark credential".to_vec(),
-        b"benchmark-tenant".to_vec(),
-        Limits::default(),
-    ) {
-        Ok(client) => client,
-        Err(error) => {
-            eprintln!("benchmark setup failed: {error}");
-            std::process::exit(1);
-        }
-    };
+    let (client, _) = engines_or_exit();
     let head = RequestHead {
         method: Method::Post,
         authority: b"api.example.test".to_vec(),
@@ -209,36 +186,7 @@ fn sse_one_large_block(bencher: divan::Bencher) {
 }
 
 fn bench_sse(bencher: divan::Bencher, payload_len: usize, count: usize) {
-    let keys = match generate_key_pair() {
-        Ok(keys) => keys,
-        Err(error) => {
-            eprintln!("benchmark setup failed: {error}");
-            std::process::exit(1);
-        }
-    };
-    let (private_key, public_key) = keys.into_parts();
-    let key_id = b"benchmark-key".to_vec();
-    let psk = b"a 32-byte minimum benchmark credential".to_vec();
-    let client = match Client::new(
-        &public_key,
-        key_id.clone(),
-        psk.clone(),
-        b"benchmark-tenant".to_vec(),
-        Limits::default(),
-    ) {
-        Ok(client) => client,
-        Err(error) => {
-            eprintln!("benchmark setup failed: {error}");
-            std::process::exit(1);
-        }
-    };
-    let server = match Server::new(&private_key, key_id, Limits::default()) {
-        Ok(server) => server,
-        Err(error) => {
-            eprintln!("benchmark setup failed: {error}");
-            std::process::exit(1);
-        }
-    };
+    let (client, server) = engines_or_exit();
     let request = Request {
         method: Method::Get,
         authority: b"api.example.test".to_vec(),
@@ -252,7 +200,7 @@ fn bench_sse(bencher: divan::Bencher, payload_len: usize, count: usize) {
     block.extend_from_slice(b"\n\n");
     bencher.bench(|| {
         let result = divan::black_box(sse_transaction(
-            &client, &server, &request, &block, count, &psk,
+            &client, &server, &request, &block, count, PSK,
         ));
         assert_eq!(result, Ok(block.len() * count));
     });

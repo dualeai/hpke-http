@@ -7,7 +7,8 @@ from typing import Any
 
 import pytest
 
-from hpke_http import Client, Header, Method, Request, RequestHead, Response, Server, SseSplitter, generate_key_pair
+from hpke_http import Client, Header, Method, Request, RequestHead, Response, Server, ServerKey, SseSplitter
+from hpke_http.testing import make_local_keys
 
 pytestmark = pytest.mark.benchmark
 
@@ -25,11 +26,10 @@ pytestmark = pytest.mark.benchmark
     ids=["empty", "1KiB", "1MiB", "8MiB", "1MiB-random", "8MiB-random"],
 )
 def test_roundtrip(benchmark: Any, size: int, data_kind: str) -> None:
-    keys = generate_key_pair()
-    key_id = b"benchmark-key"
+    keys = make_local_keys(b"benchmark-key")
     psk = b"a 32-byte minimum benchmark credential"
-    client = Client(keys.public_key, key_id, psk, b"benchmark-tenant")
-    server = Server(keys.private_key, key_id)
+    client = Client(ServerKey.pinned(keys.server_public_key), psk, b"benchmark-tenant")
+    server = Server(keys.server_private_key, keys.key_record)
     request = Request(
         method=Method.POST,
         authority="api.example.test",
@@ -55,8 +55,10 @@ def test_roundtrip(benchmark: Any, size: int, data_kind: str) -> None:
 
 @pytest.mark.parametrize("data_kind", ["repeated", "random"])
 def test_upload_stream_1_mib(benchmark: Any, data_kind: str) -> None:
-    keys = generate_key_pair()
-    client = Client(keys.public_key, b"benchmark-key", b"a 32-byte minimum benchmark credential", b"benchmark-tenant")
+    keys = make_local_keys(b"benchmark-key")
+    client = Client(
+        ServerKey.pinned(keys.server_public_key), b"a 32-byte minimum benchmark credential", b"benchmark-tenant"
+    )
     head = RequestHead(method=Method.POST, authority="api.example.test", path="/upload")
     body = os.urandom(1024 * 1024) if data_kind == "random" else b"B" * (1024 * 1024)
 
@@ -100,11 +102,10 @@ def test_sse_joined_split(benchmark: Any) -> None:
 
 
 def test_sse_100_small_blocks(benchmark: Any) -> None:
-    keys = generate_key_pair()
-    key_id = b"benchmark-key"
+    keys = make_local_keys(b"benchmark-key")
     psk = b"a 32-byte minimum benchmark credential"
-    client = Client(keys.public_key, key_id, psk, b"benchmark-tenant")
-    server = Server(keys.private_key, key_id)
+    client = Client(ServerKey.pinned(keys.server_public_key), psk, b"benchmark-tenant")
+    server = Server(keys.server_private_key, keys.key_record)
     request = Request(method=Method.GET, authority="api.example.test", path="/events")
     headers = (Header("content-type", "text/event-stream"),)
     block = b"data:x\n\n"

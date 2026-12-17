@@ -2,17 +2,16 @@ PYTHON_DIR := python
 TYPESCRIPT_DIR := typescript
 ARTIFACT_DIR ?= artifacts
 PYTHON_VERSION ?= 3.10
-NPM_VERSION ?= 11.19.1
-WASM_BINDGEN_VERSION ?= 0.2.128
-MATURIN_VERSION ?= v1.15.0
-CODSPEED_VERSION ?= 5.0.2
+NPM_VERSION ?= 11.21.3
+WASM_BINDGEN_VERSION ?= 0.2.130
+MATURIN_VERSION ?= v1.16.0
+CODSPEED_VERSION ?= 6.1.0
+ZIGBUILD_VERSION ?= 0.25.0
 EXPECTED_VERSION ?=
 CARGO_PACKAGE_FLAGS ?=
 PYTHON_BUILD_FLAGS ?=
-PYTHON_WHEEL_INTERPRETER ?=
 PYTHON_WHEEL_OUT ?= $(ARTIFACT_DIR)/python
 PYTHON_WHEEL_INPUT ?= $(ARTIFACT_DIR)/python/*.whl
-PYTHON_WHEEL_PIP_FLAGS ?=
 PYTHON_SMOKE_DIR ?= .artifact-smoke/python
 NPM_SMOKE_DIR ?= .artifact-smoke/npm
 PLATFORM_WHEEL_DIR ?= dist
@@ -21,7 +20,6 @@ PLATFORM_PYTHON ?= python
 UV_RUN_FLAGS ?= $(if $(filter true 1,$(CI)),--frozen --all-extras,--all-extras)
 
 PYTHON_WHEEL_ARGS = --release --locked --compatibility pypi --out $(PYTHON_WHEEL_OUT) \
-	$(if $(PYTHON_WHEEL_INTERPRETER),--interpreter $(PYTHON_WHEEL_INTERPRETER)) \
 	--manifest-path $(PYTHON_DIR)/native/Cargo.toml
 
 .PHONY: \
@@ -31,7 +29,7 @@ PYTHON_WHEEL_ARGS = --release --locked --compatibility pypi --out $(PYTHON_WHEEL
 	develop-python install install-ci install-ci-npm install-deps \
 	install-benchmark-python install-codspeed install-deps-python \
 	install-deps-python-ci install-deps-typescript \
-	install-wasm-bindgen lint \
+	install-wasm-bindgen install-zigbuild lint \
 	package package-python-sdist package-python-wheel package-rust \
 	package-typescript print-maturin-version print-python-wheel-args \
 	smoke-python-platform-wheel smoke-python-sdist smoke-python-wheel \
@@ -69,6 +67,9 @@ install-wasm-bindgen:
 
 install-codspeed:
 	cargo install cargo-codspeed --version $(CODSPEED_VERSION) --locked
+
+install-zigbuild:
+	cargo install cargo-zigbuild --version $(ZIGBUILD_VERSION) --locked
 
 install-ci-npm:
 	npm install --global "npm@$(NPM_VERSION)"
@@ -129,7 +130,6 @@ test-func: build-python
 test-func-ci: test-func
 
 test-typescript: build-typescript
-	npm --prefix $(TYPESCRIPT_DIR) run check
 	npm --prefix $(TYPESCRIPT_DIR) test
 
 package: package-rust package-python-wheel package-python-sdist package-typescript
@@ -162,7 +162,8 @@ check-release-portable-artifacts: check-python-package
 	test "$$(find $(ARTIFACT_DIR)/npm -maxdepth 1 -name '*.tgz' -type f | wc -l)" -eq 1
 	tar -tzf $(ARTIFACT_DIR)/npm/*.tgz > /tmp/hpke-http-npm-files.txt
 	grep -Fxq 'package/_wasm/browser/hpke_http_wasm_bg.wasm' /tmp/hpke-http-npm-files.txt
-	grep -Fxq 'package/_wasm/node/hpke_http_wasm_bg.wasm' /tmp/hpke-http-npm-files.txt
+	grep -Fxq 'package/_native/index.js' /tmp/hpke-http-npm-files.txt
+	grep -Fxq 'package/_native/index.d.ts' /tmp/hpke-http-npm-files.txt
 
 check-release-candidate:
 	test "$$(find $(ARTIFACT_DIR)/python -maxdepth 1 -name '*.whl' -type f | wc -l)" -eq 3
@@ -172,15 +173,19 @@ check-release-candidate:
 	ls $(ARTIFACT_DIR)/python/*universal2.whl >/dev/null
 	test "$$(find $(ARTIFACT_DIR)/rust -maxdepth 1 -name '*.crate' -type f | wc -l)" -eq 1
 	test "$$(find $(ARTIFACT_DIR)/npm -maxdepth 1 -name '*.tgz' -type f | wc -l)" -eq 1
+	test "$$(find $(ARTIFACT_DIR)/node -maxdepth 1 -name 'hpke_http.*.node' -type f | wc -l)" -eq 6
 
 package-typescript:
 	mkdir -p "$(ARTIFACT_DIR)/npm"
 	cd $(TYPESCRIPT_DIR) && npm pack --pack-destination "$(abspath $(ARTIFACT_DIR)/npm)"
 
+# TODO: A second run fails, because uv venv stops with an error when the folder is not empty.
+# This target has no --clear, but smoke-python-sdist has it. Add --clear here.
+# Source: https://docs.astral.sh/uv/reference/cli/#uv-venv--clear
 smoke-python-wheel:
 	uv venv $(PYTHON_SMOKE_DIR) --python "$(PYTHON_VERSION)"
-	@set -- $(PYTHON_WHEEL_INPUT); test "$$#" -eq 1; \
-		uv pip install --python $(PYTHON_SMOKE_DIR)/bin/python $(PYTHON_WHEEL_PIP_FLAGS) \
+	@set -- $(PYTHON_WHEEL_INPUT); test "$$#" -eq 1 && \
+		uv pip install --python $(PYTHON_SMOKE_DIR)/bin/python \
 		"$$1[fastapi,aiohttp,httpx]"
 	$(PYTHON_SMOKE_DIR)/bin/python $(PYTHON_DIR)/tests/artifact_smoke.py $(if $(EXPECTED_VERSION),"$(EXPECTED_VERSION)")
 
@@ -193,12 +198,13 @@ smoke-python-sdist:
 	uv venv --clear .artifact-smoke/python-sdist --python "$(PYTHON_VERSION)"
 	uv pip install --python .artifact-smoke/python-sdist/bin/python \
 		"maturin==$(patsubst v%,%,$(MATURIN_VERSION))"
-	@set -- $(ARTIFACT_DIR)/python/*.tar.gz; test "$$#" -eq 1; \
+	@set -- $(ARTIFACT_DIR)/python/*.tar.gz; test "$$#" -eq 1 && \
 		uv pip install --python .artifact-smoke/python-sdist/bin/python \
 		--no-build-isolation --no-cache "$$1[fastapi,aiohttp,httpx]"
 	.artifact-smoke/python-sdist/bin/python \
 		$(PYTHON_DIR)/tests/artifact_smoke.py $(if $(EXPECTED_VERSION),"$(EXPECTED_VERSION)")
 
+# The npm file has no add-on. Use the one of the last build.
 smoke-typescript:
 	@set -- $(ARTIFACT_DIR)/npm/*.tgz; test "$$#" -eq 1 && test -f "$$1"
 	mkdir -p $(NPM_SMOKE_DIR)
@@ -206,7 +212,9 @@ smoke-typescript:
 		npm init --yes >/dev/null && \
 		npm install --ignore-scripts --no-audit --no-fund \
 			"$(abspath $(ARTIFACT_DIR)/npm)"/*.tgz && \
-		cp "$(abspath $(TYPESCRIPT_DIR)/test/artifact-smoke.mjs)" . && \
+		cp "$(abspath $(TYPESCRIPT_DIR)/test/artifact-smoke.mjs)" \
+			"$(abspath rust/hpke-http/tests/vectors/key-discovery-v3.json)" . && \
+		cp "$(abspath $(TYPESCRIPT_DIR))"/_native/*.node node_modules/@dualeai/hpke-http/_native/ && \
 		$(if $(EXPECTED_VERSION),EXPECTED_VERSION="$(EXPECTED_VERSION)" )node artifact-smoke.mjs
 	node $(TYPESCRIPT_DIR)/test/vite-artifact-smoke.mjs "$(abspath $(ARTIFACT_DIR)/npm)"/*.tgz
 

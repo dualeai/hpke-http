@@ -13,15 +13,14 @@ from hpke_http import (
     Header,
     Limits,
     ProtocolError,
-    Request,
     Response,
     Server,
     StateError,
     TransportError,
-    generate_key_pair,
 )
 from hpke_http.middleware import PinnedKey
 from hpke_http.middleware.httpx import HPKEAsyncClient
+from hpke_http.testing import make_local_keys
 from hpke_http.transport import RESPONSE_MEDIA_TYPE, filter_request_headers, filter_response_headers
 from tests.stream_request import open_stream_request
 
@@ -32,9 +31,8 @@ PSK_ID = b"tenant-42"
 
 @pytest.mark.asyncio
 async def test_httpx_adapter_protects_complete_exchange_without_ambient_headers() -> None:
-    key_pair = generate_key_pair()
-    server = Server(key_pair.private_key, KEY_ID)
-    seen_replays: set[bytes] = set()
+    key_pair = make_local_keys(KEY_ID)
+    server = Server(key_pair.server_private_key, key_pair.key_record)
     request_name = "Ada" * 1024
     response_id = "item-" + "1" * 1024
     response_body = b'{"id":"' + response_id.encode() + b'"}'
@@ -45,30 +43,8 @@ async def test_httpx_adapter_protects_complete_exchange_without_ambient_headers(
         assert "cookie" not in request.headers
         assert "x-default" not in request.headers
         assert "x-logical" not in request.headers
-        outer_envelope = await request.aread()
-        first_length = server.stream_start_length(outer_envelope)
-        assert first_length is not None
-        preparsed = server.preparse_stream(outer_envelope[:first_length])
-        assert preparsed.psk_id == PSK_ID
-        authenticated = preparsed.authenticate(PSK)
-        assert authenticated.replay_id not in seen_replays
-        seen_replays.add(authenticated.replay_id)
-        opened_stream = authenticated.admit(accepted=True)
-        parts: list[bytes] = []
-        offset = first_length
-        while offset < len(outer_envelope):
-            used, record = opened_stream.feed(outer_envelope, offset)
-            offset += used
-            if record is not None and record[0] == "data":
-                parts.append(record[1])
-        opened = opened_stream.finish_eof()
-        checked_request = Request(
-            opened_stream.head.method,
-            opened_stream.head.authority,
-            opened_stream.head.path,
-            opened_stream.head.headers,
-            b"".join(parts),
-        )
+        opened = open_stream_request(server, await request.aread(), PSK)
+        checked_request = opened.request
         assert checked_request.path == "/items?limit=2"
         assert json.loads(checked_request.body) == {"name": request_name}
         assert all(field.name != "accept-encoding" for field in checked_request.headers)
@@ -91,7 +67,7 @@ async def test_httpx_adapter_protects_complete_exchange_without_ambient_headers(
         return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=envelope)
 
     adapter = HPKEAsyncClient(
-        PinnedKey(key_pair.public_key, KEY_ID),
+        PinnedKey(key_pair.server_public_key),
         PSK,
         PSK_ID,
         headers={"x-default": "logical-default"},
@@ -120,10 +96,10 @@ async def test_httpx_adapter_protects_complete_exchange_without_ambient_headers(
 
 @pytest.mark.asyncio
 async def test_httpx_adapter_rejects_ambient_client_state() -> None:
-    key_pair = generate_key_pair()
+    key_pair = make_local_keys(KEY_ID)
     with pytest.raises(ValueError, match="ambient request state"):
         HPKEAsyncClient(
-            PinnedKey(key_pair.public_key, KEY_ID),
+            PinnedKey(key_pair.server_public_key),
             PSK,
             PSK_ID,
             cookies={"session": "outer-state"},
@@ -131,21 +107,21 @@ async def test_httpx_adapter_rejects_ambient_client_state() -> None:
         )
     with pytest.raises(ValueError, match="trust_env"):
         HPKEAsyncClient(
-            PinnedKey(key_pair.public_key, KEY_ID),
+            PinnedKey(key_pair.server_public_key),
             PSK,
             PSK_ID,
             trust_env=True,
             endpoint="https://api.example.test/protected",
         )
     async with HPKEAsyncClient(
-        PinnedKey(key_pair.public_key, KEY_ID),
+        PinnedKey(key_pair.server_public_key),
         PSK,
         PSK_ID,
         endpoint="https://api.example.test/protected",
     ) as adapter:
         assert adapter._http.trust_env is False  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
     async with HPKEAsyncClient(
-        PinnedKey(key_pair.public_key, KEY_ID),
+        PinnedKey(key_pair.server_public_key),
         PSK,
         PSK_ID,
         trust_env=False,
@@ -208,8 +184,8 @@ def test_transport_filters_are_direction_aware_and_honor_connection_nominations(
 
 @pytest.mark.asyncio
 async def test_httpx_outer_set_cookie_never_reaches_a_later_exchange() -> None:
-    key_pair = generate_key_pair()
-    server = Server(key_pair.private_key, KEY_ID)
+    key_pair = make_local_keys(KEY_ID)
+    server = Server(key_pair.server_private_key, key_pair.key_record)
     calls = 0
 
     async def transport(request: httpx.Request) -> httpx.Response:
@@ -224,7 +200,7 @@ async def test_httpx_outer_set_cookie_never_reaches_a_later_exchange() -> None:
         return httpx.Response(200, headers=headers, content=envelope)
 
     async with HPKEAsyncClient(
-        PinnedKey(key_pair.public_key, KEY_ID),
+        PinnedKey(key_pair.server_public_key),
         PSK,
         PSK_ID,
         transport=httpx.MockTransport(transport),
@@ -238,8 +214,8 @@ async def test_httpx_outer_set_cookie_never_reaches_a_later_exchange() -> None:
 
 @pytest.mark.asyncio
 async def test_httpx_adapter_rejects_nonidentity_authenticated_content() -> None:
-    key_pair = generate_key_pair()
-    server = Server(key_pair.private_key, KEY_ID)
+    key_pair = make_local_keys(KEY_ID)
+    server = Server(key_pair.server_private_key, key_pair.key_record)
 
     async def transport(request: httpx.Request) -> httpx.Response:
         opened = open_stream_request(server, await request.aread(), PSK)
@@ -253,7 +229,7 @@ async def test_httpx_adapter_rejects_nonidentity_authenticated_content() -> None
         return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=envelope)
 
     async with HPKEAsyncClient(
-        PinnedKey(key_pair.public_key, KEY_ID),
+        PinnedKey(key_pair.server_public_key),
         PSK,
         PSK_ID,
         transport=httpx.MockTransport(transport),
@@ -282,9 +258,9 @@ async def test_httpx_adapter_rejects_invalid_outer_responses(
     async def transport(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(status, headers=headers, content=b"")
 
-    key_pair = generate_key_pair()
+    key_pair = make_local_keys(KEY_ID)
     async with HPKEAsyncClient(
-        PinnedKey(key_pair.public_key, KEY_ID),
+        PinnedKey(key_pair.server_public_key),
         PSK,
         PSK_ID,
         target_origin="https://api.example.test",
@@ -299,8 +275,8 @@ async def test_httpx_adapter_rejects_invalid_outer_responses(
 @pytest.mark.asyncio
 async def test_httpx_adapter_bounds_unannounced_outer_response_bytes() -> None:
     closed = False
-    key_pair = generate_key_pair()
-    server = Server(key_pair.private_key, KEY_ID)
+    key_pair = make_local_keys(KEY_ID)
+    server = Server(key_pair.server_private_key, key_pair.key_record)
 
     class OversizedStream(httpx.AsyncByteStream):
         def __init__(self, envelope: bytes) -> None:
@@ -321,7 +297,7 @@ async def test_httpx_adapter_bounds_unannounced_outer_response_bytes() -> None:
         return response
 
     async with HPKEAsyncClient(
-        PinnedKey(key_pair.public_key, KEY_ID),
+        PinnedKey(key_pair.server_public_key),
         PSK,
         PSK_ID,
         limits=Limits(max_body_len=1),
@@ -337,8 +313,8 @@ async def test_httpx_adapter_bounds_unannounced_outer_response_bytes() -> None:
 
 @pytest.mark.asyncio
 async def test_httpx_adapter_holds_finite_body_until_outer_eof() -> None:
-    key_pair = generate_key_pair()
-    server = Server(key_pair.private_key, KEY_ID)
+    key_pair = make_local_keys(KEY_ID)
+    server = Server(key_pair.server_private_key, key_pair.key_record)
     waiting_for_eof = asyncio.Event()
     release_eof = asyncio.Event()
 
@@ -360,7 +336,7 @@ async def test_httpx_adapter_holds_finite_body_until_outer_eof() -> None:
         return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, stream=HeldStream(envelope))
 
     async with HPKEAsyncClient(
-        PinnedKey(key_pair.public_key, KEY_ID),
+        PinnedKey(key_pair.server_public_key),
         PSK,
         PSK_ID,
         transport=httpx.MockTransport(transport),
@@ -394,9 +370,9 @@ async def test_httpx_adapter_maps_response_stream_failure_to_network_error() -> 
     async def transport(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, stream=BrokenStream())
 
-    key_pair = generate_key_pair()
+    key_pair = make_local_keys(KEY_ID)
     async with HPKEAsyncClient(
-        PinnedKey(key_pair.public_key, KEY_ID),
+        PinnedKey(key_pair.server_public_key),
         PSK,
         PSK_ID,
         transport=httpx.MockTransport(transport),
@@ -416,9 +392,9 @@ async def test_httpx_adapter_enforces_https_and_request_limit() -> None:
         stream_read = True
         yield b"xx"
 
-    key_pair = generate_key_pair()
+    key_pair = make_local_keys(KEY_ID)
     async with HPKEAsyncClient(
-        PinnedKey(key_pair.public_key, KEY_ID),
+        PinnedKey(key_pair.server_public_key),
         PSK,
         PSK_ID,
         limits=Limits(max_request_bytes=1),

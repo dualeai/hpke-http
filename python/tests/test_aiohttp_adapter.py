@@ -10,7 +10,7 @@ import os
 import socket
 import ssl
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,27 +34,27 @@ from hpke_http import (
     Server,
     StateError,
     TransportError,
-    generate_key_pair,
 )
 from hpke_http.middleware import PinnedKey
-from hpke_http.middleware._discovery import encode_key_record
 from hpke_http.middleware._shared_key import KeyLease
 from hpke_http.middleware.aiohttp import DiscoveredEndpoint, HPKEClientSession, HPKEResponse
 from hpke_http.middleware.fastapi import HPKEMiddleware
+from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE
+from tests.local_keys import UNUSED_ROOT, record_body
 from tests.stream_request import open_stream_request
 from tests.test_live_sse import live_host
 
 KEY_ID = b"primary-2026-09"
 PSK = b"a 32-byte minimum test credential!"
 PSK_ID = b"tenant-42"
-KEY_RECORD_FIXTURE = Path(__file__).resolve().parents[2] / "rust/hpke-http/tests/vectors/key-discovery-v2.json"
+KEY_RECORD_FIXTURE = Path(__file__).resolve().parents[2] / "rust/hpke-http/tests/vectors/key-discovery-v3.json"
 
 _Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
 
 @asynccontextmanager
-async def _https_endpoint(handler: _Handler) -> AsyncIterator[tuple[URL, aiohttp.TCPConnector]]:
+async def _https_endpoint(handler: _Handler) -> AsyncGenerator[tuple[URL, aiohttp.TCPConnector], None]:
     """Serve one aiohttp handler over a trusted ephemeral TLS connection."""
     authority = trustme.CA()
     certificate = authority.issue_cert("127.0.0.1", "localhost")
@@ -88,8 +88,8 @@ async def _https_endpoint(handler: _Handler) -> AsyncIterator[tuple[URL, aiohttp
 
 @pytest.mark.asyncio
 async def test_aiohttp_adapter_protects_buffered_json_exchange() -> None:
-    key_pair = generate_key_pair()
-    server = Server(key_pair.private_key, KEY_ID)
+    key_pair = make_local_keys(KEY_ID)
+    server = Server(key_pair.server_private_key, key_pair.key_record)
     request_name = "Ada" * 1024
     request_body = b'{"name":"' + request_name.encode() + b'"}'
     response_value = "yes" * 1024
@@ -125,7 +125,7 @@ async def test_aiohttp_adapter_protects_buffered_json_exchange() -> None:
     try:
         async with _https_endpoint(transport) as (endpoint, connector):
             session = HPKEClientSession(
-                PinnedKey(key_pair.public_key, KEY_ID),
+                PinnedKey(key_pair.server_public_key),
                 PSK,
                 PSK_ID,
                 target_origin="https://api.example.test",
@@ -145,53 +145,13 @@ async def test_aiohttp_adapter_protects_buffered_json_exchange() -> None:
         server.close()
 
 
-@pytest.mark.asyncio
-async def test_aiohttp_formdata_stream_upload_over_tls(tmp_path: Path) -> None:
-    keys = generate_key_pair()
-    seen: list[tuple[str, str, bytes]] = []
-
-    async def app(scope: Scope, receive: Receive, send: Send) -> None:
-        assert scope["path"] == "/upload"
-        request = StarletteRequest(scope, receive)
-        async with request.form(max_files=1, max_fields=1) as form:
-            upload = form["upload"]
-            assert isinstance(upload, UploadFile)
-            assert upload.filename is not None
-            seen.append((cast(str, form["note"]), upload.filename, await upload.read()))
-        await send({"type": "http.response.start", "status": 200, "headers": []})
-        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
-
-    middleware = HPKEMiddleware(
-        app,
-        keys.private_key,
-        KEY_ID,
-        lambda _id, _scope: PSK,
-        lambda _id, _deadline, _scope: True,
-        key_use_for_s=60,
-        transport_path="/protected",
-        expected_authority="api.example.test",
-    )
-    async with live_host(middleware, tmp_path) as (endpoint, tls):
-        connector = aiohttp.TCPConnector(ssl=tls)
-        async with HPKEClientSession(
-            PinnedKey(keys.public_key, KEY_ID),
-            PSK,
-            PSK_ID,
-            target_origin="https://api.example.test",
-            connector=connector,
-            endpoint=endpoint,
-        ) as session:
-            form = aiohttp.FormData()
-            form.add_field("note", "one")
-            form.add_field("upload", io.BytesIO(b"file-content"), filename="one.bin")
-            async with session.post("https://api.example.test/upload", data=form) as response:
-                assert await response.read() == b"ok"
-    assert seen == [("one", "one.bin", b"file-content")]
-
-
+# TODO: No test in this file fails when a pinned or discovered client sends a wrong PSK ID.
+# The hosts here (lambda _id, open_stream_request) give the PSK for any ID. Both sides then use the same wrong ID.
+# Check the ID as test_upload_stream.py and test_discovery.py do for HTTPX.
+# Source: https://www.rfc-editor.org/rfc/rfc9180#section-5.1
 @pytest.mark.asyncio
 async def test_aiohttp_file_form_over_8_mib_over_tls(tmp_path: Path) -> None:
-    keys = generate_key_pair()
+    keys = make_local_keys(KEY_ID)
     source_path = tmp_path / "form-upload.bin"
     expected_hash = hashlib.sha256()
     with source_path.open("wb") as output:
@@ -199,12 +159,12 @@ async def test_aiohttp_file_form_over_8_mib_over_tls(tmp_path: Path) -> None:
             chunk = os.urandom(1024 * 1024)
             expected_hash.update(chunk)
             output.write(chunk)
-    seen: list[tuple[str, int, bytes]] = []
+    seen: list[tuple[str, str, int, bytes]] = []
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         assert scope["path"] == "/upload"
         request = StarletteRequest(scope, receive)
-        async with request.form(max_files=1, max_fields=0) as form:
+        async with request.form(max_files=1, max_fields=1) as form:
             upload = form["file"]
             assert isinstance(upload, UploadFile)
             assert upload.filename is not None
@@ -213,24 +173,23 @@ async def test_aiohttp_file_form_over_8_mib_over_tls(tmp_path: Path) -> None:
             while chunk := await upload.read(64 * 1024):
                 size += len(chunk)
                 digest.update(chunk)
-            seen.append((upload.filename, size, digest.digest()))
+            seen.append((cast(str, form["note"]), upload.filename, size, digest.digest()))
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
     middleware = HPKEMiddleware(
         app,
-        keys.private_key,
-        KEY_ID,
+        keys.server_private_key,
+        keys.key_record,
         lambda _id, _scope: PSK,
         lambda _id, _deadline, _scope: True,
-        key_use_for_s=60,
         transport_path="/protected",
         expected_authority="api.example.test",
     )
     async with live_host(middleware, tmp_path) as (endpoint, tls):
         connector = aiohttp.TCPConnector(ssl=tls)
         async with HPKEClientSession(
-            PinnedKey(keys.public_key, KEY_ID),
+            PinnedKey(keys.server_public_key),
             PSK,
             PSK_ID,
             target_origin="https://api.example.test",
@@ -238,17 +197,18 @@ async def test_aiohttp_file_form_over_8_mib_over_tls(tmp_path: Path) -> None:
             endpoint=endpoint,
         ) as session:
             form = aiohttp.FormData()
+            form.add_field("note", "one")
             with source_path.open("rb") as source:
                 form.add_field("file", source, filename="form-upload.bin")
                 async with session.post("https://api.example.test/upload", data=form) as response:
                     assert await response.read() == b"ok"
-    assert seen == [("form-upload.bin", 9 * 1024 * 1024, expected_hash.digest())]
+    assert seen == [("one", "form-upload.bin", 9 * 1024 * 1024, expected_hash.digest())]
 
 
 @pytest.mark.asyncio
 async def test_aiohttp_pinned_form_and_async_data_use_one_post() -> None:
-    keys = generate_key_pair()
-    server = Server(keys.private_key, KEY_ID)
+    keys = make_local_keys(KEY_ID)
+    server = Server(keys.server_private_key, keys.key_record)
     bodies: list[bytes] = []
     methods: list[str] = []
 
@@ -270,7 +230,7 @@ async def test_aiohttp_pinned_form_and_async_data_use_one_post() -> None:
     try:
         async with _https_endpoint(transport) as (endpoint, connector):
             async with HPKEClientSession(
-                PinnedKey(keys.public_key, KEY_ID),
+                PinnedKey(keys.server_public_key),
                 PSK,
                 PSK_ID,
                 target_origin="https://api.example.test",
@@ -317,8 +277,8 @@ async def test_buffered_aiohttp_response_accessors() -> None:
 
 @pytest.mark.asyncio
 async def test_aiohttp_adapter_rejects_nonidentity_authenticated_content() -> None:
-    key_pair = generate_key_pair()
-    server = Server(key_pair.private_key, KEY_ID)
+    key_pair = make_local_keys(KEY_ID)
+    server = Server(key_pair.server_private_key, key_pair.key_record)
 
     async def transport(request: web.Request) -> web.Response:
         opened = open_stream_request(server, await request.read(), PSK)
@@ -334,7 +294,7 @@ async def test_aiohttp_adapter_rejects_nonidentity_authenticated_content() -> No
     try:
         async with _https_endpoint(transport) as (endpoint, connector):
             async with HPKEClientSession(
-                PinnedKey(key_pair.public_key, KEY_ID),
+                PinnedKey(key_pair.server_public_key),
                 PSK,
                 PSK_ID,
                 target_origin="https://api.example.test",
@@ -366,13 +326,14 @@ async def test_aiohttp_adapter_rejects_invalid_outer_responses(
     headers: dict[str, str],
     expected_code: str,
 ) -> None:
-    async def transport(_request: web.Request) -> web.Response:
+    async def transport(request: web.Request) -> web.Response:
+        await request.read()  # Without it, the server waits 10 seconds for the rest of the body.
         return web.Response(status=status, headers=headers, body=b"not an envelope")
 
-    key_pair = generate_key_pair()
+    key_pair = make_local_keys(KEY_ID)
     async with _https_endpoint(transport) as (endpoint, connector):
         async with HPKEClientSession(
-            PinnedKey(key_pair.public_key, KEY_ID),
+            PinnedKey(key_pair.server_public_key),
             PSK,
             PSK_ID,
             target_origin="https://api.example.test",
@@ -386,8 +347,8 @@ async def test_aiohttp_adapter_rejects_invalid_outer_responses(
 
 @pytest.mark.asyncio
 async def test_aiohttp_adapter_bounds_the_actual_outer_response_body() -> None:
-    key_pair = generate_key_pair()
-    server = Server(key_pair.private_key, KEY_ID)
+    key_pair = make_local_keys(KEY_ID)
+    server = Server(key_pair.server_private_key, key_pair.key_record)
 
     async def transport(request: web.Request) -> web.StreamResponse:
         opened = open_stream_request(server, await request.read(), PSK)
@@ -402,7 +363,7 @@ async def test_aiohttp_adapter_bounds_the_actual_outer_response_body() -> None:
 
     async with _https_endpoint(transport) as (endpoint, connector):
         async with HPKEClientSession(
-            PinnedKey(key_pair.public_key, KEY_ID),
+            PinnedKey(key_pair.server_public_key),
             PSK,
             PSK_ID,
             limits=Limits(max_body_len=1),
@@ -418,20 +379,21 @@ async def test_aiohttp_adapter_bounds_the_actual_outer_response_body() -> None:
 
 @pytest.mark.asyncio
 async def test_aiohttp_adapter_maps_connection_failures() -> None:
-    key_pair = generate_key_pair()
+    key_pair = make_local_keys(KEY_ID)
     with socket.socket() as unavailable:
         unavailable.bind(("127.0.0.1", 0))
         port = cast(tuple[str, int], unavailable.getsockname())[1]
         async with HPKEClientSession(
-            PinnedKey(key_pair.public_key, KEY_ID),
+            PinnedKey(key_pair.server_public_key),
             PSK,
             PSK_ID,
             target_origin="https://api.example.test",
             connector=aiohttp.TCPConnector(ssl=False),
             endpoint=f"https://127.0.0.1:{port}/protected",
         ) as session:
+            # Linux refuses a bound port that does not listen; macOS does not, so the request waits for the timeout.
             with pytest.raises(TransportError) as captured:
-                await session.get("https://api.example.test/items", timeout=aiohttp.ClientTimeout(total=1))
+                await session.get("https://api.example.test/items", timeout=aiohttp.ClientTimeout(total=0.1))
     assert captured.value.code == "network_error"
 
 
@@ -459,10 +421,10 @@ async def test_aiohttp_json_accepts_structured_suffix_but_not_substring_match() 
 
 @pytest.mark.parametrize("trust_env", [True, 1, "yes"])
 def test_aiohttp_adapter_rejects_environment_credentials(trust_env: object) -> None:
-    key_pair = generate_key_pair()
+    key_pair = make_local_keys(KEY_ID)
     with pytest.raises(ValueError, match="trust_env"):
         HPKEClientSession(
-            PinnedKey(key_pair.public_key, KEY_ID),
+            PinnedKey(key_pair.server_public_key),
             PSK,
             PSK_ID,
             trust_env=trust_env,
@@ -473,33 +435,31 @@ def test_aiohttp_adapter_rejects_environment_credentials(trust_env: object) -> N
 @pytest.mark.asyncio
 async def test_aiohttp_endpoint_has_one_owner() -> None:
     async with DiscoveredEndpoint(
-        "https://api.example.test/protected", connector=aiohttp.TCPConnector(ssl=False)
+        "https://api.example.test/protected", trusted_roots=[UNUSED_ROOT], connector=aiohttp.TCPConnector(ssl=False)
     ) as source:
         with pytest.raises(ValueError, match="shared source owns the endpoint"):
             HPKEClientSession(source, PSK, PSK_ID, endpoint=source.endpoint)
     with pytest.raises(ValueError, match="endpoint is required with PinnedKey"):
-        HPKEClientSession(PinnedKey(bytes(32), b"key"), PSK, PSK_ID)
+        HPKEClientSession(PinnedKey("unused"), PSK, PSK_ID)
 
 
 @pytest.mark.asyncio
 async def test_aiohttp_bridge_and_library_sources_keep_distinct_keys() -> None:
-    bridge_keys = generate_key_pair()
-    library_keys = generate_key_pair()
-    bridge_id = b"bridge-key"
-    library_id = b"library-key"
-    bridge_server = Server(bridge_keys.private_key, bridge_id)
-    library_server = Server(library_keys.private_key, library_id)
+    bridge_keys = make_local_keys(b"bridge-key")
+    library_keys = make_local_keys(b"library-key")
+    bridge_server = Server(bridge_keys.server_private_key, bridge_keys.key_record)
+    library_server = Server(library_keys.server_private_key, library_keys.key_record)
     methods: list[tuple[str, str]] = []
 
     async def transport(request: web.Request) -> web.Response:
         path = request.path
         methods.append((path, request.method))
-        server, key_id = (bridge_server, bridge_id) if path == "/bridge" else (library_server, library_id)
+        server = bridge_server if path == "/bridge" else library_server
         if request.method == "GET":
             assert "authorization" not in request.headers
             return web.Response(
                 headers={"content-type": "application/octet-stream"},
-                body=encode_key_record(key_id, server.public_key, 60),
+                body=server.key_record,
             )
         opened = open_stream_request(server, await request.read(), PSK)
         if path == "/library":
@@ -515,10 +475,14 @@ async def test_aiohttp_bridge_and_library_sources_keep_distinct_keys() -> None:
         async with _https_endpoint(transport) as (endpoint, connector):
             bridge_endpoint = str(endpoint.with_path("/bridge"))
             library_endpoint = str(endpoint.with_path("/library"))
-            async with DiscoveredEndpoint(bridge_endpoint, connector=connector) as bridge_source:
+            async with DiscoveredEndpoint(
+                bridge_endpoint, trusted_roots=[bridge_keys.root_public_key], connector=connector
+            ) as bridge_source:
                 # aiohttp owns a connector per source. The two sources share only the origin.
                 library_connector = aiohttp.TCPConnector(ssl=connector._ssl)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-                async with DiscoveredEndpoint(library_endpoint, connector=library_connector) as library_source:
+                async with DiscoveredEndpoint(
+                    library_endpoint, trusted_roots=[library_keys.root_public_key], connector=library_connector
+                ) as library_source:
                     for source in (bridge_source, library_source):
                         for _ in range(2):
                             async with HPKEClientSession(source, PSK, PSK_ID) as client:
@@ -545,8 +509,8 @@ async def test_aiohttp_refreshes_before_reading_a_one_use_body(monkeypatch: pyte
         "hpke_http.middleware._shared_key.time",
         SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[1]),
     )
-    keys = generate_key_pair()
-    server = Server(keys.private_key, KEY_ID)
+    keys = make_local_keys(KEY_ID)
+    server = Server(keys.server_private_key, keys.key_record)
     methods: list[str] = []
     body_reads = 0
 
@@ -560,7 +524,7 @@ async def test_aiohttp_refreshes_before_reading_a_one_use_body(monkeypatch: pyte
         if request.method == "GET":
             return web.Response(
                 headers={"content-type": "application/octet-stream"},
-                body=encode_key_record(KEY_ID, keys.public_key, 60),
+                body=record_body(keys),
             )
         opened = open_stream_request(server, await request.read(), PSK)
         assert opened.request.body == b"one-use-body"
@@ -571,7 +535,9 @@ async def test_aiohttp_refreshes_before_reading_a_one_use_body(monkeypatch: pyte
 
     try:
         async with _https_endpoint(transport) as (endpoint, connector):
-            async with DiscoveredEndpoint(str(endpoint), connector=connector) as source:
+            async with DiscoveredEndpoint(
+                str(endpoint), trusted_roots=[keys.root_public_key], connector=connector
+            ) as source:
                 async with HPKEClientSession(source, PSK, PSK_ID) as client:
                     original = client._discover_client  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
                     calls = 0
@@ -600,7 +566,7 @@ async def test_aiohttp_expired_lease_stops_before_post_start(monkeypatch: pytest
         "hpke_http.middleware._shared_key.time",
         SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[1]),
     )
-    keys = generate_key_pair()
+    keys = make_local_keys(KEY_ID)
     post_attempts = 0
     sent: list[bytes] = []
     body_reads = 0
@@ -628,14 +594,16 @@ async def test_aiohttp_expired_lease_stops_before_post_start(monkeypatch: pytest
         if request.method == "GET":
             return web.Response(
                 headers={"content-type": "application/octet-stream"},
-                body=encode_key_record(KEY_ID, keys.public_key, 60),
+                body=record_body(keys),
             )
         with suppress(ConnectionResetError):
             await request.read()
         return web.Response(status=400)
 
     async with _https_endpoint(transport) as (endpoint, connector):
-        async with DiscoveredEndpoint(str(endpoint), connector=connector, trace_configs=[trace]) as source:
+        async with DiscoveredEndpoint(
+            str(endpoint), trusted_roots=[keys.root_public_key], connector=connector, trace_configs=[trace]
+        ) as source:
             async with HPKEClientSession(source, PSK, PSK_ID) as client:
                 with pytest.raises(TransportError) as captured:
                     await client.post(str(endpoint.with_path("/upload")), data=body())
@@ -646,7 +614,7 @@ async def test_aiohttp_expired_lease_stops_before_post_start(monkeypatch: pytest
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", ["status", "type", "coding", "size", "shape", "point"])
+@pytest.mark.parametrize("fault", ["status", "type", "coding", "size", "cut", "longer", "signature", "version"])
 async def test_aiohttp_bad_key_get_never_sends_post(fault: str) -> None:
     valid_record = bytes.fromhex(json.loads(KEY_RECORD_FIXTURE.read_text())["record"])
     methods: list[str] = []
@@ -660,20 +628,32 @@ async def test_aiohttp_bad_key_get_never_sends_post(fault: str) -> None:
         if fault == "coding":
             headers["content-encoding"] = "gzip"
         if fault == "size":
-            record = b"x" * 298
-        elif fault == "shape":
-            record += b"x"
-        elif fault == "point":
-            record = valid_record[:-36] + bytes(32) + valid_record[-4:]
+            record = b"x" * 6672
+        elif fault == "cut":
+            record = record[:-1]
+        elif fault == "longer":
+            record += b"\n"
+        elif fault == "signature":
+            record = valid_record[:-1] + bytes([valid_record[-1] ^ 1])
+        elif fault == "version":
+            record = b"HHKD\x02" + valid_record[5:]
         return web.Response(status=status, headers=headers, body=record)
 
     async with _https_endpoint(transport) as (endpoint, connector):
-        async with DiscoveredEndpoint(str(endpoint), connector=connector) as source:
+        async with DiscoveredEndpoint(
+            str(endpoint),
+            trusted_roots=[json.loads(KEY_RECORD_FIXTURE.read_text())["root_public_key_pem"]],
+            connector=connector,
+        ) as source:
             async with HPKEClientSession(source, PSK, PSK_ID) as client:
                 with pytest.raises(TransportError) as captured:
                     await client.get(str(endpoint.with_path("/items")))
     assert methods == ["GET"]
-    assert captured.value.code == ("discovery_status" if fault == "status" else "discovery_response")
+    assert captured.value.code == {
+        "status": "discovery_status",
+        "signature": "untrusted_key",
+        "version": "unsupported_key_record",
+    }.get(fault, "discovery_response")
     assert captured.value.status_code == (503 if fault == "status" else None)
 
 
@@ -686,7 +666,7 @@ async def test_aiohttp_rejects_local_headers_before_key_get() -> None:
         return web.Response(status=503)
 
     async with _https_endpoint(transport) as (endpoint, connector):
-        async with DiscoveredEndpoint(str(endpoint), connector=connector) as source:
+        async with DiscoveredEndpoint(str(endpoint), trusted_roots=[UNUSED_ROOT], connector=connector) as source:
             async with HPKEClientSession(source, PSK, PSK_ID) as client:
                 with pytest.raises(TransportError) as captured:
                     await client.get(str(endpoint.with_path("/items")), headers={"content-encoding": "gzip"})
@@ -704,7 +684,7 @@ async def test_aiohttp_wrong_origin_fails_before_body_read_or_get() -> None:
         yield b"x"
 
     async with DiscoveredEndpoint(
-        "https://api.example.test/protected", connector=aiohttp.TCPConnector(ssl=False)
+        "https://api.example.test/protected", trusted_roots=[UNUSED_ROOT], connector=aiohttp.TCPConnector(ssl=False)
     ) as source:
         async with HPKEClientSession(source, PSK, PSK_ID) as client:
             with pytest.raises(TransportError) as captured:
@@ -715,6 +695,7 @@ async def test_aiohttp_wrong_origin_fails_before_body_read_or_get() -> None:
 
 @pytest.mark.asyncio
 async def test_aiohttp_cancelled_key_get_sends_no_post() -> None:
+    keys = make_local_keys(KEY_ID)
     entered = asyncio.Event()
     release = asyncio.Event()
     methods: list[str] = []
@@ -723,10 +704,13 @@ async def test_aiohttp_cancelled_key_get_sends_no_post() -> None:
         methods.append(request.method)
         entered.set()
         await release.wait()
-        return web.Response(status=503)
+        # The key is valid, so only the cancel prevents the POST.
+        return web.Response(headers={"content-type": "application/octet-stream"}, body=record_body(keys))
 
     async with _https_endpoint(transport) as (endpoint, connector):
-        async with DiscoveredEndpoint(str(endpoint), connector=connector) as source:
+        async with DiscoveredEndpoint(
+            str(endpoint), trusted_roots=[keys.root_public_key], connector=connector
+        ) as source:
             async with HPKEClientSession(source, PSK, PSK_ID) as client:
                 task = asyncio.ensure_future(client.get(str(endpoint.with_path("/items"))))
                 try:

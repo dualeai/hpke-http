@@ -1,51 +1,84 @@
 # hpke-http for TypeScript
 
-Use `@dualeai/hpke-http` to protect Fetch requests and check replies with the
-Rust engine in WebAssembly. The
-[protocol specification](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md)
-holds the shared wire bytes, key record, checks, and host steps.
+Use Fetch in Node.js or a browser to send encrypted requests. Read complete
+replies or live server-sent events (SSE), with checks before each body or block
+reaches your code. Connect to the
+[Python ASGI server](https://github.com/dualeai/hpke-http/blob/main/python/README.md#protect-an-asgi-app)
+or build a server with the low-level `Server` API. This package has no web-framework
+server adapter.
+
+Start with [installation](#build-and-runtime-support) and the
+[first call](#send-a-request-and-read-its-reply). Then see
+[uploads](#upload-a-file-or-body-stream), [SSE](#read-an-sse-reply),
+[pinned keys](#pinned-keys-and-call-deadlines), or [errors](#errors-and-lifecycle).
+
+## App URLs and the protected endpoint
+
+```text
+hpkeFetch("https://api.example.test/items?limit=2")
+    -> POST https://api.example.test/protected
+       with the app method, path, query, headers, and body encrypted inside
+```
+
+You choose the endpoint path. It takes one POST for each app call (the **outer
+request**) and a GET for the server key. The returned `Response` holds the status,
+headers, and body of your app.
+
+See [what observers can see](https://github.com/dualeai/hpke-http/blob/main/README.md#what-observers-can-see)
+and the [protection limits](https://github.com/dualeai/hpke-http/blob/main/README.md#protection-limits).
 
 ## Build and runtime support
 
-Install the published v4 package:
+Install the published v5 package:
 
 ```sh
-npm install '@dualeai/hpke-http@^4.0.0'
+npm install '@dualeai/hpke-http@^5.0.0'
 ```
 
-The v4 client does not read HHKD v1 key records. Change clients and hosts
-together, or use separate endpoints.
+Choose the import for your runtime:
 
-To build this checkout, use the commands in [Development](#development).
+| Runtime | Import from |
+| --- | --- |
+| Node.js 24 and 26 on Linux (glibc or musl) and macOS, x64 and arm64 | `@dualeai/hpke-http/node` |
+| Browser with WebAssembly, Fetch, Web Crypto, and Web Streams | `@dualeai/hpke-http/browser` |
 
-Use one explicit entry point:
+There is no root export. Call `initialize()` before creating keys, clients,
+or servers, as shown below. Browsers use the WebAssembly (WASM) module in the
+package. Node.js uses a native add-on: npm installs the package for your system,
+such as `@dualeai/hpke-http-linux-x64-gnu`. You need no Rust or `wasm-bindgen`.
 
-- `@dualeai/hpke-http/node` supports Node.js 24;
-- `@dualeai/hpke-http/browser` requires WebAssembly, Fetch, Web Crypto, and Web
-  Streams.
+- Do not install with `--omit=optional`, or the add-on is missing.
+- A server bundler must keep `@dualeai/hpke-http` as an external package.
+- With `node --permission`, also give `--allow-addons`.
 
-There is no root package export. Applications must initialize the selected WASM
-target before they create keys, clients, or servers.
-
-```ts
-import { initialize } from "@dualeai/hpke-http/node";
-
-await initialize();
-```
-
-Use the `/browser` entry point in a browser. Its `initialize()` call loads the
-WASM module.
+Version 5 cannot talk to version 4. For an existing server, read
+[how to move](https://github.com/dualeai/hpke-http/blob/main/README.md#move-from-version-4).
+For custom assets, see [browser WASM setup](#browser-wasm-setup);
+to build the package, see [Development](#development).
 
 ## Send a request and read its reply
 
-Set `psk` and `pskId` as `Uint8Array` values from your app config. The PSK
-needs at least 32 bytes of entropy. Its public ID must differ from the PSK.
+You need three values. [Use the library](https://github.com/dualeai/hpke-http/blob/main/README.md#use-the-library) explains them:
+
+- `root`: the text of the root public key file. Ship it with your code.
+- `psk`: the pre-shared key, as a `Uint8Array`. Decode hex or Base64 first.
+- `pskId`: the public ID of the PSK, as a `Uint8Array`.
+
+In a browser app, do not put the PSK in the public bundle. Give each user a PSK over a
+connection that the proxy cannot read. Do not serve the page through that proxy: it
+could change the code and the root key.
+
+This example uses the browser entry point. If the page and the endpoint have
+different origins, set up [CORS](#browser-cors-and-proxies) first. In Node.js, change
+the import to `@dualeai/hpke-http/node`.
 
 ```ts
 import { DiscoveredEndpoint, createHpkeFetch, initialize } from "@dualeai/hpke-http/browser";
 
 await initialize();
-const keySource = new DiscoveredEndpoint("https://api.example.test/protected");
+const keySource = new DiscoveredEndpoint("https://api.example.test/protected", {
+  trustedRoots: [root],
+});
 const hpkeFetch = createHpkeFetch({
   key: keySource,
   psk,
@@ -60,56 +93,61 @@ try {
   });
   if (!reply.ok) throw new Error(`request failed: ${reply.status}`);
   const item = await reply.json();
-
-  const next = await hpkeFetch("https://api.example.test/items", {
-    method: "POST",
-    body: "another item",
-  });
-  if (!next.ok) throw new Error(`request failed: ${next.status}`);
 } finally {
   hpkeFetch.close();
   keySource.close();
 }
 ```
 
-The call accepts the same URL, method, headers, body, and abort signal as
-Fetch. It returns a Fetch `Response` with checked status and headers. A finite
-body is complete and checked when the call returns; each SSE block is checked
-when the caller reads it.
-In Node.js, use the same call with imports from `@dualeai/hpke-http/node`.
-The first call sends GET then POST. The second sends POST alone while the key
-lease is valid. Other clients can use `keySource` while it stays open. Keep a
-different source for each full endpoint path, including Bridge and Library.
-Put the next examples inside the `try` block above, before it closes the client.
+The call returns a Fetch `Response`. For a **finite reply** (a response other
+than SSE), it waits for the HTTP body to end and checks the reply in full.
+
+Put the upload and SSE snippets inside this `try` block, before the client
+closes. They use the same `hpkeFetch` and config.
 
 ## Upload a file or body stream
 
 ```ts
 const form = new FormData();
 form.set("file", file); // A browser File from an input element.
-const reply = await hpkeFetch("https://api.example.test/upload", {
+const uploadReply = await hpkeFetch("https://api.example.test/upload", {
   method: "POST",
   body: form,
 });
 ```
 
-`Blob`, `FormData`, and body streams use the same call. The adapter reads the
-source once. Browser bodies up to 8 MiB by default use a bounded byte POST.
-Larger bodies and Node.js streams send protected records as bytes arrive.
+Use `Blob`, `FormData`, or a body stream. The adapter reads the source once.
+
+| Runtime | Body | How the adapter sends it |
+| --- | --- | --- |
+| Browser | Up to `maxBodyLength` (8 MiB by default) | From memory. Works over HTTP/1.1. |
+| Browser | Larger | As a stream. Needs Fetch stream support and HTTP/2 or HTTP/3: [Chrome refuses request streams over HTTP/1.1](https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests). |
+| Node.js | Any size | As a stream |
 
 For a direct `ReadableStream` body in a browser or Node.js, pass
-`duplex: "half"` in the request options, as Fetch requires. Normal small
-`FormData` uploads work over HTTP/1.x. Browser bodies above the bounded
-threshold need Fetch upload streaming and an HTTP/2 or HTTP/3 endpoint.
-[Chrome rejects streamed requests over HTTP/1.x](https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests).
-The Rust engine handles record coding and checks.
+`duplex: "half"` in the request options. Extend the DOM type if its
+`RequestInit` does not declare that field:
+
+```ts
+const uploadOptions: RequestInit & { duplex: "half" } = {
+  method: "POST",
+  body: file.stream(),
+  duplex: "half",
+};
+const streamedReply = await hpkeFetch("https://api.example.test/upload", uploadOptions);
+```
 
 ## Read an SSE reply
 
 ```ts
-const reply = await hpkeFetch("https://api.example.test/events");
-if (reply.body === null) throw new Error("missing SSE body");
-const reader = reply.body.getReader();
+const eventReply = await hpkeFetch("https://api.example.test/events");
+const mediaType = eventReply.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+if (!eventReply.ok || mediaType !== "text/event-stream") {
+  await eventReply.body?.cancel();
+  throw new Error(`expected SSE; received status ${eventReply.status}`);
+}
+if (eventReply.body === null) throw new Error("missing SSE body");
+const reader = eventReply.body.getReader();
 try {
   for (;;) {
     const { value, done } = await reader.read();
@@ -117,123 +155,164 @@ try {
     handleSseBlock(value);
   }
 } finally {
-  await reader.cancel();
+  await reader.cancel().catch(() => undefined);
+  reader.releaseLock();
 }
 ```
 
-Each `value` is one checked SSE block. The caller parses fields and comments.
+You supply `handleSseBlock`. It gets one checked block of bytes at a time, and parses it
+under the
+[SSE rules](https://html.spec.whatwg.org/multipage/server-sent-events.html#interpreting-an-event-stream).
+
+- A later read can fail after earlier blocks reached your app. Only a read to the
+  end proves that the reply is complete.
+- The package does not reconnect: send a new request. The browser's `EventSource`
+  cannot use this adapter.
+
+## Pinned keys and call deadlines
+
+To skip the GET, give the text of the server public key file:
+
+```ts
+import { createHpkeFetch, initialize } from "@dualeai/hpke-http/browser";
+
+await initialize();
+const pinnedFetch = createHpkeFetch({
+  key: { kind: "pin", publicKey: serverPublicKey },
+  endpoint: "https://api.example.test/protected",
+  psk,
+  pskId,
+});
+try {
+  const reply = await pinnedFetch("https://api.example.test/items", {
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!reply.ok) throw new Error(`request failed: ${reply.status}`);
+} finally {
+  pinnedFetch.close();
+}
+```
+
+A pinned key has no root, no end date, and no automatic refresh: update it when the
+server key changes. With a pin, `createHpkeFetch` takes `endpoint` and the optional
+`fetch`. Without one, `DiscoveredEndpoint` takes them.
+
+`signal` works with both kinds of key. It covers the wait for the key, the upload, and
+the reply, also the later reads of an SSE reply. Without it, the POST has no
+timeout.
 
 ## Technical details
 
-### Credentials and limits
+### Browser WASM setup
 
-Use the [credential rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#request-hpke-steps)
-when you provision recipient keys and PSKs.
-
-Names such as `serverPublicKey`, `requestEnvelope`, `resolvePsk`,
-`replayStore`, and `enforceTargetPolicy` in the examples are host-provided key
-storage, transport, replay, and target checks. The Fetch adapter can get a
-public key from a fixed HTTPS endpoint.
+If your bundler omits the WASM asset, serve
+`_wasm/browser/hpke_http_wasm_bg.wasm` from the package and pass its URL to
+the first `initialize()` call:
 
 ```ts
-import { generateKeyPair, initialize } from "@dualeai/hpke-http/node";
+import { initialize } from "@dualeai/hpke-http/browser";
 
-await initialize();
-const keys = generateKeyPair();
-try {
-  await storeRecipientKey(keys.privateKey, keys.publicKey);
-} finally {
-  keys.privateKey.fill(0);
-}
+await initialize(new URL("/assets/hpke_http_wasm_bg.wasm", location.origin));
 ```
 
-`storeRecipientKey` is application storage in this example. Native objects copy
-their inputs. Calling `close()` clears or releases native copies, but it cannot
-clear caller-owned `Uint8Array` values. Clear secret arrays when the application
-no longer needs them.
+Serve it as `application/wasm` and keep the package's JavaScript modules available.
+Your Content Security Policy (CSP) must allow the JS module and any WASM download.
+Use `'wasm-unsafe-eval'` in `script-src` to allow WASM without JavaScript
+`eval`; see the
+[CSP rules](https://www.w3.org/TR/CSP3/#can-compile-wasm-bytes).
 
-The [central limits and DATA rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits)
-give each default and hard cap, and explain raw and zstd record coding.
-Pass a `Limits` object to `Client`, `Server`, or `createHpkeFetch` to
-change a limit within its hard maximum. Omitted fields use the defaults.
+`initialize(input)` also accepts a `Request`, `Response`, byte buffer, or
+compiled module. Calls share the first result. After failure, retry with a
+new input; after success, later inputs do not replace the module.
+
+### Credentials and limits
+
+This package cannot make a root key or sign a key record: use the
+[key command](https://github.com/dualeai/hpke-http/blob/main/README.md#make-the-keys). For tests and pinned keys,
+`generateKeyPair(keyId)` returns `privateKey` and `publicKey`.
+
+`close()` cannot clear your own text or `Uint8Array` values. Clear secret arrays after
+use.
+
+The client and the server do not agree on limits automatically: give both the same
+values. The [limit table](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits)
+gives the defaults and the hard maxima. Give one object to `Client` or `Server`, or
+as the option `limits` to `createHpkeFetch`:
+
+```ts
+const limits = { maxRequestBytes: 64 * 1024 * 1024, maxBodyLength: 4 * 1024 * 1024 };
+```
+
+| Setting | Applies to |
+| --- | --- |
+| `maxRequestBytes` | Every request body |
+| `maxBodyLength` | Finite replies, each SSE block, request bodies of `Client.protect()` and `Server.preparse()`, and the [browser upload choice](#upload-a-file-or-body-stream) |
+| `maxHeaderBytes` | Sum of header name and value bytes |
+| `maxHeaderCount` | Header pairs |
+| `maxTargetLength` | Authority plus path bytes |
 
 ### Fetch behavior
 
-The first browser `initialize(input)` call selects a WASM URL, `Request`,
-`Response`, byte buffer, or compiled module. Later calls share it. A site with
-a Content Security Policy must allow the JS module, WASM load, and WASM
-instantiation.
+The adapter supports these [methods and replies](https://github.com/dualeai/hpke-http/blob/main/README.md#supported-http-behavior).
+It uses the URL, method, headers, body, and signal of your call. It sets the
+credentials, redirect, cache, and referrer options itself. Put bearer tokens in the
+app's headers: they are protected.
 
-The adapter checks the logical HTTPS origin before it reads a body. In a
-browser, it waits for body EOF or the first source chunk that crosses
-`maxBodyLength` before POST. This can hold the limit plus one source chunk; a
-source can supply a chunk of any size. It bounds finite replies by
-`maxBodyLength`. For SSE, it returns after checked START and yields each
-checked block as it arrives. A finite reply waits for END and real outer EOF.
-A complete comment block can serve as a heartbeat.
+#### Endpoints and key sources
 
-Blocks contain raw bytes. Follow the
-[SSE parsing rules](https://html.spec.whatwg.org/multipage/server-sent-events.html#interpreting-an-event-stream):
-decode them as UTF-8 with replacement for bad byte sequences and ignore one
-leading BOM at the start of the stream. A checked block can hold comments or
-control fields without a dispatched data event.
+Keep one `DiscoveredEndpoint` for each endpoint URL. Clients that share it also share
+the server key until the key's **lease** ends: the time that a client uses a key before
+a new GET, one hour by default.
 
-The `endpoint` is a string HTTPS URL with no query, fragment, or credentials.
-GET and POST use that same URL. Set `targetOrigin` when a gateway endpoint has
-a different HTTPS origin from the logical request. An injected `fetch`
-function must honor the abort signal and deliver decoded response body bytes
-like native Fetch. The adapter checks browser request stream support before
-it sends a large body.
+- `endpoint`: a full HTTPS URL with no query, fragment, or credentials.
+- `targetOrigin`, for `createHpkeFetch`: set it when the app has another origin than the endpoint. For a
+  gateway, pair `targetOrigin: "https://service.example.test:8443"` with the
+  Python server's `expected_authority="service.example.test:8443"`.
+- `fetch`: your own function must obey `signal` and return decoded bytes, as native
+  Fetch does.
+- `getTimeoutMs`, for `DiscoveredEndpoint`: the limit of the key GET only, 10 seconds by default. If one caller
+  aborts, the shared GET continues for other callers.
 
-One `DiscoveredEndpoint` shares a key and one GET among clients for the same
-full endpoint URL. Keep Bridge and Library sources separate. The
-[key record and lease rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#hhkd-v2-key-record)
-define when the source can start a protected POST.
+For your own transport, `getKey(signal)` returns a `DiscoveredKeyLease` with
+`serverKey` and `valid()`. Check `valid()` just before you start a POST; see the
+[lease rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#hhkd-v3-key-record).
 
-`getTimeoutMs` defaults to 10,000 milliseconds and limits only the key GET.
-It does not limit the protected POST. Pass a Fetch abort signal with a deadline
-when a caller needs to limit the full GET, upload, and reply. One caller's
-abort does not stop a shared GET needed by other callers.
+The adapter never retries a protected POST. See
+[retry safety](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety).
 
-Discovery GET uses `credentials: "omit"`, `redirect: "error"`, and
-`cache: "no-store"`. A pinned key skips GET. The
-[specification](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#hhkd-v2-key-record)
-gives the exact GET checks and record bytes.
+#### Browser CORS and proxies
 
-`getKey(signal)` returns a `DiscoveredKeyLease` with copies of `keyId` and
-`publicKey`, plus `valid()`. Its lease can end after `getKey()` returns. An
-aborted caller stops waiting for a shared GET; other callers can still use
-that GET. The abort signal also covers that caller's upload and reply.
+For calls across origins, set up cross-origin resource sharing (CORS) on the endpoint,
+before the HPKE handler or in the proxy. The
+[Python example](https://github.com/dualeai/hpke-http/blob/main/python/README.md#browser-cors) does this:
 
-The adapter does not retry a protected POST. A lost reply does not prove that
-the server skipped the operation.
+- Allow GET, POST, and the preflight OPTIONS, also on error replies.
+- Allow the request headers `Content-Type` and `Cache-Control`.
+- Expose `Content-Encoding`; it is
+  [not CORS-safelisted](https://fetch.spec.whatwg.org/#cors-safelisted-response-header-name).
 
-For cross-origin browser calls, the outer endpoint must allow the public GET,
-the browser's OPTIONS check, the protected POST, and fault replies. The outer
-POST uses `Content-Type: message/hpke-http-request` and `Cache-Control: no-store`.
-The browser must read outer `Content-Encoding` on GET and POST replies to
-check their coding. It is [not a CORS-safelisted response header](https://fetch.spec.whatwg.org/#cors-safelisted-response-header-name).
-Set `Access-Control-Expose-Headers: Content-Encoding` on these replies.
-Configure CORS before the HPKE handler or at a proxy. See the
-[Python CORS example](https://github.com/dualeai/hpke-http/blob/main/python/README.md#protect-an-asgi-app) and the
-[Fetch CORS rules](https://fetch.spec.whatwg.org/#http-cors-protocol).
+#### Response view
 
-The synthetic response represents authenticated status, headers, and body. It
-does not preserve outer URL history, redirect history, timing, or a cookie-jar
-side effect. `Set-Cookie` and `Set-Cookie2` are hidden at this boundary. The
-platform `Headers` object can combine other repeated fields. The low-level
-`Client` API preserves the exact ordered authenticated field list.
-`Response.clone()` and `ReadableStream.tee()` can buffer branches that a caller
-does not read. Consume or cancel each branch. An abort after Fetch returns,
-an early body cancel, or `hpkeFetch.close()` closes the protected stream.
+The returned `Response` has no URL history, redirect history, or timing. It hides
+`Set-Cookie` and `Set-Cookie2`, and no cookie jar changes. `Headers` can join repeated
+fields; the low-level API keeps their order and values.
+
+`Response.clone()` and `ReadableStream.tee()` can hold unread data in memory: read or
+cancel each branch. An abort, a body cancel, or `hpkeFetch.close()` stops a live
+reply.
 
 ### Low-level client transaction
 
+Your app supplies `serverPublicKey` (PEM text) and `sendEnvelope`. With a key
+record, use `ServerKey.fromRecord(body, trustedRoots)`.
+The transport must use HTTPS, send a POST with the content type `REQUEST_MEDIA_TYPE`,
+and read the complete HTTP response body.
+
 ```ts
-import { Client, initialize } from "@dualeai/hpke-http/node";
+import { Client, ServerKey, initialize } from "@dualeai/hpke-http/node";
 
 await initialize();
-const client = new Client(serverPublicKey, keyId, psk, pskId);
+const client = new Client(ServerKey.pinned(serverPublicKey), psk, pskId);
 try {
   const transaction = client.protect({
     method: "POST",
@@ -254,46 +333,53 @@ try {
 }
 ```
 
-`sendEnvelope` is the application's HTTPS transport in this low-level example.
-`openResponse` consumes the response capability. A failed transport attempt
-must not reuse the same envelope: call `Client.protect` again to create a fresh
-cryptographic attempt.
+`openResponse` uses the transaction's **response right**: it can check one matching
+reply. After a transport failure, make a new transaction; never send the old envelope
+again. The sections below use three record names: START holds the method or status and
+the headers, DATA holds body bytes, and END is the last record. See the
+[protocol terms](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#terms-used-below).
 
-To send a large or one-use body, call `client.beginStream(head)`. Send
-`writer.start`, pass each source byte cut to `writer.push(bytes)`, and send each
-returned `record`. Use `consumed` to pass any unconsumed bytes again. On source
-EOF, call `writer.finish()`, send its `end` bytes, then end the outer HTTP body.
-Its `intoOpener()` checks the reply. Close the writer and response right on
-failure. Rust keeps request record and zstd state; JavaScript handles only byte
-cuts and transport flow.
+#### Send a streamed request
 
-For a low-level live reply, call `transaction.intoOpener()`. For each network
-chunk, call `feed(chunk.subarray(offset, offset + 65536))`, add `consumed` to
-`offset`, and repeat until the whole chunk is used. This 64 KiB slice bounds
-the copy into WASM. Process each returned record; one chunk can hold several
-records. Finite DATA returns no record; `finishEof()` returns the finite response
-after END and real outer body EOF. Each `sse_data` record holds one complete
-clear block. For an SSE reply, the server calls
-`opened.startResponse(200, headers)` with one
-`text/event-stream` `Content-Type` and no logical `Content-Length` or
-`Content-Encoding`. Send `sealer.start`, then the result of `sealSseBlock(block)`
-for each complete LF-normalized block, then `finish()`. End the outer HTTP body
-after `finish()`. For a finite reply, call `sealFiniteBody(body)` once before
-`finish()`; an empty body gives no DATA record. Close both state objects on an
-early end.
+To send a large body or a source you can read only once:
+
+1. Call `const writer = client.beginStream(head)` and send `writer.start`.
+2. Pass source chunks to `writer.push(bytes)`. Send each returned `record`,
+   if present. Advance by `consumed` bytes and push any remaining bytes again.
+3. When the source ends, call `const finished = writer.finish()`. Send all
+   `finished.end` bytes; they contain any final DATA record and END.
+4. End the outer HTTP body. Then [read the reply](#read-a-reply-in-chunks).
+
+Close the writer, finished response right, and reader when you no longer need them.
+
+#### Read a reply in chunks
+
+To read records as they arrive, use `transaction.intoOpener()` instead of
+`openResponse()`. For a streamed upload, use `finished.intoOpener()`.
+
+1. For each network chunk, start with `offset = 0`.
+2. Call the reader's `feed(chunk.subarray(offset, offset + 65536))`. The 64 KiB
+   slice limits the copy into the engine.
+3. Process any returned record and add `consumed` to `offset`. Repeat until
+   the whole chunk is used; one chunk can hold several records.
+4. After the HTTP body ends, call `finishEof()` to check END and complete the reply.
+
+Each `sse_data` record holds one complete decrypted SSE block. The reader
+holds finite DATA internally and returns the finite reply from `finishEof()`.
+Close the reader if you stop early or a read fails.
 
 ### Low-level server and replay admission
 
-The TypeScript package does not provide a web-framework server adapter. A host
-can connect the staged `Server` API to its own HTTP stack. Read the full
-bounded outer POST body through real EOF before this one-shot call. The host
-must check the authenticated logical target before it calls its app:
+First read the [server duties](https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties): they are
+yours here. Read the complete outer POST body, within your size limit, before this
+call. You supply `resolvePsk`, `replayStore`, `enforceTargetPolicy` (check the app host,
+port, and path), `dispatch` (run the app), and `sendProtectedResponse`:
 
 ```ts
 import { Server, initialize } from "@dualeai/hpke-http/node";
 
 await initialize();
-const server = new Server(recipientPrivateKey, keyId);
+const server = new Server(serverPrivateKey, keyRecord);
 try {
   const preparsed = server.preparse(requestEnvelope);
   try {
@@ -324,99 +410,116 @@ try {
 }
 ```
 
-The host supplies `enforceTargetPolicy` to check the request authority and
-path against its configured logical origin and route. The engine checks the
-protected fields but does not set that host policy.
-
-Follow the [key switch order](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#hhkd-v2-key-record)
-for a planned change. Pass each other accepted private key and its public ID
-as a pair:
+- **GET:** return the bytes of `server.keyRecord` as `application/octet-stream`.
+- **Protected reply:** send status 200 and the content type `RESPONSE_MEDIA_TYPE`.
+- **Replay ID:** keep it until `retainUntilExclusive`, a Unix time in seconds.
+- **Key change:** follow the [steps](https://github.com/dualeai/hpke-http/blob/main/README.md#change-or-replace-a-key).
+  The last argument holds the other accepted keys, each with its record or public key:
 
 ```ts
-const server = new Server(bPrivateKey, bKeyId, {}, [[aPrivateKey, aKeyId]]);
+const server = new Server(bPrivateKey, bKeyRecord, {}, [[aPrivateKey, aKeyRecord]]);
 ```
 
-The HTTP host serves the HHKD v2 record for the advertised key; the Rust
-engine does no HTTP I/O.
+#### Receive a streamed request
 
-The replay operation must be one atomic reserve-if-absent decision shared by
-all workers that can receive the same credentials. Keep the reservation through
-the supplied exclusive Unix deadline. Report errors and uncertain outcomes as
-rejected. The engine checks the clock again after the store operation and never
-releases plaintext at or after the authenticated deadline.
+For a large upload, use the staged server reader:
 
-For a large upload, use the staged server reader. Collect the public prefix
-until `server.streamStartLength(prefix)` returns a length. Pass exactly that
-many bytes to `server.preparseStream(first)`. Resolve `pskId`, call
-`authenticate(psk)`, reserve `replayId`, then call `admit({ accepted })`.
-Feed the remaining outer bytes through `opened.feed(bytes)` and store each
-checked `data` block in temporary storage. Each call accepts at most 64 KiB;
-use `consumed` until all bytes pass. After `end` and true outer EOF, call
-`opened.finishEof()`. Check the logical target before dispatching the stored
-body to the application.
-The returned right can call `protectResponse` or `startResponse`. Close each
-stage on failure. This path uses `maxRequestBytes`, not the one-shot body limit.
+1. Collect the public prefix until `server.streamStartLength(prefix)` returns
+   the total prefix and START length. Collect that many bytes, then pass them
+   to `server.preparseStream(first)`.
+2. Look up the PSK using `pskId`, then call `authenticate(psk)`.
+3. Atomically reserve `replayId` and call `admit({ accepted })` with the result.
+4. Pass the remaining bytes to `opened.feed(bytes)`, at most 64 KiB per call.
+   Use `consumed` to advance through each chunk. Store each checked `data`
+   block in temporary storage.
+5. After `end` and the actual end of the HTTP body, call `opened.finishEof()`.
+6. Check the app's host, port, and path before calling it with `opened.head`
+   and the stored body.
+
+The returned response right can call `protectResponse` or `startResponse`.
+Close each stage on failure.
+
+#### Write a reply
+
+Use the response right from one-shot admission or the streamed `finishEof()`.
+Call its `startResponse(status, headers)` method to get `sealer`, then send `sealer.start`.
+
+- For SSE, use status 200, one `text/event-stream` `Content-Type`, and no logical
+  `Content-Length` or `Content-Encoding`. Send `sealer.sealSseBlock(block)`
+  for each complete block with line-feed (LF) line endings.
+- For a finite reply, call `sealer.sealFiniteBody(body)` once, even for an empty
+  body. Send its result if present; an empty body gives no DATA record.
+
+Send the END bytes from `sealer.finish()`, then end the outer HTTP body.
+Close the response right and sealer on an early end.
 
 ### HTTP boundary rules
 
-The [central specification](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#data-coding-and-logical-http-checks)
-defines logical HTTP fields and target checks. The low-level API keeps
-ordered repeated fields; Fetch has its own header view.
+The [field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#data-coding-and-logical-http-checks)
+define the allowed app headers and targets.
 
-The Fetch adapter removes transport-only request fields: `Connection` and every
-field it names, `Content-Length`, `Expect`, `Host`, `Keep-Alive`, proxy
-authentication fields, `Proxy-Connection`, `TE`, `Trailer`, `Transfer-Encoding`,
-`Upgrade`, and `Accept-Encoding`.
+The Fetch adapter removes these request fields, because they belong to the transport:
+`Connection` and every field it names, `Content-Length`, `Expect`, `Host`,
+`Keep-Alive`, proxy authentication fields, `Proxy-Connection`, `TE`, `Trailer`,
+`Transfer-Encoding`, `Upgrade`, and `Accept-Encoding`.
 
-Logical requests and responses accept only absent or identity
-`Content-Encoding`. The adapter does not decompress authenticated logical bytes
-outside the body bound. Native zstd record coding is separate from this HTTP
-representation field. Native Fetch can decode an outer response while it keeps
-encoded response metadata, so the adapter bounds the bytes actually yielded by
-Fetch instead of trusting outer `Content-Length`.
+It refuses an app `Content-Encoding` other than identity. The low-level API passes this
+field on and does not decode the body; an SSE reply cannot have it.
 
 ### Errors and lifecycle
 
-`ProtocolError.code` uses the Rust engine's stable language-neutral codes:
+An app 4xx or 5xx is a normal `Response`: check `ok` or `status`. A failed call rejects
+with one of these:
 
-- configuration and parsing: `invalid_configuration`, `limit_exceeded`,
-  `malformed_envelope`, `unsupported_version`, `unsupported_suite`, and
-  `unsupported_method`;
-- credentials and authentication: `unknown_recipient_key`,
-  `invalid_credential`, and `authentication_failed`;
-- replay and time: `replay_rejected`, `invalid_request_time`,
-  `replay_decision_mismatch`, and `clock_unavailable`;
-- platform or local operations: `entropy_unavailable` and `crypto_failure`.
+| Error | Meaning |
+| --- | --- |
+| `FetchTransportError` | The key GET, the POST, or the app URL is wrong. See its `code` below. |
+| `ProtocolError` | A check of the engine failed. See its `code` below. |
+| `StateError` (`state_consumed`) | The object is closed or already used, or `openResponse` got an SSE reply |
+| `InitializationError` | The add-on or WASM file is missing or has another version, or `initialize()` did not finish |
+| `TypeError` | An argument has the wrong type, or native Fetch refused the input |
+| The reason of your `signal` | Often `AbortError` or `TimeoutError` |
+| `Error` with no `code` | The key GET reached `getTimeoutMs` |
 
-`StateError` uses `state_consumed`. `InitializationError` reports an unavailable
-or mismatched WASM module. `FetchTransportError.code` distinguishes invalid
-targets, request body bounds, network failure, invalid outer status or media
-type, unsupported authenticated content coding, and authenticated responses
-that Web Fetch cannot represent. Key failures use `discovery_network`,
-`discovery_status`, `discovery_response`, or `discovery_expired`. Only
-`discovery_status` has a `statusCode`. A bad GET sends no POST or plaintext
-fallback. Protected response
-record bounds use `ProtocolError`.
+Codes of `FetchTransportError`. The
+[Python table](https://github.com/dualeai/hpke-http/blob/main/python/README.md#troubleshooting) gives the checks for the
+shared codes and for each `outer_status` of the Python server:
 
-Every live client, server, request stage, response right, and `HpkeFetch` has an idempotent
-`close()` method. Close objects promptly; do not depend on JavaScript garbage
-collection for credential or continuation cleanup.
+| `code` | Cause |
+| --- | --- |
+| `invalid_target` | The app URL is not HTTPS, or is on another origin |
+| `discovery_network`, `discovery_status`, `discovery_response` | The key GET failed. In a browser, missing [CORS](#browser-cors-and-proxies) headers give `discovery_network`. `discovery_status` sets `statusCode`. `discovery_response` can also mean that a field of the app request is not valid, such as a path with `%2F`. |
+| `discovery_expired` | The lease ended before the POST started. Make a new call. |
+| `untrusted_key`, `expired_key`, `unsupported_key_record` | The client refused the key record |
+| `request_too_large` | The body is too large to send from memory |
+| `network_error` | The POST or its reply failed. The app may have run. |
+| `outer_status`, `outer_content_type`, `outer_content_encoding` | The endpoint or a proxy did not send a protected reply. The message gives the status. |
+| `inner_content_encoding`, `invalid_inner_response` | The app request or reply has a content coding, or the reply is not a valid Fetch response |
 
-The package does not parse SSE fields or reconnect on its own. A reconnect
-needs a fresh protected request. After a lost reply, the caller does not know
-whether the app ran.
+Codes of `ProtocolError`:
+
+| `code` | Cause |
+| --- | --- |
+| `invalid_configuration` | A key, PSK, PSK ID, limit, or message field is not valid |
+| `limit_exceeded` | A request or reply is over a limit |
+| `malformed_envelope`, `unsupported_version`, `unsupported_suite` | The message cannot be read |
+| `unsupported_method` | The method is not supported. Write it in capitals: Fetch does not change `patch`. |
+| `untrusted_key`, `expired_key`, `unsupported_key_record` | `ServerKey.fromRecord` refused the record. `protect` and `beginStream` also give `expired_key` when the lease ends: get a new record and make a new `Client`. |
+| `unknown_recipient_key`, `invalid_credential`, `authentication_failed` | The key, the PSK, or the message is wrong |
+| `replay_rejected`, `invalid_request_time`, `replay_decision_mismatch`, `clock_unavailable` | The replay or time check failed |
+| `entropy_unavailable`, `crypto_failure`, `native_error` | The platform or the native module failed |
+
+Call `close()` on each client, server, endpoint, writer, reader, request stage, response
+right, and `HpkeFetch` when you finish. A second call has no effect. Do not rely on
+garbage collection.
 
 ## Development
 
-Set up Rust and the WASM target as shown in the repository README. Then run
-`make install-deps-typescript install-wasm-bindgen test-typescript` from the
-repository root. The test target builds the WASM package, runs the Node facade
-tests, and runs a browser smoke test. That test covers pinned and discovered
-calls, checked SSE, aborts, and CORS over local HTTPS. It requires Chrome or
-Chromium; set `CHROME_BIN` when it is not in a standard path.
+Set up the tools as shown in the
+[repository README](https://github.com/dualeai/hpke-http/blob/main/README.md#development). Then run
+`make install-deps-typescript install-wasm-bindgen test-typescript` from the repository
+root. This builds the WASM module and the add-on, runs the Node.js tests, and runs the
+browser tests over local HTTPS.
 
-Run `make package-typescript smoke-typescript` to check the packed npm archive
-with Vite 8.2.2 and Chrome. This also checks browser initialization under a
-restrictive test CSP. A deployed site's own CSP needs its own integration check.
-The standalone `npm run check` builds the generated WASM types first and needs
-the same Rust and wasm-bindgen tools as `build`.
+`make package-typescript smoke-typescript` checks the npm archive in Node.js, and in
+Chrome with Vite.

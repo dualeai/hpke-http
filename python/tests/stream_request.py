@@ -1,4 +1,4 @@
-"""Read one v3 request body in adapter tests."""
+"""Read one v4 request body in adapter tests."""
 
 from dataclasses import dataclass
 

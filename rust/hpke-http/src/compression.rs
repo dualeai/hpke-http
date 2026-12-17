@@ -14,7 +14,17 @@ pub(crate) const RAW: u8 = 0;
 /// Zstd DATA bytes.
 pub(crate) const ZSTD: u8 = 1;
 
-/// Compress only when the coded record is shorter than its clear data.
+// TODO: ruzstd 0.9.1 spends about 85 % of a small record (15 microseconds for 180 B) on setup. It
+// builds the predefined FSE tables for each frame but does not use them, and it zeroes a 128 KiB
+// window. On random data it compresses at about 100 MB/s, because its match search never skips
+// ahead. Both need a fix in ruzstd. Sources: https://github.com/KillingSpark/zstd-rs/issues/143
+// and https://github.com/KillingSpark/zstd-rs/issues/144
+// NOTE: The `zstd` crate (bindings to the C library) is the main alternative. With a reused
+// context, its level 1 has no such setup cost and passes random data at several GB/s. Native
+// builds already need a C compiler for AWS-LC; the browser build would need clang with the wasm32
+// target. The compressed bytes would change, but not the format, because any zstd frame is valid.
+// Source: https://github.com/gyscos/zstd-rs
+/// Compress a body of at least 64 bytes, and use the result only if it is shorter.
 pub(crate) fn encode(body: &[u8]) -> (u8, Cow<'_, [u8]>) {
     if body.len() < 64 {
         return (RAW, Cow::Borrowed(body));
@@ -30,23 +40,14 @@ pub(crate) fn encode(body: &[u8]) -> (u8, Cow<'_, [u8]>) {
 /// Decode one bounded record. The caller checks the total clear-body limit.
 pub(crate) fn decode(kind: u8, body: &[u8], max_clear: usize) -> Result<Vec<u8>, Error> {
     match kind {
-        RAW => {
-            if body.is_empty() || body.len() > max_clear {
-                return Err(if body.is_empty() {
-                    Error::MalformedEnvelope
-                } else {
-                    Error::LimitExceeded
-                });
-            }
-            Ok(body.to_vec())
-        }
+        _ if body.is_empty() => Err(Error::MalformedEnvelope),
+        RAW if body.len() > max_clear => Err(Error::LimitExceeded),
+        RAW => Ok(body.to_vec()),
         ZSTD => {
-            if body.is_empty() {
-                return Err(Error::MalformedEnvelope);
-            }
             let mut decoder =
                 StreamingDecoder::new_with_max_window_size(body, max_clear.max(1024 * 1024) as u64)
                     .map_err(|_| Error::MalformedEnvelope)?;
+            // Zero can also mean that the frame gives no size.
             let declared_size = decoder.decoder.content_size();
             if declared_size > max_clear as u64 {
                 return Err(Error::LimitExceeded);
@@ -65,16 +66,13 @@ pub(crate) fn decode(kind: u8, body: &[u8], max_clear: usize) -> Result<Vec<u8>,
                 }
                 output.extend_from_slice(&buffer[..count]);
             }
-            if declared_size != 0 && declared_size != output.len() as u64 {
-                return Err(Error::MalformedEnvelope);
-            }
-            if decoder.decoder.get_checksum_from_data().is_some()
-                && decoder.decoder.get_checksum_from_data()
-                    != decoder.decoder.get_calculated_checksum()
+            // `ruzstd` reads the checksum but does not compare it.
+            let checksum = decoder.decoder.get_checksum_from_data();
+            if output.is_empty()
+                || (declared_size != 0 && declared_size != output.len() as u64)
+                || (checksum.is_some() && checksum != decoder.decoder.get_calculated_checksum())
+                || !decoder.into_inner().is_empty()
             {
-                return Err(Error::MalformedEnvelope);
-            }
-            if output.is_empty() || !decoder.into_inner().is_empty() {
                 return Err(Error::MalformedEnvelope);
             }
             Ok(output)

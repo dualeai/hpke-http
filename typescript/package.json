@@ -1,7 +1,7 @@
 {
   "name": "@dualeai/hpke-http",
   "version": "0.1.0",
-  "description": "HPKE requests and checked live response records for TypeScript, backed by Rust/WASM",
+  "description": "HPKE requests and checked live response records for TypeScript, backed by Rust",
   "license": "Apache-2.0",
   "keywords": [
     "hpke",
@@ -22,7 +22,7 @@
   "type": "module",
   "sideEffects": false,
   "engines": {
-    "node": ">=24 <25"
+    "node": "24 || 26"
   },
   "exports": {
     "./browser": {
@@ -36,6 +36,7 @@
   },
   "files": [
     "dist",
+    "_native/index.*",
     "_wasm",
     "LICENSE",
     "README.md"
@@ -43,22 +44,37 @@
   "scripts": {
     "clean": "node scripts/clean.mjs",
     "generate:version": "node scripts/generate-version.mjs",
+    "build:addon": "napi build --platform --profile addon --esm --manifest-path addon/Cargo.toml --output-dir _native",
     "build:wasm": "node scripts/build-wasm.mjs",
     "build:ts": "npm run generate:version && tsc -p tsconfig.json",
-    "build": "npm run clean && npm run build:wasm && npm run build:ts",
-    "check": "npm run build:wasm && npm run generate:version && tsc -p tsconfig.json --noEmit",
+    "build": "npm run clean && npm run build:wasm && npm run build:addon && npm run build:ts",
     "test:node": "node --test test/*.test.mjs",
     "test:browser": "node scripts/test-browser.mjs",
     "test": "npm run test:node && npm run test:browser",
     "benchmark": "vitest bench --run",
     "prepack": "npm run build"
   },
-  "devDependencies": {
-    "@codspeed/vitest-plugin": "5.7.1",
-    "@types/node": "24.13.6",
-    "typescript": "7.0.2",
-    "vite8": "npm:vite@8.2.2",
-    "vitest": "4.1.11"
+  "napi": {
+    "binaryName": "hpke_http",
+    "targets": [
+      "aarch64-apple-darwin",
+      "aarch64-unknown-linux-gnu",
+      "aarch64-unknown-linux-musl",
+      "x86_64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "x86_64-unknown-linux-musl"
+    ]
   },
-  "packageManager": "npm@11.19.1"
+  "publishConfig": {
+    "access": "public"
+  },
+  "devDependencies": {
+    "@codspeed/vitest-plugin": "6.1.1",
+    "@napi-rs/cli": "3.12.0",
+    "@types/node": "24.19.5",
+    "typescript": "7.0.2",
+    "vite": "8.4.4",
+    "vitest": "4.1.12"
+  },
+  "packageManager": "npm@11.21.3"
 }
