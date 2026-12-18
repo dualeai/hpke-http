@@ -65,7 +65,9 @@ from hpke_http.transport import (
 
 _DEFAULT_LIMITS = Limits()
 _CLIENT_ERROR_STATUS = 400
-_FORBIDDEN_OPTIONS = {"auth", "base_url", "cookie_jar", "cookies", "headers", "transport_endpoint"}
+# "middlewares": a client middleware can add credentials, or send the one-use sealed body again.
+# Source: https://docs.aiohttp.org/en/stable/client_advanced.html#client-middleware
+_FORBIDDEN_OPTIONS = {"auth", "base_url", "cookie_jar", "cookies", "headers", "middlewares", "transport_endpoint"}
 
 
 class HPKEResponse:
@@ -187,7 +189,9 @@ class DiscoveredEndpoint:
     ``trusted_roots`` holds the root public keys of the service as PEM text.
     The client uses only a server key that one of them signed.
     ``get_timeout_s`` limits one key GET, in seconds. Set connector and session
-    options here. Make and use this source inside one running event loop. A
+    options here. Options that add credentials, cookies, headers, client
+    middlewares, a base URL, or proxy state from the environment raise
+    ``ValueError``. Make and use this source inside one running event loop. A
     cancelled caller does not stop a GET needed by other callers.
 
     Raises:
@@ -235,11 +239,10 @@ class DiscoveredEndpoint:
                 raise_for_status=False,
                 timeout=self._http.timeout,
             )
-        # TODO: On Python 3.10 an aiohttp total timeout escapes this except and the one below as asyncio.TimeoutError.
-        # For it, aiohttp raises asyncio.TimeoutError, which on 3.10 is not the built-in TimeoutError.
-        # Catch asyncio.TimeoutError, which is the built-in TimeoutError from 3.11.
+        # On Python 3.10 an aiohttp total timeout raises asyncio.TimeoutError.
+        # From 3.11 it is the built-in TimeoutError.
         # Source: https://docs.aiohttp.org/en/stable/client_reference.html#aiohttp.ServerTimeoutError
-        except (aiohttp.ClientError, TimeoutError) as error:
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
             raise TransportError("discovery_network", "key GET failed") from error
         try:
             validate_key_response(
@@ -248,7 +251,7 @@ class DiscoveredEndpoint:
                 response.headers.getall("content-encoding", ()),
             )
             return await read_key_record(response.content.iter_chunked(64 * 1024), self._trusted_roots)
-        except (aiohttp.ClientError, TimeoutError) as error:
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
             raise TransportError("discovery_network", "key GET failed") from error
         finally:
             response.close()
@@ -285,8 +288,8 @@ class HPKEClientSession:
     the client then owns its outer session. Set connector and
     session options on that client, and make it inside a running event loop.
     Request URLs must have the origin of the endpoint, or ``target_origin`` if
-    you set it. Session default credentials, cookies,
-    headers, and environment proxy state are rejected or disabled. This is a
+    you set it. Session default credentials, cookies, headers, client
+    middlewares, and environment proxy state are rejected or disabled. This is a
     supported subset, not a drop-in ``ClientSession``.
     Every body uses protected records.
     """
@@ -603,11 +606,10 @@ class HPKEClientSession:
                     raise_for_status=False,
                     timeout=chosen_timeout,
                 )
-            # TODO: On Python 3.10 an aiohttp total timeout escapes as asyncio.TimeoutError, not TransportError.
-            # For it, aiohttp raises asyncio.TimeoutError, which on 3.10 is not the built-in TimeoutError.
-            # Catch asyncio.TimeoutError, which is the built-in TimeoutError from 3.11.
+            # On Python 3.10 an aiohttp total timeout raises asyncio.TimeoutError.
+            # From 3.11 it is the built-in TimeoutError.
             # Source: https://docs.aiohttp.org/en/stable/client_reference.html#aiohttp.ServerTimeoutError
-            except (aiohttp.ClientError, TimeoutError) as error:
+            except (aiohttp.ClientError, asyncio.TimeoutError) as error:
                 # aiohttp wraps request-body errors in a connection error.
                 cause = error.__cause__
                 if isinstance(cause, (TransportError, ProtocolError)):
@@ -640,11 +642,8 @@ class HPKEClientSession:
                     outer.close()
                 raise
         finally:
-            # TODO: A cancel can raise "RuntimeError: Already borrowed", not CancelledError, and skip the cleanup below.
-            # aiohttp cancels its body writer task but does not wait, so sealer.push can still run in a worker thread.
-            # PyO3 then refuses this second borrow. Many cancels during an upload get this error, also with small parts:
-            # the writer often waits for the worker that seals a record, and runs the other pushes on the event loop.
-            # Close the sealer only after the writer task ends. Source: https://pyo3.rs/v0.30.1/free-threading.html
+            # aiohttp runs outer_data in its body writer task, and cancels that task with no wait: a push can still
+            # run in a worker thread. close() is safe then: that push gives no record.
             sealer.close()
             for right in response_right:
                 right.close()

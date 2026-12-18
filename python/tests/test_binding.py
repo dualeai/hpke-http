@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import importlib
 import importlib.machinery
+import os
+import sys
 import time
 import tracemalloc
 from array import array
 from collections.abc import Callable
 from dataclasses import replace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -21,10 +23,15 @@ from hpke_http import (
     Header,
     Limits,
     Method,
+    OpenedStreamRequest,
+    PreparsedRequest,
+    PreparsedStreamRequest,
     ProtocolError,
     Request,
     RequestHead,
     Response,
+    ResponseOpener,
+    ResponseSealer,
     Server,
     ServerKey,
     SseSplitter,
@@ -35,9 +42,10 @@ from hpke_http import (
     public_key_from_private,
 )
 from hpke_http.keys import sign_key_record
-from hpke_http.protocol import validate_build_info
+from hpke_http.protocol import StreamRequestSealer, validate_build_info
 from hpke_http.testing import make_local_keys
 from tests.local_keys import record_body
+from tests.worker_gate import close_before_each_step, during_native_call
 
 KEY_ID = b"primary-2026-09"
 PSK = b"a 32-byte minimum test credential!"
@@ -533,3 +541,179 @@ def test_client_and_server_context_managers_close() -> None:
         assert not server.closed
     assert client.closed
     assert server.closed
+
+
+_STREAM_HEAD = RequestHead(Method.POST, "api.example.test", "/items")
+
+
+def _opened_after_end() -> OpenedStreamRequest:
+    client, server = _engines()
+    writer, first = client.begin_stream(_STREAM_HEAD)
+    end, opener = writer.finish()
+    opener.close()
+    opened = server.preparse_stream(first).authenticate(PSK).admit(accepted=True)
+    opened.feed(end)
+    return opened
+
+
+def _stream_response_right() -> StreamResponseRight:
+    return _opened_after_end().finish_eof()
+
+
+def _push_case() -> tuple[Callable[[], object], Callable[[], object]]:
+    sealer, _first = _engines()[0].begin_stream(_STREAM_HEAD)
+    part = os.urandom(64 * 1024)  # fills one record, as a worker push of the adapters does
+    return lambda: sealer.push(part), sealer.close
+
+
+def _seal_finite_body_case() -> tuple[Callable[[], object], Callable[[], object]]:
+    sealer, _start = _stream_response_right().into_sealer(200, ())
+    body = os.urandom(4 * 1024 * 1024)
+    return lambda: sealer.seal_finite_body(body), sealer.close
+
+
+def _seal_sse_block_case() -> tuple[Callable[[], object], Callable[[], object]]:
+    sealer, _start = _stream_response_right().into_sealer(200, (Header("content-type", "text/event-stream"),))
+    block = b"data: " + os.urandom(2 * 1024 * 1024).hex().encode() + b"\n\n"
+    return lambda: sealer.seal_sse_block(block), sealer.close
+
+
+def _protect_response_case() -> tuple[Callable[[], object], Callable[[], object], Callable[[], bool]]:
+    right = _stream_response_right()
+    response = Response(200, (), os.urandom(4 * 1024 * 1024))
+    # The facade has no check of its own here, so the native `consumed` state shows that the call has started.
+    return lambda: right.protect_response(response), right.close, lambda: right.response_consumed
+
+
+def _finish_case() -> tuple[Callable[[], object], Callable[[], object]]:
+    sealer, _first = _engines()[0].begin_stream(_STREAM_HEAD)
+    assert sealer.push(os.urandom(64 * 1024 - 1)) == (64 * 1024 - 1, None)  # finish() then seals 64 KiB - 1
+    return sealer.finish, sealer.close
+
+
+@pytest.mark.parametrize(
+    "make", [_push_case, _seal_finite_body_case, _seal_sse_block_case, _protect_response_case, _finish_case]
+)
+def test_close_from_another_thread_during_a_native_call_does_not_raise(
+    make: Callable[[], tuple[Callable[[], object], Callable[[], object]]]
+    | Callable[[], tuple[Callable[[], object], Callable[[], object], Callable[[], bool]]],
+) -> None:
+    closed, outcome = during_native_call(make)
+    assert closed is None, f"close() during the call raised {closed!r}"
+    # The call in flight ends with the library's own error, and gives no output after close().
+    assert isinstance(outcome, StateError), repr(outcome)
+
+
+def test_a_getter_during_a_native_call_does_not_raise() -> None:
+    def make() -> tuple[Callable[[], object], Callable[[], object]]:
+        right = _stream_response_right()
+        response = Response(200, (), os.urandom(4 * 1024 * 1024))
+        return lambda: right.protect_response(response), lambda: right.response_consumed
+
+    consumed, outcome = during_native_call(make)
+    assert consumed is True
+    assert isinstance(outcome, bytes)
+
+
+def test_a_second_call_during_a_native_call_is_a_state_error() -> None:
+    def make() -> tuple[Callable[[], object], Callable[[], object]]:
+        sealer, _first = _engines()[0].begin_stream(_STREAM_HEAD)
+        part = os.urandom(64 * 1024)
+        return lambda: sealer.push(part), lambda: sealer.push(b"x")
+
+    second, first = during_native_call(make)
+    assert isinstance(second, StateError), repr(second)
+    assert str(second) == "object is in use by another call"
+    # The error closed the writer, so the first push gives no record either.
+    assert isinstance(first, StateError), repr(first)
+
+
+def test_close_during_finish_eof_gives_no_response_right() -> None:
+    # The profiler reports the native call just before it runs: close() there, as another thread can.
+    opened = _opened_after_end()
+
+    def close_at_the_native_call(_frame: object, event: str, arg: object) -> None:
+        if event == "c_call" and getattr(arg, "__name__", "") == "finish_eof":
+            sys.setprofile(None)
+            opened.close()
+
+    previous = sys.getprofile()
+    sys.setprofile(close_at_the_native_call)
+    try:
+        with pytest.raises(StateError):
+            opened.finish_eof()
+    finally:
+        sys.setprofile(previous)
+
+
+def _stream_start(client: Client) -> bytes:
+    sealer, first = client.begin_stream(_STREAM_HEAD)
+    sealer.close()
+    return first
+
+
+def _stage(kind: str) -> PreparsedRequest | PreparsedStreamRequest:
+    client, server = _engines()
+    if kind == "stream":
+        return server.preparse_stream(_stream_start(client))
+    return server.preparse(client.protect(_request()).envelope)
+
+
+def test_a_server_closed_at_each_step_of_open_gives_a_result_or_a_state_error() -> None:
+    # The facade must read each field once: a close() from another thread between two reads must not give
+    # AttributeError.
+    first = _stream_start(_engines()[0])
+
+    def make() -> tuple[Callable[[], object], Callable[[], object]]:
+        server = _engines()[1]
+        return lambda: server.preparse_stream(first), server.close
+
+    assert close_before_each_step(Server._open, make) >= 2  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("kind", ["complete", "stream"])
+def test_a_stage_closed_at_each_step_of_authenticate_gives_a_result_or_a_state_error(kind: str) -> None:
+    owner = PreparsedStreamRequest if kind == "stream" else PreparsedRequest
+
+    def make() -> tuple[Callable[[], object], Callable[[], object]]:
+        stage = _stage(kind)
+        return lambda: stage.authenticate(PSK), stage.close
+
+    assert close_before_each_step(owner.authenticate, make) >= 2
+
+
+def test_consumed_of_a_stage_closed_at_each_step_is_a_bool() -> None:
+    def make() -> tuple[Callable[[], object], Callable[[], object]]:
+        client, server = _engines()
+        stage = server.preparse(client.protect(_request()).envelope)
+
+        def call() -> None:
+            assert isinstance(stage.consumed, bool)
+
+        return call, stage.close
+
+    getter = PreparsedRequest.consumed.fget
+    assert getter is not None
+    assert close_before_each_step(getter, make) >= 1
+
+
+@pytest.mark.parametrize(
+    ("owner", "method", "factory"),
+    [
+        (StreamRequestSealer, "close", lambda: _engines()[0].begin_stream(_STREAM_HEAD)[0]),
+        (ResponseSealer, "close", lambda: _stream_response_right().into_sealer(200, ())[0]),
+        (OpenedStreamRequest, "close", _opened_after_end),
+        (ResponseOpener, "close", lambda: _engines()[0].protect(_request()).into_opener()),
+        (SseSplitter, "close", lambda: SseSplitter(1024)),
+        (SseSplitter, "finish", lambda: SseSplitter(1024)),
+    ],
+)
+def test_a_close_from_another_thread_at_each_step_of_close_does_not_raise(
+    owner: type, method: str, factory: Callable[[], Any]
+) -> None:
+    def make() -> tuple[Callable[[], object], Callable[[], object]]:
+        item = factory()
+        return getattr(item, method), item.close
+
+    # A close must never raise, not even StateError.
+    assert close_before_each_step(getattr(owner, method), make, allowed=()) >= 2

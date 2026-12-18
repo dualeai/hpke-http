@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
+import os
+import tempfile
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Literal, NoReturn, cast
+from typing import Any, Literal, NoReturn, cast
 
+import anyio
 import pytest
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from hpke_http import (
+    AuthenticatedStreamRequest,
     CheckedRecord,
     Client,
     Header,
@@ -21,11 +27,16 @@ from hpke_http import (
     ProtocolError,
     Request,
     Response,
+    ResponseSealer,
     ServerKey,
+    SseSplitter,
+    StreamResponseRight,
 )
+from hpke_http.middleware import fastapi as fastapi_middleware
 from hpke_http.middleware.fastapi import HPKEMiddleware, PSKResolver, ReplayAdmitter
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE
+from tests.worker_gate import WorkerGate
 
 KEY_ID = b"primary-2026-09"
 PSK = b"a 32-byte minimum test credential!"
@@ -284,6 +295,375 @@ async def test_asgi_receive_finishes_after_final_response_body(mode: Literal["fi
         assert resumed.is_set()
         assert messages[0]["status"] == 200
         assert messages[-1]["more_body"] is False
+
+
+@pytest.mark.asyncio
+async def test_asgi_task_that_outlives_the_call_cannot_send_or_read() -> None:
+    kept: list[tuple[Receive, Send]] = []
+
+    async def app(_scope: Scope, receive: Receive, send: Send) -> None:
+        kept.append((receive, send))  # as a task that the app starts and that runs after the app ends
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"data: one\n\n", "more_body": False})
+
+    request = Request(method=Method.POST, authority="api.example.test", path="/items", body=b"x" * 4096)
+    with _exchange(app, request) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope)
+        sent = len(messages)
+        receive, send = kept[0]
+        with pytest.raises(OSError, match="protected response is closed"):
+            await send({"type": "http.response.body", "body": b"data: late\n\n", "more_body": False})
+        assert await receive() == {"type": "http.disconnect"}
+    assert messages[0]["status"] == 200
+    assert len(messages) == sent
+
+
+async def _result_within(task: asyncio.Future[Any], seconds: float = 5) -> object:
+    """Return what the task returned or raised.
+
+    Never cancel the task: a middleware that waits through cancels, as it must for its app task, would then hang the
+    test instead of failing it.
+    """
+    done, _pending = await asyncio.wait({task}, timeout=seconds)
+    assert done, "the call did not end"
+    if task.cancelled():
+        return asyncio.CancelledError()
+    error = task.exception()
+    return error if error is not None else task.result()
+
+
+_BIG_SSE = (b"data: " + b"y" * (16 * 1024 - 8) + b"\n\n") * 32
+
+
+# Each site holds another worker call. One site is enough for the anyio cancel, which repeats on each loop turn.
+@pytest.mark.parametrize(
+    ("site", "cancel_kind"), [("sse", "anyio"), ("finite", "task"), ("into_sealer", "task"), ("spool", "task")]
+)
+@pytest.mark.asyncio
+async def test_cancelled_call_waits_for_the_app_task_before_any_close(
+    site: Literal["sse", "finite", "into_sealer", "spool"],
+    cancel_kind: Literal["task", "anyio"],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The host cancels the middleware call while the app task waits for a worker thread. No close may run while
+    # the worker holds the object, and the app task must not outlive the call. anyio sends the cancel again on each
+    # loop turn, as BaseHTTPMiddleware and anyio.fail_after do.
+    gate = WorkerGate()
+    held: dict[str, tuple[Any, str]] = {
+        "sse": (ResponseSealer, "seal_sse_block"),
+        "finite": (StreamResponseRight, "protect_response"),
+        "into_sealer": (StreamResponseRight, "into_sealer"),
+        "spool": (tempfile.SpooledTemporaryFile, "read"),
+    }
+    owner, name = held[site]
+    monkeypatch.setattr(owner, name, gate.hold(getattr(owner, name)))
+    for cls, method in (
+        (ResponseSealer, "close"),
+        (SseSplitter, "close"),
+        (StreamResponseRight, "close"),
+        (tempfile.SpooledTemporaryFile, "__exit__"),
+        (tempfile.SpooledTemporaryFile, "close"),
+        (fastapi_middleware._ResponseSink, "close"),  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    ):
+        monkeypatch.setattr(cls, method, gate.watch(f"{cls.__name__}.{method}", getattr(cls, method)))
+    app_tasks: list[asyncio.Task[Any]] = []
+
+    async def app(_scope: Scope, receive: Receive, send: Send) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        app_tasks.append(task)
+        if site == "spool":
+            while (await receive()).get("more_body", False):
+                pass
+        sse = site in {"sse", "into_sealer"}
+        headers = [(b"content-type", b"text/event-stream")] if sse else []
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        if not sse:
+            await send({"type": "http.response.body", "body": os.urandom(256 * 1024), "more_body": False})
+            return
+        while True:
+            await send({"type": "http.response.body", "body": _BIG_SSE, "more_body": True})
+
+    # Over 256 KiB, the request body goes to a file on disk, which needs a worker thread.
+    body = os.urandom(1024 * 1024) if site == "spool" else b""
+    request = Request(method=Method.POST, authority="api.example.test", path="/items", body=body)
+    app_running_at_end: list[bool] = []
+    scopes: list[anyio.CancelScope] = []
+
+    with _exchange(app, request) as (middleware, protected):
+
+        async def call() -> None:
+            try:
+                with anyio.CancelScope() as scope:
+                    scopes.append(scope)
+                    await _invoke(middleware, protected.envelope)
+            finally:
+                app_running_at_end.append(any(not task.done() for task in app_tasks))
+
+        task = asyncio.ensure_future(call())
+        try:
+            assert await asyncio.to_thread(gate.inside.wait, 5)
+            if cancel_kind == "task":
+                task.cancel()
+            else:
+                scopes[0].cancel()
+            for _ in range(200):  # the call's cleanup runs now, while the worker call is held
+                await asyncio.sleep(0)
+            gate.release.set()
+            outcome = await _result_within(task)
+        finally:
+            gate.release.set()
+            for app_task in app_tasks:
+                app_task.cancel()
+            await asyncio.gather(*app_tasks, return_exceptions=True)
+            task.cancel()
+            await asyncio.wait({task}, timeout=5)
+    assert gate.closes_inside == []
+    expected = {"task": asyncio.CancelledError, "anyio": type(None)}[cancel_kind]
+    assert isinstance(outcome, expected), outcome
+    sinks = [item for item in gate.closed if type(item).__name__ == "_ResponseSink"]
+    assert len(sinks) == 1  # the close ran, also under repeated anyio cancels
+    assert app_running_at_end == [False]  # so no app task can seal or send after the call
+
+
+@pytest.mark.parametrize("site", ["into_sealer", "sse_finish", "outer_send"])
+@pytest.mark.asyncio
+async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
+    site: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A task that the app starts can outlive the app and the call. Its worker call, or its outer send, ends after
+    # the call ended. The next outer send must raise OSError, and nothing may go out after the end.
+    gate = WorkerGate()
+    held: dict[str, tuple[Any, str]] = {
+        "into_sealer": (StreamResponseRight, "into_sealer"),
+        "sse_finish": (ResponseSealer, "finish"),
+    }
+    if site in held:
+        owner, name = held[site]
+        monkeypatch.setattr(owner, name, gate.hold_after(getattr(owner, name)))
+    monkeypatch.setattr(ResponseSealer, "close", gate.watch("ResponseSealer.close", ResponseSealer.close))
+    outer_held = asyncio.Event()
+    outer_release = asyncio.Event()
+    call_ended = False
+    late: list[str] = []
+    children: list[asyncio.Future[Any]] = []
+
+    async def outer_send(message: Message) -> None:
+        if call_ended:
+            late.append(message["type"])
+        if site == "outer_send" and message["type"] == "http.response.start":
+            outer_held.set()
+            await outer_release.wait()
+
+    async def child(send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+        if site == "sse_finish":
+            await send({"type": "http.response.body", "body": b"data: x\n\n", "more_body": False})
+
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        children.append(asyncio.ensure_future(child(send)))
+        # The app ends while its task waits: the call then ends too.
+        if site == "outer_send":
+            await outer_held.wait()
+        else:
+            assert await asyncio.to_thread(gate.inside.wait, 5)
+
+    with _exchange(app) as (middleware, protected):
+        try:
+            with contextlib.suppress(RuntimeError):  # "protected response ended without END"
+                await _invoke(middleware, protected.envelope, send=outer_send)
+            call_ended = True
+        finally:
+            gate.release.set()
+            outer_release.set()
+        outcome = (await asyncio.wait_for(asyncio.gather(*children, return_exceptions=True), 5))[0]
+    assert isinstance(outcome, OSError), repr(outcome)
+    assert str(outcome) == "protected response is closed"
+    assert late == []
+    if site == "into_sealer":
+        sealer = cast(tuple[ResponseSealer, bytes], gate.results[0])[0]
+        assert sealer in gate.closed
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_closes_the_result_of_a_finished_worker_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The worker call ended, but its result is not delivered yet when the cancel comes. The result holds key
+    # material (an authenticated request), and nobody gets it: it must be closed.
+    gate = WorkerGate()
+    monkeypatch.setattr(PreparsedStreamRequest, "authenticate", gate.hold_after(PreparsedStreamRequest.authenticate))
+    monkeypatch.setattr(AuthenticatedStreamRequest, "close", gate.watch("close", AuthenticatedStreamRequest.close))
+
+    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+        raise AssertionError("the cancel comes before the app starts")
+
+    with _exchange(app) as (middleware, protected):
+        task = asyncio.ensure_future(_invoke(middleware, protected.envelope))
+        try:
+            assert await asyncio.to_thread(gate.inside.wait, 5)
+            task.cancel()
+            for _ in range(200):
+                await asyncio.sleep(0)
+        finally:
+            gate.release.set()
+        outcome = await _result_within(task)
+    assert isinstance(outcome, asyncio.CancelledError), repr(outcome)
+    assert isinstance(gate.results[0], AuthenticatedStreamRequest)
+    assert gate.results[0] in gate.closed
+
+
+@pytest.mark.asyncio
+async def test_an_app_error_on_the_cancel_is_dropped_and_not_logged() -> None:
+    # The call reports its own cancel. An error that the app raises when it gets the cancel must not reach the
+    # loop's log as "Task exception was never retrieved".
+    started = asyncio.Event()
+
+    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise ValueError("app cleanup failed") from None
+
+    loop = asyncio.get_running_loop()
+    logged: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: logged.append(context))
+    try:
+        with _exchange(app) as (middleware, protected):
+            task = asyncio.ensure_future(_invoke(middleware, protected.envelope))
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            outcome = await _result_within(task)
+            del task
+        gc.collect()
+    finally:
+        loop.set_exception_handler(previous)
+    assert isinstance(outcome, asyncio.CancelledError), repr(outcome)
+    assert [context.get("message") for context in logged] == []
+
+
+class _SlowEnd:
+    """An app task, or an outer receive, that needs time to end after a cancel."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def wait(self) -> NoReturn:
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            await self.release.wait()
+            raise
+        raise AssertionError("unreachable")
+
+
+async def _outcome_of(invoke: Any) -> str:
+    try:
+        await invoke
+    except asyncio.CancelledError as error:
+        return f"cancelled: {error}"
+    return "returned"
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_during_the_final_wait_reaches_a_caller_that_handles_a_cancel() -> None:
+    # The app ends normally, but the outer receive needs time to end. A cancel in that wait must not be lost, also
+    # when the caller awaits the call inside its own "except CancelledError".
+    watcher = _SlowEnd()
+
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"done", "more_body": False})
+
+    with _exchange(app) as (middleware, protected):
+        envelope = protected.envelope
+        delivered = False
+
+        async def receive() -> Message:
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": envelope, "more_body": False}
+            return await watcher.wait()
+
+        async def call() -> str:
+            try:
+                raise asyncio.CancelledError("handled by the caller")
+            except asyncio.CancelledError:
+                return await _outcome_of(_invoke(middleware, envelope, receive=receive))
+
+        task = asyncio.ensure_future(call())
+        try:
+            await asyncio.wait_for(watcher.cancelled.wait(), 2)
+            task.cancel("late")
+            for _ in range(20):
+                await asyncio.sleep(0)
+            task.cancel("later")  # a second cancel in the same wait: the first one and its message stay
+            for _ in range(20):
+                await asyncio.sleep(0)
+        finally:
+            watcher.release.set()
+        assert await _result_within(task) == "cancelled: late"
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_in_flight_keeps_its_message_over_a_cancel_during_the_wait() -> None:
+    app_end = _SlowEnd()
+
+    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+        await app_end.wait()
+
+    with _exchange(app) as (middleware, protected):
+        task = asyncio.ensure_future(_outcome_of(_invoke(middleware, protected.envelope)))
+        try:
+            await asyncio.wait_for(app_end.started.wait(), 2)
+            task.cancel("first")
+            await asyncio.wait_for(app_end.cancelled.wait(), 2)
+            task.cancel("second")
+            for _ in range(20):
+                await asyncio.sleep(0)
+        finally:
+            app_end.release.set()
+        assert await _result_within(task) == "cancelled: first"
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_while_the_disconnect_path_waits_for_the_app_stays_a_cancel() -> None:
+    # The peer leaves, so the call cancels the app and waits for it. A cancel of the call in that wait must not
+    # become the "peer disconnected" error, which the middleware turns into a reply.
+    app_end = _SlowEnd()
+    leave = asyncio.Event()
+
+    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+        await app_end.wait()
+
+    with _exchange(app) as (middleware, protected):
+        envelope = protected.envelope
+        delivered = False
+
+        async def receive() -> Message:
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": envelope, "more_body": False}
+            await leave.wait()
+            return {"type": "http.disconnect"}
+
+        task = asyncio.ensure_future(_outcome_of(_invoke(middleware, envelope, receive=receive)))
+        try:
+            await asyncio.wait_for(app_end.started.wait(), 2)
+            leave.set()
+            await asyncio.wait_for(app_end.cancelled.wait(), 2)
+            task.cancel("late")
+            for _ in range(20):
+                await asyncio.sleep(0)
+        finally:
+            app_end.release.set()
+        assert await _result_within(task) == "cancelled: late"
 
 
 @pytest.mark.asyncio
@@ -600,6 +980,8 @@ async def _invoke(
     extra_headers: tuple[tuple[bytes, bytes], ...] = (),
     raw_path: bytes | None = b"/protected",
     disconnect_after_body: bool = False,
+    send: Send | None = None,
+    receive: Receive | None = None,
 ) -> list[Message]:
     messages: list[Message] = []
     scope = cast(
@@ -629,8 +1011,8 @@ async def _invoke(
     if disconnect_after_body:
         received.put_nowait({"type": "http.disconnect"})
 
-    async def send(message: Message) -> None:
+    async def record(message: Message) -> None:
         messages.append(message)
 
-    await middleware(scope, received.get, send)
+    await middleware(scope, receive or received.get, send or record)
     return messages

@@ -115,8 +115,9 @@ Expected output: `201 {'message': 'hello'}`. `make_local_keys()` and the in-memo
 replay set are only for this demo. For a real service, follow
 [server setup](#protect-an-asgi-app).
 
-The remaining snippets use your app's config and callbacks. Run async
-client code inside an `async def` function, called with `asyncio.run()`.
+The remaining snippets use your app's config and callbacks. The clients and the
+middleware run on asyncio only, not on trio. Run async client code inside an
+`async def` function, called with `asyncio.run()`.
 The upload examples read `large.bin`; replace it with a file on your machine.
 
 ## Protect an ASGI app
@@ -174,6 +175,14 @@ You supply two functions. Both can be async:
   [key change](https://github.com/dualeai/hpke-http/blob/main/README.md#change-or-replace-a-key).
 - `limits`: see [limits and storage](#limits-and-payload-coding).
 - Shutdown: if your server sends no lifespan events, call `protected_app.close()`.
+- Event loop: asyncio only. Protected calls fail under trio, also when Starlette or
+  FastAPI run on trio.
+- Cancel: when the server cancels a protected call, the middleware cancels the task of
+  your app and waits until it ends.
+- Tasks of your app: a task that your app starts must not use `send` or `receive` after
+  the call ends, also after a normal reply. Nothing more goes out. A `send` that starts
+  after the end raises `OSError`, and a `receive` gives `http.disconnect`. A call that
+  runs when the call ends can fail with another error.
 - Compression: use no HTTP compression in the app or around the wrapper. The clients
   refuse a reply with a `Content-Encoding` other than identity.
 
@@ -333,7 +342,9 @@ HTTPX accepts normal body options and per-request `headers`, `params`, and
 `timeout`. aiohttp's request options are `params`, `headers`, `data`,
 `json`, and `timeout`; its adapter exposes a subset of `ClientSession`.
 Pass bearer tokens in the app's protected `headers`. Default `auth`, cookie settings,
-and environment proxy credentials are disabled or rejected.
+and environment proxy credentials are disabled or rejected. The aiohttp adapter also
+rejects client `middlewares`: a middleware can add credentials or send the one-use
+body again.
 Transport-only fields are removed before protection. The other headers must obey the
 [field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#data-coding-and-logical-http-checks).
 
@@ -370,6 +381,17 @@ For your own transport, `get_key()` returns a `hpke_http.middleware.KeyLease` wi
 `stream()` has no read timeout, and with aiohttp no total timeout, unless you give
 `timeout=` in the call, as the SSE examples do.
 
+A timeout of HTTPX or aiohttp, or of `get_timeout_s`, raises `TransportError`:
+`discovery_network` for the key GET, and `network_error` for the POST and its reply.
+Your own deadline or cancel raises `TimeoutError` (`asyncio.TimeoutError` on Python
+3.10) or `CancelledError`. If a native step runs in the task of the call, the call waits
+until that step ends, then raises. aiohttp sends the body in another task, and an HTTPX
+transport other than the default can do the same. The call does not wait for a native
+step of that task.
+On Python 3.10, HTTPX can lose your deadline or cancel when it comes while HTTPX opens
+the connection. The call then waits for the reply, or raises `ValueError`. The cause is
+in anyio, which HTTPX uses. Python 3.11 and later do not have this problem.
+
 #### Pinned keys
 
 Use a pin when you already have the server public key file (`api-2026.public.pem`).
@@ -394,7 +416,16 @@ Use `async with` to close clients, sources, and live replies. For manual cleanup
 
 - HTTPX: call `await client.aclose()`, then `await key_source.aclose()`.
 - aiohttp: call `await session.close()`, then `await key_source.close()`.
-- Low-level engine objects: call synchronous `close()`.
+- Low-level engine objects: call synchronous `close()`. Threads can share a `Client` or
+  a `Server`. Use each other object from one thread at a time. Any thread can call its
+  `close()`, also during a call: that call then raises `StateError` and gives no output.
+- Async body sources: the client reads your async iterable, but does not close it,
+  also when the request fails. With the default HTTPX transport, you can close it after
+  the call, for example with `contextlib.aclosing()`. aiohttp sends the body in another
+  task, and an HTTPX transport other than the default can do the same. That task can
+  still read the source for a short time after a cancel, a timeout, or an early reply.
+  An `aclose()` in that time raises `RuntimeError`. Put the cleanup of an async
+  generator in its own `finally`.
 
 Keep secret copies to a minimum: Python cannot erase `bytes` in place.
 
@@ -408,7 +439,8 @@ Errors of the protected call have a stable `code`:
 - `TransportError`: the key GET, the POST, or the app URL is wrong. `status_code` is set
   for `discovery_status` and `outer_status`.
 - `ProtocolError`: a check of the engine failed. `StateError` is a `ProtocolError` for a
-  closed or used object, or for the wrong body reader.
+  closed or used object, for a call while another call uses the object, or for the
+  wrong body reader.
 
 Bad arguments raise `TypeError` or `ValueError`. A PSK, an ID, or a bytes argument of
 a low-level object can be `bytes`, `bytearray`, `memoryview`, or another bytes-like
@@ -421,14 +453,14 @@ on it. That exception can hold the clear app URL.
 | `code` | Cause and check |
 | --- | --- |
 | `invalid_target` | The app URL is not HTTPS, or is on another origin. Check `target_origin`. |
-| `discovery_network` | The key GET failed or timed out. On Python 3.10 a timeout raises `asyncio.TimeoutError` instead. |
+| `discovery_network` | The key GET failed or timed out. |
 | `discovery_status` | The key GET returned a status other than 200. Check the endpoint path and the GET route. |
 | `discovery_response` | The key record or its HTTP fields are not valid. Check the media type and outer compression. A field of the app request can also give this code, such as a path with `%2F`. |
 | `discovery_expired` | The lease ended before the POST started. Make a new call; do not send a saved message again. |
 | `untrusted_key` | No root of the client signed the record. Run `python -m hpke_http.keys show FILE --roots root-2026.public.pem` on the installed record and on the [saved body of GET](https://github.com/dualeai/hpke-http/blob/main/README.md#change-or-replace-a-key). Both pass: the client has another root. Only the saved body fails: a proxy changes or caches it. Both fail: the server has the wrong record. |
 | `expired_key` | The end date of the record passed. Check the client clock, then sign and install a new record. |
 | `unsupported_key_record` | The record has another version or key type. Check that the endpoint runs version 5. |
-| `network_error` | The POST or its reply failed. The app may have run: read [retry safety](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety) before a new call. |
+| `network_error` | The POST or its reply failed or timed out. The app may have run: read [retry safety](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety) before a new call. |
 | `outer_status` 400 | The server does not say which check failed, and writes no log. Check the PSK and its ID, that the server still accepts the key, and the limits. |
 | `outer_status` 409 | The clock of the client or the server is wrong, or `admit_replay` did not return `True`. |
 | `outer_status` 415 | The POST lost its `Content-Type`, or a proxy added a content coding. |
@@ -440,7 +472,7 @@ on it. That exception can hold the clear app URL.
 | `outer_content_encoding` | Disable HTTP compression in the proxy. |
 | `invalid_configuration` | Pass the text of a key file, not its path. The two server files must belong together. Check the PSK, its ID, and the limits. With a pinned key, a field of the app request that is not valid also gives this code. |
 | `limit_exceeded` | Set compatible limits on both sides. |
-| `state_consumed` | The object is closed or already used, or the reader does not fit the reply. |
+| `state_consumed` | The object is closed or already used, another call uses it now, or the reader does not fit the reply. Use each low-level object other than `Client` and `Server` from one thread at a time. |
 
 The status values are those of the Python server; a proxy can return its own.
 

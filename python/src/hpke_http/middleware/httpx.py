@@ -1,4 +1,4 @@
-"""HTTPX client adapter for checked finite and live SSE responses."""
+"""HTTPX client adapter for checked finite and live SSE responses. It runs on asyncio only, not on trio."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""ASGI middleware with checked live SSE response records."""
+"""ASGI middleware with checked live SSE response records. It runs on asyncio only, not on trio."""
 
 from __future__ import annotations
 
@@ -122,6 +122,12 @@ class HPKEMiddleware:
     A protected request is checked through END and outer EOF before the app
     starts. A body above 256 KiB moves to a temporary file, which holds clear
     bytes, and then reaches the app through normal ASGI request events.
+
+    A cancel of the call cancels the application task and waits until it ends. A
+    task that the application starts must not use ``send`` or ``receive`` after
+    the call. A ``send`` that starts after the call raises ``OSError``, and a
+    ``receive`` gives ``http.disconnect``. A call that runs when the call ends can
+    fail with another error.
     """
 
     def __init__(
@@ -295,36 +301,51 @@ class HPKEMiddleware:
         app = asyncio.ensure_future(
             self.app(inner_scope, _spooled_receive(spooled_body, ended, in_memory=in_memory), sink.send)
         )
+        cancel_in_flight = False
         try:
-            # TODO: A cancel of this call does not stop the app task, which runs on after the call ends.
-            # The cancel stops asyncio.wait, which does not cancel its tasks. The finally cancels only the watcher.
-            # In the finally, cancel app and wait for it if it is not done.
-            # Source: https://docs.python.org/3/library/asyncio-task.html#asyncio.wait
-            await asyncio.wait((app, watcher), return_when=asyncio.FIRST_COMPLETED)
-            if ended.is_set() and not sink.complete:
-                app.cancel()
-                await asyncio.gather(app, return_exceptions=True)
-                raise _ResponseCaptureError("peer disconnected before response end")
-            await app
-            if not sink.complete:
-                raise _ResponseCaptureError("application did not send a final body part")
-        except Exception as error:
-            if sink.outer_start_attempted:
-                await sink.abort()
-                raise RuntimeError("protected response ended without END") from error
-            if isinstance(error, TransportError) and error.code == "inner_content_encoding":
-                raise _HTTPBoundaryError(500, b"application returned unsupported content coding") from error
-            if (
-                isinstance(error, _ResponseCaptureError)
-                and str(error) == "application returned a forbidden response body"
-            ):
-                raise _HTTPBoundaryError(500, b"application returned a forbidden response body") from error
-            raise _HTTPBoundaryError(500, b"application returned an invalid ASGI response") from error
+            await _await_application(app, watcher, sink, ended)
+        except asyncio.CancelledError:
+            # NOTE: sys.exc_info() in the finally can also show a cancel that a caller handles, so keep a flag.
+            cancel_in_flight = True
+            raise
         finally:
+            # Cancel the app task and wait until it ends, so that it does not continue to run after the call. Close
+            # the sink only after that, so that the close does not stop a seal of the app task. A cancel of this call
+            # does not cancel the app task: if wait() is cancelled, the futures that it waits for continue to run.
+            # Source: https://docs.python.org/3/library/asyncio-task.html#asyncio.wait
             ended.set()
-            watcher.cancel()
-            await asyncio.gather(watcher, return_exceptions=True)
-            sink.close()
+            try:
+                cancel = await _cancel_and_wait(app, watcher)
+            finally:
+                sink.close()
+            # Keep a cancel that came during the wait. A cancel in flight keeps its own message.
+            if cancel is not None and not cancel_in_flight:
+                raise cancel
+
+
+async def _await_application(
+    app: asyncio.Future[None], watcher: asyncio.Future[None], sink: _ResponseSink, ended: asyncio.Event
+) -> None:
+    try:
+        await asyncio.wait((app, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if ended.is_set() and not sink.complete:
+            cancel = await _cancel_and_wait(app)
+            # A cancel of this call during the wait stays a cancel. It must not become the "peer disconnected" error.
+            if cancel is not None:
+                raise cancel
+            raise _ResponseCaptureError("peer disconnected before response end")
+        await app
+        if not sink.complete:
+            raise _ResponseCaptureError("application did not send a final body part")
+    except Exception as error:
+        if sink.outer_start_attempted:
+            await sink.abort()
+            raise RuntimeError("protected response ended without END") from error
+        if isinstance(error, TransportError) and error.code == "inner_content_encoding":
+            raise _HTTPBoundaryError(500, b"application returned unsupported content coding") from error
+        if isinstance(error, _ResponseCaptureError) and str(error) == "application returned a forbidden response body":
+            raise _HTTPBoundaryError(500, b"application returned a forbidden response body") from error
+        raise _HTTPBoundaryError(500, b"application returned an invalid ASGI response") from error
 
 
 class _ResponseSink:
@@ -343,12 +364,21 @@ class _ResponseSink:
         # Bytes that the splitter holds for the next SSE block.
         self._sse_held = 0
         self._lock = asyncio.Lock()
+        self._closed = False
         self.complete = False
         self.outer_start_attempted = False
 
     async def send(self, message: Message) -> None:
         async with self._lock:
+            self._check_open()
             await self._send(message)
+
+    def _check_open(self) -> None:
+        # The app task ends before the close. A task that the app started can still call send.
+        # ASGI 2.4: send() on a closed connection raises a subclass of OSError.
+        # Source: https://asgi.readthedocs.io/en/latest/specs/www.html#disconnected-client-send-exception
+        if self._closed:
+            raise _ResponseClosedError("protected response is closed")
 
     async def _send(self, message: Message) -> None:
         message_type = message["type"]
@@ -383,6 +413,9 @@ class _ResponseSink:
                 raise _ResponseCaptureError("SSE requires a body and status 200")
             filtered = tuple(field for field in filtered if field.name not in {"content-length", "content-encoding"})
             sealer, first = await run_native(self._opened.into_sealer, self._status, filtered)
+            # The call ended during the worker call. Nobody else gets this sealer, so close it. Then _send_outer raises.
+            if self._closed:
+                sealer.close()
             self._sse = SseSplitter(self._maximum), sealer
             await self._send_outer(first, more_body=True)
 
@@ -432,13 +465,16 @@ class _ResponseSink:
             self._ended.set()
 
     async def _send_outer(self, body: bytes, *, more_body: bool) -> None:
+        # A worker call or an outer send can suspend, and the call can end in that time. Nothing goes out after it.
         if not self.outer_start_attempted:
             self.outer_start_attempted = True
             headers = [
                 (b"content-type", RESPONSE_MEDIA_TYPE.encode()),
                 (b"cache-control", b"no-store, no-transform"),
             ]
+            self._check_open()
             await self._outer_send({"type": "http.response.start", "status": 200, "headers": headers})
+        self._check_open()
         await self._outer_send({"type": "http.response.body", "body": body, "more_body": more_body})
 
     async def abort(self) -> None:
@@ -447,6 +483,7 @@ class _ResponseSink:
                 await self._send_outer(b"", more_body=False)
 
     def close(self) -> None:
+        self._closed = True
         if self._sse is not None:
             splitter, sealer = self._sse
             sealer.close()
@@ -496,6 +533,10 @@ async def _copy_checked_request(
 
 class _ResponseCaptureError(RuntimeError):
     """The downstream application violated the bounded ASGI response contract."""
+
+
+class _ResponseClosedError(OSError):
+    """A task that the application started called send() after the protected response closed."""
 
 
 class _HTTPBoundaryError(RuntimeError):
@@ -567,6 +608,10 @@ def _spooled_receive(spool: tempfile.SpooledTemporaryFile[bytes], ended: asyncio
 
     async def receive() -> Message:
         nonlocal delivered
+        if spool.closed:
+            # The call ended and closed the spool. ASGI: receive() after the response gives http.disconnect.
+            # Source: https://asgi.readthedocs.io/en/latest/specs/www.html#disconnect-receive-event
+            return {"type": "http.disconnect"}
         if delivered:
             await ended.wait()
             return {"type": "http.disconnect"}
@@ -580,6 +625,28 @@ def _spooled_receive(spool: tempfile.SpooledTemporaryFile[bytes], ended: asyncio
         return {"type": "http.request", "body": b"", "more_body": False}
 
     return receive
+
+
+async def _cancel_and_wait(*tasks: asyncio.Future[None]) -> asyncio.CancelledError | None:
+    """Cancel the tasks and wait until all end, also when this task gets more cancels.
+
+    Return the first cancel of this task during the wait, or None. An anyio cancel scope sends a cancel on each loop
+    turn, so one plain wait would end before the tasks end.
+    Source: https://anyio.readthedocs.io/en/stable/cancellation.html#differences-between-asyncio-and-anyio-cancellation-semantics
+    """
+    for task in tasks:
+        task.cancel()
+    cancel: asyncio.CancelledError | None = None
+    while not all(task.done() for task in tasks):
+        try:
+            await asyncio.wait(tasks)
+        except asyncio.CancelledError as error:  # noqa: PERF203 - a cancel can repeat while the tasks end
+            cancel = cancel or error
+    for task in tasks:
+        if not task.cancelled():
+            # The call reports its own error. Mark this one as read, so that asyncio does not log it.
+            task.exception()
+    return cancel
 
 
 async def _watch_disconnect(outer_receive: Receive, ended: asyncio.Event) -> None:
