@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Callable
 from contextvars import copy_context
-from typing import TypeVar
+from typing import TypeVar, cast
 
 _T = TypeVar("_T")
 
@@ -18,21 +19,45 @@ INLINE_LEN = 1024
 
 
 async def run_native(operation: Callable[..., _T], *args: object, **kwargs: object) -> _T:
-    """Wait for native work to finish before cancellation can close its state."""
-    context = copy_context()
+    """Wait for native work to finish before cancellation can close its state.
 
-    def invoke() -> _T:
+    A cancel waits for the worker thread, then raises the first CancelledError. A job that has not started is
+    cancelled at once. The worker's result or error is then dropped: a result that has ``close()`` (or a tuple of
+    such results) is closed, as nobody else gets it.
+    """
+    context = copy_context()
+    # The worker or a cancel takes it first: the job runs, or it never runs.
+    claim = threading.Lock()
+
+    def invoke() -> _T | None:
+        if not claim.acquire(blocking=False):
+            return None
         return context.run(operation, *args, **kwargs)
 
     future = asyncio.get_running_loop().run_in_executor(None, invoke)
-    try:
-        return await asyncio.shield(future)
-    except asyncio.CancelledError:
-        while not future.done():
-            try:
-                await asyncio.shield(future)
-            except asyncio.CancelledError:  # noqa: PERF203 - cancellation may repeat while native work finishes
-                continue
-            except Exception:  # noqa: BLE001 - preserve the caller's cancellation after worker failure
+    cancel: asyncio.CancelledError | None = None
+    # NOTE: asyncio.wait does not cancel the future and does not raise its error. asyncio.shield on Python 3.14.0 to
+    # 3.14.8 logs an error of the worker after a cancel. Source: https://github.com/python/cpython/issues/156321
+    while not future.done():
+        try:
+            await asyncio.wait((future,))
+        except asyncio.CancelledError as error:  # noqa: PERF203 - a cancel can repeat while the worker runs
+            cancel = cancel or error
+            if claim.acquire(blocking=False):
+                future.cancel()
                 break
-        raise
+    if cancel is None:
+        return cast("_T", future.result())
+    # Read the error, so that asyncio does not log it: the cancel wins.
+    if not future.cancelled() and future.exception() is None:
+        _discard(future.result())
+    raise cancel
+
+
+def _discard(result: object) -> None:
+    """Close a worker result that the cancelled caller never gets. It can hold key material."""
+    items: tuple[object, ...] = cast("tuple[object, ...]", result) if isinstance(result, tuple) else (result,)
+    for item in items:
+        close = getattr(item, "close", None)
+        if callable(close):
+            close()
