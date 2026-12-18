@@ -589,6 +589,25 @@ async def test_aiohttp_a_bad_reply_after_the_upload_closes_the_response_right(mo
 
 
 @pytest.mark.asyncio
+async def test_aiohttp_adapter_rejects_client_middlewares() -> None:
+    # A retry middleware would send the one-use sealed body again (or the rest of it, without START).
+    async def middleware(request: aiohttp.ClientRequest, handler: aiohttp.ClientHandlerType) -> aiohttp.ClientResponse:
+        return await handler(request)
+
+    key_pair = make_local_keys(KEY_ID)
+    with pytest.raises(ValueError, match="middlewares"):
+        HPKEClientSession(
+            PinnedKey(key_pair.server_public_key),
+            PSK,
+            PSK_ID,
+            middlewares=(middleware,),
+            endpoint="https://api.example.test/protected",
+        )
+    with pytest.raises(ValueError, match="middlewares"):
+        DiscoveredEndpoint("https://api.example.test/protected", trusted_roots=[UNUSED_ROOT], middlewares=(middleware,))
+
+
+@pytest.mark.asyncio
 async def test_aiohttp_endpoint_has_one_owner() -> None:
     async with DiscoveredEndpoint(
         "https://api.example.test/protected", trusted_roots=[UNUSED_ROOT], connector=aiohttp.TCPConnector(ssl=False)

@@ -342,7 +342,9 @@ HTTPX accepts normal body options and per-request `headers`, `params`, and
 `timeout`. aiohttp's request options are `params`, `headers`, `data`,
 `json`, and `timeout`; its adapter exposes a subset of `ClientSession`.
 Pass bearer tokens in the app's protected `headers`. Default `auth`, cookie settings,
-and environment proxy credentials are disabled or rejected.
+and environment proxy credentials are disabled or rejected. The aiohttp adapter also
+rejects client `middlewares`: a middleware can add credentials or send the one-use
+body again.
 Transport-only fields are removed before protection. The other headers must obey the
 [field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#data-coding-and-logical-http-checks).
 
