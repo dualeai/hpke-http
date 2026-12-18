@@ -115,8 +115,9 @@ Expected output: `201 {'message': 'hello'}`. `make_local_keys()` and the in-memo
 replay set are only for this demo. For a real service, follow
 [server setup](#protect-an-asgi-app).
 
-The remaining snippets use your app's config and callbacks. Run async
-client code inside an `async def` function, called with `asyncio.run()`.
+The remaining snippets use your app's config and callbacks. The clients and the
+middleware run on asyncio only, not on trio. Run async client code inside an
+`async def` function, called with `asyncio.run()`.
 The upload examples read `large.bin`; replace it with a file on your machine.
 
 ## Protect an ASGI app
@@ -174,6 +175,8 @@ You supply two functions. Both can be async:
   [key change](https://github.com/dualeai/hpke-http/blob/main/README.md#change-or-replace-a-key).
 - `limits`: see [limits and storage](#limits-and-payload-coding).
 - Shutdown: if your server sends no lifespan events, call `protected_app.close()`.
+- Event loop: asyncio only. Protected calls fail under trio, also when Starlette or
+  FastAPI run on trio.
 - Cancel: when the server cancels a protected call, the middleware cancels the task of
   your app and waits until it ends.
 - Tasks of your app: a task that your app starts must not use `send` or `receive` after

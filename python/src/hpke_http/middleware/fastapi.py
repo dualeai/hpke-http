@@ -1,4 +1,4 @@
-"""ASGI middleware with checked live SSE response records."""
+"""ASGI middleware with checked live SSE response records. It runs on asyncio only, not on trio."""
 
 from __future__ import annotations
 
