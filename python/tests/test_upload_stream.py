@@ -360,6 +360,7 @@ async def test_file_backed_httpx_upload_over_64_mib_over_tls(tmp_path: Path, mon
             target_origin="https://api.example.test",
             verify=tls,
             endpoint=endpoint,
+            timeout=90,  # the wait_for below bounds the call; httpx's 5 s read timeout fails on a busy machine
         ) as client:
             with path.open("rb") as upload:
                 response = await asyncio.wait_for(
