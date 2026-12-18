@@ -370,6 +370,17 @@ For your own transport, `get_key()` returns a `hpke_http.middleware.KeyLease` wi
 `stream()` has no read timeout, and with aiohttp no total timeout, unless you give
 `timeout=` in the call, as the SSE examples do.
 
+A timeout of HTTPX or aiohttp, or of `get_timeout_s`, raises `TransportError`:
+`discovery_network` for the key GET, and `network_error` for the POST and its reply.
+Your own deadline or cancel raises `TimeoutError` (`asyncio.TimeoutError` on Python
+3.10) or `CancelledError`. If a native step runs in the task of the call, the call waits
+until that step ends, then raises. aiohttp sends the body in another task, and an HTTPX
+transport other than the default can do the same. The call does not wait for a native
+step of that task.
+On Python 3.10, HTTPX can lose your deadline or cancel when it comes while HTTPX opens
+the connection. The call then waits for the reply, or raises `ValueError`. The cause is
+in anyio, which HTTPX uses. Python 3.11 and later do not have this problem.
+
 #### Pinned keys
 
 Use a pin when you already have the server public key file (`api-2026.public.pem`).
@@ -421,14 +432,14 @@ on it. That exception can hold the clear app URL.
 | `code` | Cause and check |
 | --- | --- |
 | `invalid_target` | The app URL is not HTTPS, or is on another origin. Check `target_origin`. |
-| `discovery_network` | The key GET failed or timed out. On Python 3.10 a timeout raises `asyncio.TimeoutError` instead. |
+| `discovery_network` | The key GET failed or timed out. |
 | `discovery_status` | The key GET returned a status other than 200. Check the endpoint path and the GET route. |
 | `discovery_response` | The key record or its HTTP fields are not valid. Check the media type and outer compression. A field of the app request can also give this code, such as a path with `%2F`. |
 | `discovery_expired` | The lease ended before the POST started. Make a new call; do not send a saved message again. |
 | `untrusted_key` | No root of the client signed the record. Run `python -m hpke_http.keys show FILE --roots root-2026.public.pem` on the installed record and on the [saved body of GET](https://github.com/dualeai/hpke-http/blob/main/README.md#change-or-replace-a-key). Both pass: the client has another root. Only the saved body fails: a proxy changes or caches it. Both fail: the server has the wrong record. |
 | `expired_key` | The end date of the record passed. Check the client clock, then sign and install a new record. |
 | `unsupported_key_record` | The record has another version or key type. Check that the endpoint runs version 5. |
-| `network_error` | The POST or its reply failed. The app may have run: read [retry safety](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety) before a new call. |
+| `network_error` | The POST or its reply failed or timed out. The app may have run: read [retry safety](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety) before a new call. |
 | `outer_status` 400 | The server does not say which check failed, and writes no log. Check the PSK and its ID, that the server still accepts the key, and the limits. |
 | `outer_status` 409 | The clock of the client or the server is wrong, or `admit_replay` did not return `True`. |
 | `outer_status` 415 | The POST lost its `Content-Type`, or a proxy added a content coding. |

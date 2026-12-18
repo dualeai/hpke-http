@@ -472,6 +472,37 @@ def test_aiohttp_adapter_rejects_environment_credentials(trust_env: object) -> N
         )
 
 
+@pytest.mark.parametrize("where", ["head", "body"])
+@pytest.mark.asyncio
+async def test_an_aiohttp_key_get_timeout_is_a_transport_error_on_each_python(where: str) -> None:
+    # On Python 3.10 an aiohttp timeout raises asyncio.TimeoutError, which is not the built-in TimeoutError there.
+    release = asyncio.Event()
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        if where == "head":
+            await release.wait()
+        response = web.StreamResponse(headers={"content-type": "application/octet-stream"})
+        await response.prepare(request)
+        await response.write(b"x")
+        await release.wait()
+        return response
+
+    async with _https_endpoint(handler) as (endpoint, connector):
+        source = DiscoveredEndpoint(
+            str(endpoint), trusted_roots=[UNUSED_ROOT], connector=connector, timeout=aiohttp.ClientTimeout(total=0.3)
+        )
+        try:
+            with pytest.raises(TransportError) as captured:
+                await source.get_key()
+            assert captured.value.code == "discovery_network"
+            # The aiohttp sites give this text; the outer key-GET deadline of SharedKey gives "key GET timed out".
+            assert str(captured.value) == "key GET failed"
+            assert isinstance(captured.value.__cause__, asyncio.TimeoutError)
+        finally:
+            release.set()
+            await source.close()
+
+
 @pytest.mark.asyncio
 async def test_aiohttp_endpoint_has_one_owner() -> None:
     async with DiscoveredEndpoint(

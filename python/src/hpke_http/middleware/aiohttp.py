@@ -235,11 +235,10 @@ class DiscoveredEndpoint:
                 raise_for_status=False,
                 timeout=self._http.timeout,
             )
-        # TODO: On Python 3.10 an aiohttp total timeout escapes this except and the one below as asyncio.TimeoutError.
-        # For it, aiohttp raises asyncio.TimeoutError, which on 3.10 is not the built-in TimeoutError.
-        # Catch asyncio.TimeoutError, which is the built-in TimeoutError from 3.11.
+        # On Python 3.10 an aiohttp total timeout raises asyncio.TimeoutError.
+        # From 3.11 it is the built-in TimeoutError.
         # Source: https://docs.aiohttp.org/en/stable/client_reference.html#aiohttp.ServerTimeoutError
-        except (aiohttp.ClientError, TimeoutError) as error:
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
             raise TransportError("discovery_network", "key GET failed") from error
         try:
             validate_key_response(
@@ -248,7 +247,7 @@ class DiscoveredEndpoint:
                 response.headers.getall("content-encoding", ()),
             )
             return await read_key_record(response.content.iter_chunked(64 * 1024), self._trusted_roots)
-        except (aiohttp.ClientError, TimeoutError) as error:
+        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
             raise TransportError("discovery_network", "key GET failed") from error
         finally:
             response.close()
@@ -603,11 +602,10 @@ class HPKEClientSession:
                     raise_for_status=False,
                     timeout=chosen_timeout,
                 )
-            # TODO: On Python 3.10 an aiohttp total timeout escapes as asyncio.TimeoutError, not TransportError.
-            # For it, aiohttp raises asyncio.TimeoutError, which on 3.10 is not the built-in TimeoutError.
-            # Catch asyncio.TimeoutError, which is the built-in TimeoutError from 3.11.
+            # On Python 3.10 an aiohttp total timeout raises asyncio.TimeoutError.
+            # From 3.11 it is the built-in TimeoutError.
             # Source: https://docs.aiohttp.org/en/stable/client_reference.html#aiohttp.ServerTimeoutError
-            except (aiohttp.ClientError, TimeoutError) as error:
+            except (aiohttp.ClientError, asyncio.TimeoutError) as error:
                 # aiohttp wraps request-body errors in a connection error.
                 cause = error.__cause__
                 if isinstance(cause, (TransportError, ProtocolError)):
