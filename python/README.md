@@ -405,7 +405,16 @@ Use `async with` to close clients, sources, and live replies. For manual cleanup
 
 - HTTPX: call `await client.aclose()`, then `await key_source.aclose()`.
 - aiohttp: call `await session.close()`, then `await key_source.close()`.
-- Low-level engine objects: call synchronous `close()`.
+- Low-level engine objects: call synchronous `close()`. Threads can share a `Client` or
+  a `Server`. Use each other object from one thread at a time. Any thread can call its
+  `close()`, also during a call: that call then raises `StateError` and gives no output.
+- Async body sources: the client reads your async iterable, but does not close it,
+  also when the request fails. With the default HTTPX transport, you can close it after
+  the call, for example with `contextlib.aclosing()`. aiohttp sends the body in another
+  task, and an HTTPX transport other than the default can do the same. That task can
+  still read the source for a short time after a cancel, a timeout, or an early reply.
+  An `aclose()` in that time raises `RuntimeError`. Put the cleanup of an async
+  generator in its own `finally`.
 
 Keep secret copies to a minimum: Python cannot erase `bytes` in place.
 
@@ -419,7 +428,8 @@ Errors of the protected call have a stable `code`:
 - `TransportError`: the key GET, the POST, or the app URL is wrong. `status_code` is set
   for `discovery_status` and `outer_status`.
 - `ProtocolError`: a check of the engine failed. `StateError` is a `ProtocolError` for a
-  closed or used object, or for the wrong body reader.
+  closed or used object, for a call while another call uses the object, or for the
+  wrong body reader.
 
 Bad arguments raise `TypeError` or `ValueError`. A PSK, an ID, or a bytes argument of
 a low-level object can be `bytes`, `bytearray`, `memoryview`, or another bytes-like
@@ -451,7 +461,7 @@ on it. That exception can hold the clear app URL.
 | `outer_content_encoding` | Disable HTTP compression in the proxy. |
 | `invalid_configuration` | Pass the text of a key file, not its path. The two server files must belong together. Check the PSK, its ID, and the limits. With a pinned key, a field of the app request that is not valid also gives this code. |
 | `limit_exceeded` | Set compatible limits on both sides. |
-| `state_consumed` | The object is closed or already used, or the reader does not fit the reply. |
+| `state_consumed` | The object is closed or already used, another call uses it now, or the reader does not fit the reply. Use each low-level object other than `Client` and `Server` from one thread at a time. |
 
 The status values are those of the Python server; a proxy can return its own.
 

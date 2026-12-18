@@ -5,9 +5,12 @@ response records. Keys are PEM text. ``ProtocolError.code`` is language-neutral
 and safe for control flow. ``ProtocolError`` messages never contain credentials,
 plaintext, ciphertext, or parser offsets.
 
-Threads can share one ``Client`` or ``Server``. Use each other object from one
-thread at a time: a second call at the same time raises ``RuntimeError`` or
-``StateError``.
+Threads can share one ``Client`` or ``Server``. Their ``close()`` stops new
+calls; a call that runs at that time still ends normally. Use each other object
+from one thread at a time: a second call at the same time raises ``StateError``.
+Any thread can call ``close()`` of these other objects at any time. A call that
+runs at that time then raises ``StateError``, gives no output, and releases the
+native state when it ends.
 """
 
 from __future__ import annotations
@@ -203,7 +206,7 @@ def max_body_len(limits: Limits) -> int:
 
 
 class StateError(ProtocolError):
-    """An object is closed or already used, or the call is not valid now.
+    """An object is closed or already used, another call uses it now, or the call is not valid now.
 
     The code is ``state_consumed``. The HTTP adapters also raise it for an SSE
     reply outside ``stream()``, for a second body reader, and for a key source
@@ -391,7 +394,10 @@ class Client:
         return self._inner is None
 
     def close(self) -> None:
-        """Release the native configuration and its zeroized PSK storage."""
+        """Release the native configuration and its zeroized PSK storage.
+
+        A call that runs in another thread at that time keeps them until it ends.
+        """
         self._inner = None
 
     def __enter__(self) -> Self:
@@ -466,7 +472,9 @@ class StreamRequestSealer:
         ``part`` are wider than one byte, pass ``bytes(part)`` first, so that
         the slice counts bytes. A record comes after each 64 KiB of input.
         More bytes than ``content-length`` give ``limit_exceeded``. An error
-        closes the writer, but a ``TypeError`` for ``part`` does not.
+        closes the writer, but a ``TypeError`` for ``part`` does not. A second
+        call at the same time raises ``StateError`` and closes the writer, so the
+        first call can also fail.
         """
         part = _as_bytes(part)
         inner = self._inner
@@ -488,14 +496,18 @@ class StreamRequestSealer:
         inner = self._inner
         if inner is None:
             raise StateError()
-        self._inner = None
-        end, protected = _call(inner.finish)
+        # Keep the native writer until the call ends, so that close() from another thread reaches it.
+        try:
+            end, protected = _call(inner.finish)
+        finally:
+            self._inner = None
         return end, ProtectedRequest(protected)
 
     def close(self) -> None:
         """Stop without END."""
-        if self._inner is not None:
-            self._inner.close()
+        inner = self._inner  # read once: another thread can clear it
+        if inner is not None:
+            inner.close()
             self._inner = None
 
 
@@ -534,9 +546,10 @@ class Server:
         self._maximum_body = max_body_len(limits)
 
     def _open(self) -> _native.Server:
-        if self._inner is None:
+        inner = self._inner  # read once: another thread can close the server
+        if inner is None:
             raise StateError("server is closed")
-        return self._inner
+        return inner
 
     def preparse(self, envelope: bytes) -> PreparsedRequest:
         """Read bounded public fields from a supplied complete envelope.
@@ -568,7 +581,10 @@ class Server:
         return self._inner is None
 
     def close(self) -> None:
-        """Release the native recipient-key configuration."""
+        """Release the native recipient-key configuration.
+
+        A call that runs in another thread at that time keeps it until it ends.
+        """
         self._inner = None
 
     def __enter__(self) -> Self:
@@ -602,7 +618,8 @@ class PreparsedRequest:
     @property
     def consumed(self) -> bool:
         """Whether this continuation is no longer usable."""
-        return self._inner.consumed or self._server is None or self._server.closed
+        server = self._server  # read once: close() can clear it
+        return self._inner.consumed or server is None or server.closed
 
     def authenticate(self, psk: bytes) -> AuthenticatedRequest:
         """Consume this stage and authenticate the complete bounded request.
@@ -617,9 +634,10 @@ class PreparsedRequest:
                 body gives ``malformed_envelope`` or ``limit_exceeded``.
         """
         psk = _as_bytes(psk)
-        if self._server is None:
+        owner = self._server  # read once: close() can clear it
+        if owner is None:
             raise StateError("continuation already consumed")
-        server = self._server._open()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        server = owner._open()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         self._server = None
         return AuthenticatedRequest(_call(self._inner.authenticate, server, psk), self._maximum_body)
 
@@ -656,9 +674,10 @@ class PreparsedStreamRequest:
                 ``clock_unavailable`` for the time check.
         """
         psk = _as_bytes(psk)
-        if self._server is None:
+        owner = self._server  # read once: close() can clear it
+        if owner is None:
             raise StateError()
-        server = self._server._open()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        server = owner._open()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         self._server = None
         return AuthenticatedStreamRequest(_call(self._inner.authenticate, server, psk), self._maximum_body)
 
@@ -733,7 +752,8 @@ class OpenedStreamRequest:
         The byte count is relative to ``offset``. Add it to ``offset`` and
         pass any unread bytes again. A record is ``("data", clear_bytes)`` or
         ``("end", b"")``. An error closes the reader, but a ``TypeError`` for
-        ``data`` does not.
+        ``data`` does not. A second call at the same time raises ``StateError``
+        and closes the reader, so the first call can also fail.
         """
         data = _as_bytes(data)
         inner = self._inner
@@ -753,13 +773,18 @@ class OpenedStreamRequest:
         inner = self._inner
         if inner is None:
             raise StateError()
-        self._inner = None
-        return StreamResponseRight(_call(inner.finish_eof), self._maximum_body)
+        # Keep the native reader until the call ends, so that close() from another thread reaches it.
+        try:
+            right = _call(inner.finish_eof)
+        finally:
+            self._inner = None
+        return StreamResponseRight(right, self._maximum_body)
 
     def close(self) -> None:
         """Stop reading without a checked END and outer EOF."""
-        if self._inner is not None:
-            self._inner.close()
+        inner = self._inner  # read once: another thread can clear it
+        if inner is not None:
+            inner.close()
             self._inner = None
 
 
@@ -949,8 +974,9 @@ class ResponseOpener:
 
     def close(self) -> None:
         """Stop the response check without claiming a complete reply."""
-        if self._inner is not None:
-            self._inner.close()
+        inner = self._inner  # read once: another thread can clear it
+        if inner is not None:
+            inner.close()
             self._inner = None
 
 
@@ -995,8 +1021,9 @@ class ResponseSealer:
 
     def close(self) -> None:
         """Stop without an END record."""
-        if self._inner is not None:
-            self._inner.close()
+        inner = self._inner  # read once: another thread can clear it
+        if inner is not None:
+            inner.close()
             self._inner = None
 
 
@@ -1026,18 +1053,21 @@ class SseSplitter:
 
     def finish(self) -> None:
         """Discard an incomplete final block and close the splitter."""
-        if self._inner is not None:
-            self._inner.finish()
+        inner = self._inner  # read once: another thread can clear it
+        if inner is not None:
+            inner.finish()
             self._inner = None
 
     def close(self) -> None:
         """Release the splitter and discard any incomplete block."""
-        if self._inner is not None:
-            self._inner.close()
+        inner = self._inner  # read once: another thread can clear it
+        if inner is not None:
+            inner.close()
             self._inner = None
 
 
 _T = TypeVar("_T")
+_STATE_ERRORS = frozenset({"continuation already consumed", "object is in use by another call"})
 
 
 def _call(function: Callable[..., _T], *args: object) -> _T:
@@ -1047,9 +1077,9 @@ def _call(function: Callable[..., _T], *args: object) -> _T:
         code, message = error.args
         raise ProtocolError(code, message) from None
     except RuntimeError as error:
-        # native/src/lib.rs raises this text for each used one-use object.
-        if str(error) == "continuation already consumed":
-            raise StateError("continuation already consumed") from None
+        # native/src/lib.rs raises these texts for a used or closed object and for a second call at the same time.
+        if str(error) in _STATE_ERRORS:
+            raise StateError(str(error)) from None
         raise
     except UnicodeEncodeError:
         # Text from os.environ can hold a lone surrogate. Then this error holds the whole text, and the text can

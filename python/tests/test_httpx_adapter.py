@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import AsyncIterator
+from typing import cast
 
 import httpx
 import pytest
@@ -20,9 +22,11 @@ from hpke_http import (
 )
 from hpke_http.middleware import PinnedKey
 from hpke_http.middleware.httpx import HPKEAsyncClient
+from hpke_http.protocol import ProtectedRequest, StreamRequestSealer
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import RESPONSE_MEDIA_TYPE, filter_request_headers, filter_response_headers
 from tests.stream_request import open_stream_request
+from tests.worker_gate import WorkerGate
 
 KEY_ID = b"primary-2026-09"
 PSK = b"a 32-byte minimum test credential!"
@@ -411,3 +415,78 @@ async def test_httpx_adapter_enforces_https_and_request_limit() -> None:
             await adapter.post("https://api.example.test/items", content=oversized_stream())
         assert streamed_oversized.value.code == "limit_exceeded"
         assert stream_read
+
+
+async def _parts(count: int) -> AsyncIterator[bytes]:
+    for _ in range(count):
+        yield os.urandom(64 * 1024)
+
+
+@pytest.mark.asyncio
+async def test_httpx_a_bad_reply_after_the_upload_closes_the_response_right(monkeypatch: pytest.MonkeyPatch) -> None:
+    # MockTransport reads the whole body first, so the writer ends and gives its response right.
+    gate = WorkerGate()
+    monkeypatch.setattr(ProtectedRequest, "close", gate.watch("close", ProtectedRequest.close))
+    key_pair = make_local_keys(KEY_ID)
+    async with HPKEAsyncClient(
+        PinnedKey(key_pair.server_public_key),
+        PSK,
+        PSK_ID,
+        transport=httpx.MockTransport(lambda _request: httpx.Response(500)),
+        endpoint="https://api.example.test/protected",
+    ) as client:
+        with pytest.raises(TransportError):
+            await client.post("https://api.example.test/upload", content=b"small")
+    assert len(gate.closed) == 1
+
+
+class _BodyInItsOwnTask(httpx.AsyncBaseTransport):
+    """Send the body in its own task, and cancel that task with no wait when the reply ends, as aiohttp does."""
+
+    def __init__(self, reply_now: asyncio.Event) -> None:
+        self.reply_now = reply_now
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        async def write() -> None:
+            async for _part in cast(httpx.AsyncByteStream, request.stream):
+                pass
+
+        writer = asyncio.ensure_future(write())
+        await self.reply_now.wait()
+
+        class Reply(httpx.AsyncByteStream):
+            async def aclose(self) -> None:
+                writer.cancel()
+
+        return httpx.Response(413, stream=Reply())
+
+
+@pytest.mark.asyncio
+async def test_httpx_a_transport_that_sends_the_body_in_its_own_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Like httpx-aiohttp: the request closes the sealer when it ends, also while that task waits for a worker push.
+    gate = WorkerGate()
+    monkeypatch.setattr(StreamRequestSealer, "push", gate.hold(StreamRequestSealer.push))
+    monkeypatch.setattr(StreamRequestSealer, "close", gate.watch("close", StreamRequestSealer.close))
+    reply_now = asyncio.Event()
+    key_pair = make_local_keys(KEY_ID)
+    async with HPKEAsyncClient(
+        PinnedKey(key_pair.server_public_key),
+        PSK,
+        PSK_ID,
+        transport=_BodyInItsOwnTask(reply_now),
+        endpoint="https://api.example.test/protected",
+    ) as client:
+        task = asyncio.ensure_future(client.post("https://api.example.test/upload", content=_parts(8)))
+        try:
+            assert await asyncio.to_thread(gate.inside.wait, 5)
+            reply_now.set()
+            # The request ends while the push is held.
+            ended_before_the_push = bool((await asyncio.wait({task}, timeout=3))[0])
+            # The request closed its sealer when it ended: the held push can give no record.
+            closed_at_the_end = all(sealer in gate.closed for sealer in gate.held)
+        finally:
+            gate.release.set()
+        outcome = (await asyncio.gather(task, return_exceptions=True))[0]
+    assert isinstance(outcome, TransportError), repr(outcome)
+    assert ended_before_the_push
+    assert closed_at_the_end

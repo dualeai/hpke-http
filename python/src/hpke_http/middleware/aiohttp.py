@@ -638,11 +638,8 @@ class HPKEClientSession:
                     outer.close()
                 raise
         finally:
-            # TODO: A cancel can raise "RuntimeError: Already borrowed", not CancelledError, and skip the cleanup below.
-            # aiohttp cancels its body writer task but does not wait, so sealer.push can still run in a worker thread.
-            # PyO3 then refuses this second borrow. Many cancels during an upload get this error, also with small parts:
-            # the writer often waits for the worker that seals a record, and runs the other pushes on the event loop.
-            # Close the sealer only after the writer task ends. Source: https://pyo3.rs/v0.30.1/free-threading.html
+            # aiohttp runs outer_data in its body writer task, and cancels that task with no wait: a push can still
+            # run in a worker thread. close() is safe then: that push gives no record.
             sealer.close()
             for right in response_right:
                 right.close()

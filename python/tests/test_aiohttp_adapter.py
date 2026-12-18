@@ -39,11 +39,13 @@ from hpke_http.middleware import PinnedKey
 from hpke_http.middleware._shared_key import KeyLease
 from hpke_http.middleware.aiohttp import DiscoveredEndpoint, HPKEClientSession, HPKEResponse
 from hpke_http.middleware.fastapi import HPKEMiddleware
+from hpke_http.protocol import ProtectedRequest, StreamRequestSealer
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE
 from tests.local_keys import UNUSED_ROOT, record_body
 from tests.stream_request import open_stream_request
 from tests.test_live_sse import live_host
+from tests.worker_gate import WorkerGate
 
 KEY_ID = b"primary-2026-09"
 PSK = b"a 32-byte minimum test credential!"
@@ -472,6 +474,58 @@ def test_aiohttp_adapter_rejects_environment_credentials(trust_env: object) -> N
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger", ["cancel", "timeout"])
+async def test_aiohttp_request_end_closes_the_sealer_during_a_worker_push(
+    trigger: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # aiohttp writes the body in its own task, and cancels that task with no wait when the request ends early. The
+    # request closes the sealer at once, also while that task waits for a worker push: that push then gives no record.
+    gate = WorkerGate()
+    monkeypatch.setattr(StreamRequestSealer, "push", gate.hold(StreamRequestSealer.push))
+    monkeypatch.setattr(StreamRequestSealer, "close", gate.watch("close", StreamRequestSealer.close))
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        while await request.content.read(256 * 1024):
+            pass
+        return web.Response(status=500)
+
+    key_pair = make_local_keys(KEY_ID)
+    async with (
+        _https_endpoint(handler) as (endpoint, connector),
+        HPKEClientSession(
+            PinnedKey(key_pair.server_public_key),
+            PSK,
+            PSK_ID,
+            target_origin="https://api.example.test",
+            connector=connector,
+            endpoint=str(endpoint),
+        ) as session,
+    ):
+
+        async def upload() -> object:
+            # aiohttp's timer starts with the request: give the TLS connect and the first push time to come.
+            timeout = aiohttp.ClientTimeout(total=1.0) if trigger == "timeout" else None
+            # Each 64 KiB part fills one record, so each push goes to a worker thread.
+            return await session.post("https://api.example.test/upload", data=_parts(64), timeout=timeout)
+
+        task = asyncio.ensure_future(upload())
+        try:
+            assert await asyncio.to_thread(gate.inside.wait, 5)
+            if trigger == "cancel":
+                task.cancel()
+            # The caller gets its error at the cancel or the deadline, not after the held push.
+            ended_before_the_push = bool((await asyncio.wait({task}, timeout=3))[0])
+            # The request closed its sealer when it ended: the held push can give no record.
+            closed_at_the_end = all(sealer in gate.closed for sealer in gate.held)
+        finally:
+            gate.release.set()
+        outcome = (await asyncio.gather(task, return_exceptions=True))[0]
+    assert isinstance(outcome, asyncio.CancelledError if trigger == "cancel" else TransportError), repr(outcome)
+    assert ended_before_the_push
+    assert closed_at_the_end
+
+
 @pytest.mark.parametrize("where", ["head", "body"])
 @pytest.mark.asyncio
 async def test_an_aiohttp_key_get_timeout_is_a_transport_error_on_each_python(where: str) -> None:
@@ -501,6 +555,37 @@ async def test_an_aiohttp_key_get_timeout_is_a_transport_error_on_each_python(wh
         finally:
             release.set()
             await source.close()
+
+
+async def _parts(count: int) -> AsyncIterator[bytes]:
+    for _ in range(count):
+        yield os.urandom(64 * 1024)
+
+
+@pytest.mark.asyncio
+async def test_aiohttp_a_bad_reply_after_the_upload_closes_the_response_right(monkeypatch: pytest.MonkeyPatch) -> None:
+    gate = WorkerGate()
+    monkeypatch.setattr(ProtectedRequest, "close", gate.watch("close", ProtectedRequest.close))
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        await request.read()
+        return web.Response(status=500)
+
+    key_pair = make_local_keys(KEY_ID)
+    async with (
+        _https_endpoint(handler) as (endpoint, connector),
+        HPKEClientSession(
+            PinnedKey(key_pair.server_public_key),
+            PSK,
+            PSK_ID,
+            target_origin="https://api.example.test",
+            connector=connector,
+            endpoint=str(endpoint),
+        ) as session,
+    ):
+        with pytest.raises(TransportError):
+            await session.post("https://api.example.test/upload", data=b"small")
+    assert len(gate.closed) == 1
 
 
 @pytest.mark.asyncio
