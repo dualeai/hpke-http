@@ -29,6 +29,7 @@ class WorkerGate:
         self.inside = threading.Event()
         self.release = threading.Event()
         self.held: list[object] = []
+        self.results: list[object] = []
         self.closed: list[object] = []
         self.closes_inside: list[str] = []
 
@@ -39,6 +40,21 @@ class WorkerGate:
             try:
                 assert self.release.wait(5)
                 return function(*args, **kwargs)
+            finally:
+                self.inside.clear()
+
+        return held
+
+    def hold_after(self, function: Callable[..., Any]) -> Callable[..., Any]:
+        """Like hold, but wait after the call returned: the native work is done, the result is not delivered yet."""
+
+        def held(*args: Any, **kwargs: Any) -> Any:
+            result = function(*args, **kwargs)
+            self.results.append(result)
+            self.inside.set()
+            try:
+                assert self.release.wait(5)
+                return result
             finally:
                 self.inside.clear()
 

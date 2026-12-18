@@ -174,6 +174,12 @@ You supply two functions. Both can be async:
   [key change](https://github.com/dualeai/hpke-http/blob/main/README.md#change-or-replace-a-key).
 - `limits`: see [limits and storage](#limits-and-payload-coding).
 - Shutdown: if your server sends no lifespan events, call `protected_app.close()`.
+- Cancel: when the server cancels a protected call, the middleware cancels the task of
+  your app and waits until it ends.
+- Tasks of your app: a task that your app starts must not use `send` or `receive` after
+  the call ends, also after a normal reply. Nothing more goes out. A `send` that starts
+  after the end raises `OSError`, and a `receive` gives `http.disconnect`. A call that
+  runs when the call ends can fail with another error.
 - Compression: use no HTTP compression in the app or around the wrapper. The clients
   refuse a reply with a `Content-Encoding` other than identity.
 
