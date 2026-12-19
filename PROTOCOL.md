@@ -214,7 +214,7 @@ client with a pinned server public key sends no GET and needs no root key.
 There is no HHKD v1 or v2 fallback.
 
 For a planned change of the server key, follow the
-[key change steps](README.md#change-or-replace-a-key). The wait in these steps covers
+[key change steps](README.md#new-server-key). The wait in these steps covers
 the last lease, the 330 seconds in which a server accepts a request, and a clock
 margin. Do not use a key ID again.
 

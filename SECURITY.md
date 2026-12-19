@@ -58,4 +58,4 @@ P-384 also state that they had no independent audit.
 
 ## Stolen or lost secrets
 
-Follow the [steps for stolen and lost keys](README.md#change-or-replace-a-key).
+Follow the [steps for stolen and lost keys](README.md#stolen-or-lost-secrets).
