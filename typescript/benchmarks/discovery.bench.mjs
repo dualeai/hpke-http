@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { afterAll, beforeAll, bench, describe } from "vitest";
 
-import { DiscoveredEndpoint, Server, createHpkeFetch, initialize, RESPONSE_MEDIA_TYPE } from "../dist/node.js";
+import { HpkeEndpoint, Server, createHpkeFetch, initialize, RESPONSE_MEDIA_TYPE } from "../dist/node.js";
 import { signedKey } from "../test/keys.mjs";
 import { openWhole } from "../test/whole-request.mjs";
 
@@ -30,9 +30,9 @@ beforeAll(async () => {
       headers: { "content-type": RESPONSE_MEDIA_TYPE },
     });
   };
-  pinned = createHpkeFetch({ endpoint, key: { kind: "pin", publicKey: signedKey.publicKey }, psk, pskId, fetch: transport });
-  source = new DiscoveredEndpoint(endpoint, { fetch: transport, trustedRoots: [signedKey.root] });
-  discovered = createHpkeFetch({ key: source, psk, pskId });
+  pinned = createHpkeFetch({ endpoint: new HpkeEndpoint(endpoint, { pinnedKey: signedKey.publicKey, fetch: transport }), psk, pskId });
+  source = new HpkeEndpoint(endpoint, { fetch: transport, trustedRoots: [signedKey.root] });
+  discovered = createHpkeFetch({ endpoint: source, psk, pskId });
 });
 
 afterAll(() => {

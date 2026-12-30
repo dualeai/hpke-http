@@ -94,7 +94,7 @@ const fixed = JSON.parse(await readFile(new URL("key-discovery-v3.json", import.
 const discoveryServer = new binding.Server(fixed.server_private_key_pem, fixed.key_record_pem);
 const calls = [];
 const endpoint = "https://artifact.example.test/protected";
-const source = new binding.DiscoveredEndpoint(endpoint, {
+const source = new binding.HpkeEndpoint(endpoint, {
   trustedRoots: [fixed.root_public_key_pem],
   fetch: async (input, init) => {
     const request = new Request(input, init);
@@ -109,7 +109,7 @@ const source = new binding.DiscoveredEndpoint(endpoint, {
 });
 try {
   for (let i = 0; i < 2; i += 1) {
-    const discovery = binding.createHpkeFetch({ key: source, psk, pskId });
+    const discovery = binding.createHpkeFetch({ endpoint: source, psk, pskId });
     try {
       const response = await discovery("https://artifact.example.test/items");
       assert.equal(await response.text(), "artifact-discovery-ok");

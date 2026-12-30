@@ -88,13 +88,13 @@ different origins, set up [CORS](#browser-cors) first. In Node.js, change
 the import to `@dualeai/hpke-http/node`.
 
 ```ts
-import { DiscoveredEndpoint, createHpkeFetch, initialize } from "@dualeai/hpke-http/browser";
+import { HpkeEndpoint, createHpkeFetch, initialize } from "@dualeai/hpke-http/browser";
 
 await initialize();
-const keySource = new DiscoveredEndpoint("https://api.example.test/protected", {
+const endpoint = new HpkeEndpoint("https://api.example.test/protected", {
   trustedRoots: [root],
 });
-const hpkeFetch = createHpkeFetch({ key: keySource, psk, pskId });
+const hpkeFetch = createHpkeFetch({ endpoint, psk, pskId });
 
 try {
   const reply = await hpkeFetch("https://api.example.test/items", {
@@ -106,7 +106,7 @@ try {
   const item = await reply.json();
 } finally {
   hpkeFetch.close();
-  keySource.close();
+  endpoint.close();
 }
 ```
 
@@ -180,24 +180,26 @@ under the
 
 ## Pinned keys
 
-To skip the GET, give the text of the server public key file. Call
-`pinnedFetch.close()` when you finish, as in the first call:
+To skip the GET, give the text of the server public key file. Close both objects
+when you finish, as in the first call:
 
 ```ts
-const pinnedFetch = createHpkeFetch({
-  key: { kind: "pin", publicKey: serverPublicKey },
-  endpoint: "https://api.example.test/protected",
-  psk,
-  pskId,
+const pinned = new HpkeEndpoint("https://api.example.test/protected", {
+  pinnedKey: serverPublicKey,
 });
-const reply = await pinnedFetch("https://api.example.test/items", {
-  signal: AbortSignal.timeout(10_000),
-});
+const pinnedFetch = createHpkeFetch({ endpoint: pinned, psk, pskId });
+try {
+  const reply = await pinnedFetch("https://api.example.test/items", {
+    signal: AbortSignal.timeout(10_000),
+  });
+} finally {
+  pinnedFetch.close();
+  pinned.close();
+}
 ```
 
 A pinned key has no root, no end date, and no automatic refresh: update it when the
-server key changes. With a pin, `createHpkeFetch` takes `endpoint` and the optional
-`fetch`. Without one, `DiscoveredEndpoint` takes them.
+server key changes. Give `HpkeEndpoint` either `trustedRoots` or `pinnedKey`, not both.
 
 Make the root key and sign key records with the
 [key command](https://github.com/dualeai/hpke-http/blob/main/README.md#make-the-keys)
@@ -221,24 +223,26 @@ sends no credentials and no referrer. You get an app redirect as its 3xx `Respon
 - The returned `Response` has no URL history, redirect history, or timing. It hides
   `Set-Cookie`, and no cookie jar changes. `Headers` can join repeated fields; the
   low-level API keeps them apart.
-- An abort, a body cancel, or `hpkeFetch.close()` stops a live reply.
+- An abort or `hpkeFetch.close()` stops a call at each step: the key wait, the upload,
+  the POST, and the live reply. A body cancel stops a live reply.
 
 ### Keys and transport
 
-Keep one `DiscoveredEndpoint` for each endpoint URL. Clients that share it also share
+Keep one `HpkeEndpoint` for each endpoint URL. Clients that share it also share
 the server key until the key's **lease** ends (one hour by default; the key record
 sets it).
 
-- `endpoint`: a full HTTPS URL with no query, fragment, or credentials.
+- The URL of `HpkeEndpoint`: a full HTTPS URL with no query, fragment, or credentials.
 - `targetOrigin`, for `createHpkeFetch`: set it when the app origin differs from the
   endpoint origin. For a gateway, pair `targetOrigin: "https://service.example.test:8443"`
   with `expected_authority="service.example.test:8443"` in the Python middleware.
 - `fetch`: your own function must obey `signal` and return decoded bytes, as native
   Fetch does.
-- `getTimeoutMs`, for `DiscoveredEndpoint`: the limit of the key GET only, 10 seconds
-  by default.
+- `getTimeoutMs`, for `HpkeEndpoint`: the limit of the key GET only, above 0 and at
+  most 2,147,483,647, 10 seconds by default. After it, the call rejects with a
+  `DOMException` named `TimeoutError`.
 
-For your own transport, `getKey(signal)` returns a `DiscoveredKeyLease` with
+For your own transport, `getKey(signal)` returns a `HpkeKeyLease` with
 `serverKey` and `valid()`. Check `valid()` just before you start a POST.
 
 ### Timeouts
@@ -444,41 +448,13 @@ with one of these:
 
 | Error | Meaning |
 | --- | --- |
-| `FetchTransportError` | The key GET, the POST, or the app URL is wrong. See its `code` below. |
-| `ProtocolError` | A check of the engine failed. See its `code` below. |
-| `StateError` (`state_consumed`) | The object is closed or already used, or `openResponse` got an SSE reply |
-| `InitializationError` | The add-on or WASM file is missing or has another version, or `initialize()` did not finish |
+| `HpkeError` | The one error class of the package. Its `code` is one of the [error codes](https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes), and the type `HpkeErrorCode` lists them. A refused key GET also sets `statusCode`. |
 | `TypeError` | An argument has the wrong type, or native Fetch refused the input |
 | The reason of your `signal` | Often `AbortError` or `TimeoutError`. See [timeouts](#timeouts). |
-| `Error` with no `code` | The key GET reached `getTimeoutMs` |
+| `DOMException` named `TimeoutError` | The key GET reached `getTimeoutMs` |
 
-The [Python table](https://github.com/dualeai/hpke-http/blob/main/python/README.md#troubleshooting)
-gives the checks for the shared codes and for each `outer_status` of the Python
-middleware. Codes of `FetchTransportError`:
-
-| `code` | Cause |
-| --- | --- |
-| `invalid_target` | The app URL is not HTTPS, or is on another origin |
-| `discovery_network`, `discovery_status`, `discovery_response` | The key GET failed. In a browser, missing [CORS](#browser-cors) headers give `discovery_network`. `discovery_status` sets `statusCode`. `discovery_response` can also mean that a field of the app request is not valid, such as a path with `%2F`. |
-| `discovery_expired` | The lease ended before the POST started. Make a new call. |
-| `untrusted_key`, `expired_key`, `unsupported_key_record` | The client refused the key record |
-| `request_too_large` | The body is too large to send from memory |
-| `network_error` | The POST or its reply failed. The app may have run: read [retry safety](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety) before a new call. |
-| `outer_status`, `outer_content_type`, `outer_content_encoding` | The endpoint or a proxy did not send a protected reply. The message gives the status. |
-| `inner_content_encoding`, `invalid_inner_response` | The app request or reply has a content coding, or the reply is not a valid Fetch response |
-
-Codes of `ProtocolError`:
-
-| `code` | Cause |
-| --- | --- |
-| `invalid_configuration` | A key, PSK, PSK ID, limit, or message field is not valid |
-| `limit_exceeded` | A request or reply is over a limit |
-| `malformed_envelope`, `unsupported_version`, `unsupported_suite` | The message cannot be read |
-| `unsupported_method` | The method is not supported. Write it in capitals: Fetch does not change `patch`. |
-| `untrusted_key`, `expired_key`, `unsupported_key_record` | `ServerKey.fromRecord` refused the record. `protect` and `beginStream` also give `expired_key` when the lease ends: get a new record and make a new `Client`. |
-| `unknown_recipient_key`, `invalid_credential`, `authentication_failed` | The key, the PSK, or the message is wrong |
-| `replay_rejected`, `invalid_request_time`, `replay_decision_mismatch`, `clock_unavailable` | The replay or time check failed |
-| `entropy_unavailable`, `crypto_failure`, `native_error` | The platform or the native module failed |
+The [table of error codes](https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes) gives the cause and the check for each `code`,
+and for each `outer_status` of the Python middleware.
 
 Call `close()` on each client, server, endpoint, writer, reader, request stage, response
 right, and `HpkeFetch` when you finish. A second call has no effect. Do not rely on

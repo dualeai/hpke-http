@@ -4,16 +4,14 @@ export {
   PACKAGE_VERSION,
   AuthenticatedStreamRequest,
   Client,
-  InitializationError,
+  HpkeError,
   OpenedStreamRequest,
   PreparsedStreamRequest,
   ProtectedRequest,
-  ProtocolError,
   ResponseOpener,
   ResponseSealer,
   Server,
   ServerKey,
-  StateError,
   StreamFinishedRequest,
   StreamRequestSealer,
   StreamResponseRight,
@@ -21,20 +19,17 @@ export {
   isInitialized,
   publicKeyFromPrivate,
 } from "./index.js";
-export type { CheckedRecord, CheckedRequestRecord, Header, KeyPair, Limits, Method, Request, RequestHead, Response } from "./index.js";
+export type { CheckedRecord, CheckedRequestRecord, Header, HpkeErrorCode, KeyPair, Limits, Method, Request, RequestHead, Response } from "./index.js";
 export {
   REQUEST_MEDIA_TYPE,
   RESPONSE_MEDIA_TYPE,
-  DiscoveredEndpoint,
-  FetchTransportError,
+  HpkeEndpoint,
   createHpkeFetch,
 } from "./fetch.js";
 export type {
-  DiscoveredEndpointOptions,
-  DiscoveredKeyLease,
   FetchTransport,
-  FetchTransportErrorCode,
+  HpkeEndpointOptions,
   HpkeFetch,
   HpkeFetchConfiguration,
-  HpkeKeySource,
+  HpkeKeyLease,
 } from "./fetch.js";

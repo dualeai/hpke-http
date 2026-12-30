@@ -249,6 +249,44 @@ the old ID.
   thief can send calls as this client, but cannot read its calls. Then add a new PSK
   with a new ID to your servers, and give both to the client.
 
+## Error codes
+
+These codes are the same in each language. A failed call gives one in `code`. TypeScript has one
+error class, `HpkeError`; Python names its error types in its guide.
+
+| `code` | Cause and check |
+| --- | --- |
+| `invalid_target` | The app URL is not HTTPS, or is on another origin. |
+| `discovery_network` | The key GET failed. A key GET that takes too long raises `TimeoutError` with no code. In a browser, also missing [CORS headers](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#browser-cors). |
+| `discovery_status` | The key GET returned a status other than 200. Check the endpoint path and the GET route. |
+| `discovery_response` | The key record or its HTTP fields are not valid. Check the media type and outer compression. |
+| `discovery_expired` | The lease ended before the POST started. Make a new call; do not send a saved message again. |
+| `untrusted_key` | No root of the client signed the record. Run `python -m hpke_http.keys show FILE --roots root-2026.public.pem` on the installed record and on the [saved body of GET](#change-or-replace-a-key). Both pass: the client has another root. Only the saved body fails: a proxy changes or caches it. Both fail: the server has the wrong record. |
+| `expired_key` | The end date of the record passed: check the client clock, then sign and install a new record. A low-level client from a record also gives it when its lease ends: make a new client from a new GET. |
+| `unsupported_key_record` | The record has another record format or key type. Check that the endpoint runs the same major version. |
+| `network_error` | The POST or its reply failed or timed out. The app may have run: read [retry safety](#retry-safety) before a new call. |
+| `outer_status` 400 | The server gives the same 400 for a wrong PSK, key, or message, and for a broken limit, so a caller cannot learn which check failed. It writes no log. Check the PSK and its ID, that the server still accepts the key, and the limits. |
+| `outer_status` 409 | The clock of the client or the server is wrong, or the replay callback did not accept the request or answered too late. |
+| `outer_status` 415 | The POST lost its `Content-Type`, or a proxy added a content coding. |
+| `outer_status` 421 | The host and port of the app URL differ from `expected_authority`, or without it from the `Host` header that reaches the server. Check if a proxy changes `Host`. |
+| `outer_status` 500 | The app sent no valid reply. For example, the reply is over `max_body_len`, has a `Content-Encoding`, or is SSE with a status other than 200. |
+| `outer_status` 503 | A callback, the server clock, or the temporary storage failed, or the middleware is closed. Log errors in your callbacks: the middleware does not. |
+| `outer_content_type` | A proxy or another app answered the POST. Check the endpoint path. |
+| `outer_content_encoding` | Disable HTTP compression in the proxy. |
+| `inner_content_encoding` | The app request or reply has a `Content-Encoding`. Send the body without one. |
+| `invalid_inner_response`, `request_too_large` | TypeScript only: Fetch cannot hold the reply, or the body is too large to send from memory. |
+| `malformed_envelope`, `unsupported_version`, `unsupported_suite` | The message cannot be read, or ended before its last record. A proxy can cut a long reply: check its time limits. |
+| `authentication_failed`, `invalid_credential`, `unknown_recipient_key` | The message changed on the way, or the PSK or the server key is wrong. |
+| `replay_rejected`, `invalid_request_time`, `replay_decision_mismatch` | Low-level servers: the replay or time check failed. |
+| `unsupported_method` | The app method is not one of the [supported methods](#supported-http-behavior). Write it in capitals. |
+| `invalid_configuration` | Pass the text of a key file, not its path. The two server files must belong together. Check the PSK, its ID, and the limits. A field of the app request that is not valid also gives this code, such as a path with `%2F`. |
+| `limit_exceeded` | Set compatible limits on both sides. |
+| `state_consumed` | The object is closed or used, another call uses it, or the reader does not fit the reply. |
+| `clock_unavailable`, `entropy_unavailable`, `crypto_failure`, `native_error` | The platform or the native module failed. |
+| `initialization_failed` | TypeScript only: `initialize()` did not complete, or the native module is of another version. Check the WASM asset URL and the CSP. |
+
+The status values are those of the Python middleware; a proxy can return its own.
+
 ## What observers can see
 
 This table assumes that HTTPS is secure, and that the proxy has no server private

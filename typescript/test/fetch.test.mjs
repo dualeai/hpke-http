@@ -5,14 +5,12 @@ import { createHash, randomBytes } from "node:crypto";
 
 import {
   Client,
-  DiscoveredEndpoint,
-  FetchTransportError,
-  ProtocolError,
+  HpkeEndpoint,
+  HpkeError,
   REQUEST_MEDIA_TYPE,
   RESPONSE_MEDIA_TYPE,
   Server,
   ServerKey,
-  StateError,
   createHpkeFetch,
   generateKeyPair,
   initialize,
@@ -25,13 +23,40 @@ const PSK = new TextEncoder().encode("a 32-byte minimum test credential!");
 const PSK_ID = new TextEncoder().encode("tenant-42");
 
 function createDiscoveredFetch({ endpoint, fetch, trustedRoots = [signedKey.root], ...configuration }) {
-  const source = new DiscoveredEndpoint(endpoint, { fetch, trustedRoots });
-  const client = createHpkeFetch({ ...configuration, key: source });
+  const source = new HpkeEndpoint(endpoint, { fetch, trustedRoots });
+  const client = createHpkeFetch({ endpoint: source, ...configuration });
   const run = (input, init) => client(input, init);
   run.close = () => { client.close(); source.close(); };
   run.source = source;
   return run;
 }
+
+test("createHpkeFetch refuses each PSK and PSK ID that the engine refuses", async () => {
+  // createHpkeFetch checks the values before initialize(), so it keeps its own copy of the engine rule.
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  const cases = [
+    [PSK, PSK_ID, true],
+    [PSK.subarray(0, 31), PSK_ID, false],
+    [PSK, new Uint8Array(0), false],
+    [PSK, new Uint8Array(255), true],
+    [PSK, new Uint8Array(256), false],
+    [PSK, PSK, false],
+  ];
+  for (const [psk, pskId, valid] of cases) {
+    const source = new HpkeEndpoint("https://api.example.test/protected", { trustedRoots: [signedKey.root] });
+    const engine = () => new Client(ServerKey.pinned(keys.publicKey), psk, pskId).close();
+    const adapter = () => createHpkeFetch({ endpoint: source, psk, pskId }).close();
+    for (const make of [engine, adapter]) {
+      if (valid) {
+        make();
+      } else {
+        assert.throws(make, { name: "HpkeError", code: "invalid_configuration" });
+      }
+    }
+    source.close();
+  }
+});
 
 test("Fetch gives a body of the largest record size to the engine and stops a longer one", async () => {
   await initialize();
@@ -39,12 +64,12 @@ test("Fetch gives a body of the largest record size to the engine and stops a lo
   for (const [size, code] of [[6671, "unsupported_key_record"], [6672, "discovery_response"]]) {
     const body = new Uint8Array(size);
     body.set(signedKey.record.subarray(0, 4));
-    const source = new DiscoveredEndpoint("https://api.example.test/protected", {
+    const source = new HpkeEndpoint("https://api.example.test/protected", {
       trustedRoots: [signedKey.root],
       fetch: async () => new Response(body, { headers: { "content-type": "application/octet-stream" } }),
     });
     await assert.rejects(source.getKey(new AbortController().signal),
-      (error) => error instanceof FetchTransportError && error.code === code);
+      (error) => error instanceof HpkeError && error.code === code);
     source.close();
   }
 });
@@ -55,7 +80,7 @@ test("Fetch reads the high byte of the key lifetime from fixed wire data", async
   context.mock.method(Date, "now", () => wallNow);
   const calls = [];
   assert.equal(signedKey.longUseForSeconds, 257);
-  const source = new DiscoveredEndpoint("https://api.example.test/protected", {
+  const source = new HpkeEndpoint("https://api.example.test/protected", {
     trustedRoots: [signedKey.root],
     fetch: async (_input, init) => {
       calls.push(init.method);
@@ -114,7 +139,7 @@ test("concurrent clients share one key GET and keep credentials in protected POS
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
   const calls = [];
-  const source = new DiscoveredEndpoint("https://api.example.test/libraries/v1/hpke", {
+  const source = new HpkeEndpoint("https://api.example.test/libraries/v1/hpke", {
     trustedRoots: [signedKey.root],
     fetch: async (input, init) => {
       const request = new Request(input, init);
@@ -136,8 +161,8 @@ test("concurrent clients share one key GET and keep credentials in protected POS
       });
     },
   });
-  const first = createHpkeFetch({ key: source, psk: token, pskId });
-  const second = createHpkeFetch({ key: source, psk: token, pskId });
+  const first = createHpkeFetch({ endpoint: source, psk: token, pskId });
+  const second = createHpkeFetch({ endpoint: source, psk: token, pskId });
   try {
     const one = first("https://api.example.test/items", { headers: { authorization: "Bearer library" } });
     const two = second("https://api.example.test/items", { headers: { authorization: "Bearer library" } });
@@ -173,12 +198,9 @@ test("same-origin endpoints keep separate leases", async () => {
       headers: { "content-type": RESPONSE_MEDIA_TYPE },
     });
   };
-  const bridgeSource = new DiscoveredEndpoint("https://api.example.test/http-bridge/v1/hpke", { fetch, trustedRoots: [signedKey.root] });
-  const librarySource = new DiscoveredEndpoint("https://api.example.test/libraries/v1/hpke", { fetch, trustedRoots: [signedKey.root] });
+  const bridgeSource = new HpkeEndpoint("https://api.example.test/http-bridge/v1/hpke", { fetch, trustedRoots: [signedKey.root] });
+  const librarySource = new HpkeEndpoint("https://api.example.test/libraries/v1/hpke", { fetch, trustedRoots: [signedKey.root] });
   try {
-    assert.throws(() => createHpkeFetch({
-      key: bridgeSource, endpoint: bridgeSource.endpoint.href, psk: PSK, pskId: PSK_ID,
-    }), /shared source owns the endpoint/);
     const endpointView = bridgeSource.endpoint;
     endpointView.pathname = "/libraries/v1/hpke";
     assert.equal(bridgeSource.endpoint.pathname, "/http-bridge/v1/hpke");
@@ -187,7 +209,7 @@ test("same-origin endpoints keep separate leases", async () => {
     keyView.serverKey.keyId.fill(0);
     for (const source of [bridgeSource, librarySource]) {
       for (let index = 0; index < 2; index += 1) {
-        const client = createHpkeFetch({ key: source, psk: PSK, pskId: PSK_ID });
+        const client = createHpkeFetch({ endpoint: source, psk: PSK, pskId: PSK_ID });
         try { assert.equal((await client("https://api.example.test/items")).status, 200); }
         finally { client.close(); }
       }
@@ -212,7 +234,7 @@ test("an expired lease gets a new key and a lost reply never repeats POST", asyn
   const server = new Server(signedKey.privateKey, signedKey.publicKey);
   const calls = [];
   let loseReply = true;
-  const source = new DiscoveredEndpoint("https://api.example.test/protected", {
+  const source = new HpkeEndpoint("https://api.example.test/protected", {
     trustedRoots: [signedKey.root],
     fetch: async (input, init) => {
       const request = new Request(input, init);
@@ -229,9 +251,9 @@ test("an expired lease gets a new key and a lost reply never repeats POST", asyn
       });
     },
   });
-  const client = createHpkeFetch({ key: source, psk: PSK, pskId: PSK_ID });
+  const client = createHpkeFetch({ endpoint: source, psk: PSK, pskId: PSK_ID });
   try {
-    await assert.rejects(client("https://api.example.test/items"), FetchTransportError);
+    await assert.rejects(client("https://api.example.test/items"), HpkeError);
     assert.deepEqual(calls, ["GET", "POST"]);
     passed = signedKey.useForSeconds * 1000;
     assert.equal((await client("https://api.example.test/items")).status, 200);
@@ -286,7 +308,7 @@ test("Fetch stops a stream before POST START when its key lease ends", async (co
   context.mock.method(Date, "now", () => wallNow);
   const calls = [];
   let startChunks = 0;
-  const source = new DiscoveredEndpoint("https://api.example.test/protected", {
+  const source = new HpkeEndpoint("https://api.example.test/protected", {
     trustedRoots: [signedKey.root],
     fetch: async (input, init) => {
       calls.push(init.method);
@@ -304,13 +326,13 @@ test("Fetch stops a stream before POST START when its key lease ends", async (co
       throw new Error(`protected START reached ${String(input)}`);
     },
   });
-  const client = createHpkeFetch({ key: source, psk: PSK, pskId: PSK_ID });
+  const client = createHpkeFetch({ endpoint: source, psk: PSK, pskId: PSK_ID });
   const body = new ReadableStream({
     start(controller) { controller.enqueue(new TextEncoder().encode("one-use")); controller.close(); },
   });
   try {
     await assert.rejects(client("https://api.example.test/items", { method: "POST", body, duplex: "half" }),
-      (error) => error instanceof FetchTransportError && error.code === "discovery_expired");
+      (error) => error instanceof HpkeError && error.code === "discovery_expired");
     assert.deepEqual(calls, ["GET", "POST"]);
     assert.equal(startChunks, 0);
   } finally { client.close(); source.close(); }
@@ -374,9 +396,10 @@ test("Fetch rejects bad key GET before any protected POST", async (context) => {
     });
     try {
       await assert.rejects(client("https://api.example.test/items"), (error) => {
-        assert.ok(error instanceof FetchTransportError);
+        assert.ok(error instanceof HpkeError);
         assert.equal(error.code, codes[fault] ?? "discovery_response");
         assert.equal(error.statusCode, fault === "status" ? 503 : undefined);
+        assert.equal(error.cause?.message, fault === "network" ? "key source unavailable" : undefined);
         return true;
       });
       assert.deepEqual(calls, ["GET"]);
@@ -406,7 +429,7 @@ test("Fetch key errors settle when body cancellation stays pending", async () =>
     });
     try {
       await assert.rejects(within(client("https://api.example.test/items"), 5000), (error) => {
-        assert.ok(error instanceof FetchTransportError);
+        assert.ok(error instanceof HpkeError);
         assert.equal(error.code, fault === "status" ? "discovery_status" : "discovery_response");
         return true;
       });
@@ -420,17 +443,19 @@ test("Fetch outer error settles when body cancellation stays pending", async () 
   const keys = generateKeyPair(KEY_ID);
   let cancels = 0;
   const client = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: PSK, pskId: PSK_ID,
-    fetch: async () => new Response(new ReadableStream({
-      cancel() {
-        cancels += 1;
-        return new Promise(() => {});
-      },
-    }), { status: 503 }),
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async () => new Response(new ReadableStream({
+        cancel() {
+          cancels += 1;
+          return new Promise(() => {});
+        },
+      }), { status: 503 }),
+    }), psk: PSK, pskId: PSK_ID,
   });
   try {
     await assert.rejects(within(client("https://api.example.test/items"), 5000),
-      (error) => error instanceof FetchTransportError && error.code === "outer_status");
+      (error) => error instanceof HpkeError && error.code === "outer_status");
     assert.equal(cancels, 1);
   } finally { client.close(); }
 });
@@ -457,7 +482,7 @@ test("Fetch checks origin before body read and close blocks a late key GET", asy
   try {
     await assert.rejects(
       client("https://other.example.test/items", { method: "POST", body, duplex: "half" }),
-      (error) => error instanceof FetchTransportError && error.code === "invalid_target",
+      (error) => error instanceof HpkeError && error.code === "invalid_target",
     );
     assert.equal(calls, 0);
     assert.equal(bodyReads, 0);
@@ -465,7 +490,7 @@ test("Fetch checks origin before body read and close blocks a late key GET", asy
     await Promise.resolve();
     client.close();
     release();
-    await assert.rejects(inFlight, (error) => error instanceof StateError);
+    await assert.rejects(inFlight, (error) => error instanceof HpkeError && error.code === "state_consumed");
     assert.equal(calls, 1);
   } finally { release(); client.close(); }
 });
@@ -483,28 +508,29 @@ test("Fetch normalizes DNS, IDNA, IPv6, and the default HTTPS port", async () =>
     for (const [targetOrigin, input, expectedAuthority] of cases) {
       let calls = 0;
       const client = createHpkeFetch({
-        endpoint: "https://api.example.test/protected",
+        endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+          pinnedKey: keys.publicKey,
+          fetch: async (outerInput, init) => {
+            calls += 1;
+            const outer = new Request(outerInput, init);
+            const opened = openWhole(server, new Uint8Array(await outer.arrayBuffer()), PSK);
+            assert.equal(opened.request.authority, expectedAuthority);
+            return new Response(opened.protectResponse({ status: 204 }), {
+              status: 200,
+              headers: { "content-type": RESPONSE_MEDIA_TYPE },
+            });
+          },
+        }),
         targetOrigin,
-        key: { kind: "pin", publicKey: keys.publicKey },
         psk: PSK,
         pskId: PSK_ID,
-        fetch: async (outerInput, init) => {
-          calls += 1;
-          const outer = new Request(outerInput, init);
-          const opened = openWhole(server, new Uint8Array(await outer.arrayBuffer()), PSK);
-          assert.equal(opened.request.authority, expectedAuthority);
-          return new Response(opened.protectResponse({ status: 204 }), {
-            status: 200,
-            headers: { "content-type": RESPONSE_MEDIA_TYPE },
-          });
-        },
       });
       try {
         assert.equal((await client(input)).status, 204);
         const otherPort = new URL(input);
         otherPort.port = "8443";
         await assert.rejects(client(otherPort.href),
-          (error) => error instanceof FetchTransportError && error.code === "invalid_target");
+          (error) => error instanceof HpkeError && error.code === "invalid_target");
         assert.equal(calls, 1);
       } finally { client.close(); }
     }
@@ -562,21 +588,23 @@ test("Fetch live body cancel settles when outer cancellation stays pending", asy
   const server = new Server(keys.privateKey, keys.publicKey);
   let cancels = 0;
   const client = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: PSK, pskId: PSK_ID,
-    fetch: async (input, init) => {
-      const request = new Request(input, init);
-      const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
-      const writer = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
-      const start = writer.start;
-      writer.close();
-      return new Response(new ReadableStream({
-        start(controller) { controller.enqueue(start); },
-        cancel() {
-          cancels += 1;
-          return new Promise(() => {});
-        },
-      }), { status: 200, headers: { "content-type": RESPONSE_MEDIA_TYPE } });
-    },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
+        const writer = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
+        const start = writer.start;
+        writer.close();
+        return new Response(new ReadableStream({
+          start(controller) { controller.enqueue(start); },
+          cancel() {
+            cancels += 1;
+            return new Promise(() => {});
+          },
+        }), { status: 200, headers: { "content-type": RESPONSE_MEDIA_TYPE } });
+      },
+    }), psk: PSK, pskId: PSK_ID,
   });
   try {
     const response = await client("https://api.example.test/events");
@@ -629,8 +657,7 @@ test("real Node Fetch yields each checked SSE block before server completion", a
   assert.ok(address && typeof address !== "string");
   const relay = `http://127.0.0.1:${address.port}/protected`;
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: PSK, pskId: PSK_ID,
-    fetch: (_input, init) => fetch(relay, init),
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey, fetch: (_input, init) => fetch(relay, init) }), psk: PSK, pskId: PSK_ID,
   });
   try {
     const response = await hpkeFetch("https://api.example.test/events");
@@ -661,27 +688,29 @@ test("Fetch keeps one checked block visible before a later bad record", async ()
   const keys = generateKeyPair(KEY_ID);
   const server = new Server(keys.privateKey, keys.publicKey);
   const client = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: PSK, pskId: PSK_ID,
-    fetch: async (input, init) => {
-      const request = new Request(input, init);
-      const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
-      const writer = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
-      try {
-        const first = writer.sealSseBlock(new TextEncoder().encode(": ready\n\n"));
-        const badEnd = writer.finish();
-        badEnd[badEnd.length - 1] ^= 1;
-        const bytes = new Uint8Array([...writer.start, ...first, ...badEnd]);
-        return new Response(new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } }), {
-          status: 200, headers: { "content-type": RESPONSE_MEDIA_TYPE },
-        });
-      } finally { writer.close(); }
-    },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
+        const writer = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
+        try {
+          const first = writer.sealSseBlock(new TextEncoder().encode(": ready\n\n"));
+          const badEnd = writer.finish();
+          badEnd[badEnd.length - 1] ^= 1;
+          const bytes = new Uint8Array([...writer.start, ...first, ...badEnd]);
+          return new Response(new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close(); } }), {
+            status: 200, headers: { "content-type": RESPONSE_MEDIA_TYPE },
+          });
+        } finally { writer.close(); }
+      },
+    }), psk: PSK, pskId: PSK_ID,
   });
   try {
     const response = await client("https://api.example.test/events");
     const reader = response.body.getReader();
     assert.deepEqual((await reader.read()).value, new TextEncoder().encode(": ready\n\n"));
-    await assert.rejects(reader.read(), (error) => error instanceof ProtocolError && error.code === "authentication_failed");
+    await assert.rejects(reader.read(), (error) => error instanceof HpkeError && error.code === "authentication_failed");
   } finally {
     client.close();
     server.close();
@@ -694,18 +723,20 @@ test("closing Fetch ends a pending live body read", async () => {
   const server = new Server(keys.privateKey, keys.publicKey);
   let outerCancelled = false;
   const client = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: PSK, pskId: PSK_ID,
-    fetch: async (input, init) => {
-      const request = new Request(input, init);
-      const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
-      const writer = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
-      const first = writer.sealSseBlock(new TextEncoder().encode(": ready\n\n"));
-      writer.close();
-      return new Response(new ReadableStream({
-        start(controller) { controller.enqueue(new Uint8Array([...writer.start, ...first])); },
-        cancel() { outerCancelled = true; },
-      }), { status: 200, headers: { "content-type": RESPONSE_MEDIA_TYPE } });
-    },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
+        const writer = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
+        const first = writer.sealSseBlock(new TextEncoder().encode(": ready\n\n"));
+        writer.close();
+        return new Response(new ReadableStream({
+          start(controller) { controller.enqueue(new Uint8Array([...writer.start, ...first])); },
+          cancel() { outerCancelled = true; },
+        }), { status: 200, headers: { "content-type": RESPONSE_MEDIA_TYPE } });
+      },
+    }), psk: PSK, pskId: PSK_ID,
   });
   try {
     const response = await client("https://api.example.test/events");
@@ -713,7 +744,7 @@ test("closing Fetch ends a pending live body read", async () => {
     assert.deepEqual((await reader.read()).value, new TextEncoder().encode(": ready\n\n"));
     const pending = reader.read();
     client.close();
-    await assert.rejects(within(pending, 5000), (error) => error instanceof StateError);
+    await assert.rejects(within(pending, 5000), (error) => error instanceof HpkeError && error.code === "state_consumed");
     assert.equal(outerCancelled, true);
   } finally {
     client.close();
@@ -755,10 +786,9 @@ test("native Fetch adapter authenticates request and response before exposure", 
   };
 
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey, fetch: transport }),
     psk: PSK,
     pskId: PSK_ID,
-    fetch: transport,
   });
   const response = await hpkeFetch("https://api.example.test/items?limit=2#ignored", {
     method: "POST",
@@ -816,7 +846,7 @@ test("Fetch uses the runtime transport when no transport is injected", async () 
   };
   try {
     const hpkeFetch = createHpkeFetch({
-      endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+      endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey }),
       psk: PSK,
       pskId: PSK_ID,
     });
@@ -893,10 +923,8 @@ test("real Node Fetch sends checked upload data before its source ends", async (
   assert.ok(address && typeof address !== "string");
   const relay = `http://127.0.0.1:${address.port}/protected`;
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected",
-    key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey, fetch: (_input, init) => fetch(relay, init) }),
     psk: PSK, pskId: PSK_ID,
-    fetch: (_input, init) => fetch(relay, init),
   });
   try {
     const pending = hpkeFetch("https://api.example.test/stream", {
@@ -940,10 +968,9 @@ test("native Fetch uses Rust zstd body coding without HTTP content coding", asyn
     });
   };
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey, fetch: transport }),
     psk: PSK,
     pskId: PSK_ID,
-    fetch: transport,
   });
   const response = await hpkeFetch("https://api.example.test/compressed", {
     method: "POST",
@@ -959,18 +986,20 @@ test("Fetch adapter rejects method spellings that Fetch does not normalize", asy
   const keys = generateKeyPair(KEY_ID);
   let transportCalled = false;
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async () => {
+        transportCalled = true;
+        throw new Error("transport must not run");
+      },
+    }),
     psk: PSK,
     pskId: PSK_ID,
-    fetch: async () => {
-      transportCalled = true;
-      throw new Error("transport must not run");
-    },
   });
 
   await assert.rejects(
     hpkeFetch("https://api.example.test/items", { method: "patch" }),
-    (error) => error instanceof ProtocolError && error.code === "unsupported_method",
+    (error) => error instanceof HpkeError && error.code === "unsupported_method",
   );
   assert.equal(transportCalled, false);
   hpkeFetch.close();
@@ -987,21 +1016,22 @@ test("Fetch adapter rejects bad outer protected reply headers", async () => {
     ]) {
       let postCount = 0;
       const client = createHpkeFetch({
-        endpoint: "https://api.example.test/protected",
-        key: { kind: "pin", publicKey: keys.publicKey },
+        endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+          pinnedKey: keys.publicKey,
+          fetch: async (input, init) => {
+            postCount += 1;
+            const request = new Request(input, init);
+            const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
+            return new Response(opened.protectResponse({ status: 200, body: new TextEncoder().encode("ok") }), {
+              status: 200, headers,
+            });
+          },
+        }),
         psk: PSK, pskId: PSK_ID,
-        fetch: async (input, init) => {
-          postCount += 1;
-          const request = new Request(input, init);
-          const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
-          return new Response(opened.protectResponse({ status: 200, body: new TextEncoder().encode("ok") }), {
-            status: 200, headers,
-          });
-        },
       });
       try {
         await assert.rejects(client("https://api.example.test/items"),
-          (error) => error instanceof FetchTransportError && error.code === code);
+          (error) => error instanceof HpkeError && error.code === code);
         assert.equal(postCount, 1);
       } finally { client.close(); }
     }
@@ -1013,13 +1043,15 @@ test("Fetch adapter rejects nonidentity logical content coding", async () => {
   const keys = generateKeyPair(KEY_ID);
   let transportCalled = false;
   const requestClient = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async () => {
+        transportCalled = true;
+        throw new Error("transport must not run");
+      },
+    }),
     psk: PSK,
     pskId: PSK_ID,
-    fetch: async () => {
-      transportCalled = true;
-      throw new Error("transport must not run");
-    },
   });
   await assert.rejects(
     requestClient("https://api.example.test/items", {
@@ -1027,33 +1059,35 @@ test("Fetch adapter rejects nonidentity logical content coding", async () => {
       headers: { "content-encoding": "gzip" },
       body: "compressed",
     }),
-    (error) => error instanceof FetchTransportError && error.code === "inner_content_encoding",
+    (error) => error instanceof HpkeError && error.code === "inner_content_encoding",
   );
   assert.equal(transportCalled, false);
   requestClient.close();
 
   const server = new Server(keys.privateKey, keys.publicKey);
   const responseClient = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
+        const envelope = opened.protectResponse({
+          status: 200,
+          headers: [{ name: "content-encoding", value: "gzip" }],
+          body: new TextEncoder().encode("compressed"),
+        });
+        return new Response(envelope, {
+          status: 200,
+          headers: { "content-type": RESPONSE_MEDIA_TYPE },
+        });
+      },
+    }),
     psk: PSK,
     pskId: PSK_ID,
-    fetch: async (input, init) => {
-      const request = new Request(input, init);
-      const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
-      const envelope = opened.protectResponse({
-        status: 200,
-        headers: [{ name: "content-encoding", value: "gzip" }],
-        body: new TextEncoder().encode("compressed"),
-      });
-      return new Response(envelope, {
-        status: 200,
-        headers: { "content-type": RESPONSE_MEDIA_TYPE },
-      });
-    },
   });
   await assert.rejects(
     responseClient("https://api.example.test/items"),
-    (error) => error instanceof FetchTransportError && error.code === "inner_content_encoding",
+    (error) => error instanceof HpkeError && error.code === "inner_content_encoding",
   );
   responseClient.close();
   server.close();
@@ -1085,22 +1119,24 @@ test("Fetch facade hides cookie fields without changing low-level responses", as
   client.close();
 
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        const envelope = new Uint8Array(await request.arrayBuffer());
+        const opened = openWhole(server, envelope, PSK);
+        const protectedResponse = opened.protectResponse({
+          status: 200,
+          headers: [...cookieFields, { name: "x-result", value: "visible" }],
+        });
+        return new Response(protectedResponse, {
+          status: 200,
+          headers: { "content-type": RESPONSE_MEDIA_TYPE },
+        });
+      },
+    }),
     psk: PSK,
     pskId: PSK_ID,
-    fetch: async (input, init) => {
-      const request = new Request(input, init);
-      const envelope = new Uint8Array(await request.arrayBuffer());
-      const opened = openWhole(server, envelope, PSK);
-      const protectedResponse = opened.protectResponse({
-        status: 200,
-        headers: [...cookieFields, { name: "x-result", value: "visible" }],
-      });
-      return new Response(protectedResponse, {
-        status: 200,
-        headers: { "content-type": RESPONSE_MEDIA_TYPE },
-      });
-    },
   });
 
   const response = await hpkeFetch("https://api.example.test/cookies");
@@ -1133,15 +1169,14 @@ test("each caller-approved Fetch attempt uses a fresh protected envelope", async
     });
   };
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey, fetch: transport }),
     psk: PSK,
     pskId: PSK_ID,
-    fetch: transport,
   });
 
   await assert.rejects(
     hpkeFetch("https://api.example.test/health"),
-    (error) => error instanceof FetchTransportError && error.code === "outer_status",
+    (error) => error instanceof HpkeError && error.code === "outer_status",
   );
   const response = await hpkeFetch("https://api.example.test/health");
   assert.equal(response.status, 204);
@@ -1149,7 +1184,7 @@ test("each caller-approved Fetch attempt uses a fresh protected envelope", async
   assert.notDeepEqual(envelopes[0], envelopes[1]);
 
   hpkeFetch.close();
-  await assert.rejects(hpkeFetch("https://api.example.test/health"), StateError);
+  await assert.rejects(hpkeFetch("https://api.example.test/health"), { name: "HpkeError", code: "state_consumed" });
   server.close();
 });
 
@@ -1172,20 +1207,19 @@ test("Fetch adapter bounds bodies and never exposes a tampered response", async 
     });
   };
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey, fetch: transport }),
     psk: PSK,
     pskId: PSK_ID,
     limits: { maxBodyLength: 4, maxRequestBytes: 4 },
-    fetch: transport,
   });
 
   await assert.rejects(
     hpkeFetch("https://api.example.test/items", { method: "POST", body: "12345" }),
-    (error) => error instanceof ProtocolError && error.code === "limit_exceeded",
+    (error) => error instanceof HpkeError && error.code === "limit_exceeded",
   );
   await assert.rejects(
     hpkeFetch("https://api.example.test/ping", { method: "POST", body: "ping" }),
-    (error) => error instanceof ProtocolError && error.code === "authentication_failed",
+    (error) => error instanceof HpkeError && error.code === "authentication_failed",
   );
 
   hpkeFetch.close();
@@ -1199,12 +1233,12 @@ test("Fetch limits reject values that an integer conversion could change", async
     assert.throws(
       () =>
         createHpkeFetch({
-          endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+          endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey }),
           psk: PSK,
           pskId: PSK_ID,
           limits: { maxBodyLength: value },
         }),
-      (error) => error instanceof ProtocolError && error.code === "invalid_configuration",
+      (error) => error instanceof HpkeError && error.code === "invalid_configuration",
     );
   }
   for (const [name, value] of [
@@ -1217,23 +1251,22 @@ test("Fetch limits reject values that an integer conversion could change", async
     assert.throws(
       () =>
         createHpkeFetch({
-          endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+          endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey }),
           psk: PSK,
           pskId: PSK_ID,
           limits: { [name]: value },
         }),
-      (error) => error instanceof ProtocolError && error.code === "invalid_configuration",
+      (error) => error instanceof HpkeError && error.code === "invalid_configuration",
     );
   }
   for (const value of [0, Number.NaN, 1.5]) {
     assert.throws(
       () => createHpkeFetch({
-        endpoint: "https://api.example.test/protected",
-        key: { kind: "pin", publicKey: keys.publicKey },
+        endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey }),
         psk: PSK, pskId: PSK_ID,
         limits: { maxRequestBytes: value },
       }),
-      (error) => error instanceof ProtocolError && error.code === "invalid_configuration",
+      (error) => error instanceof HpkeError && error.code === "invalid_configuration",
     );
   }
 });
@@ -1256,14 +1289,16 @@ test("Browser Fetch keeps the lock of a large body until the upload has read it"
     }
   };
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (_input, init) => {
+        for await (const _part of init.body) { /* Read the whole upload. */ }
+        return new Response(null, { status: 503 });
+      },
+    }),
     psk: PSK,
     pskId: PSK_ID,
     limits: { maxBodyLength: 16 },
-    fetch: async (_input, init) => {
-      for await (const _part of init.body) { /* Read the whole upload. */ }
-      return new Response(null, { status: 503 });
-    },
   });
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, "process");
   try {
@@ -1271,7 +1306,7 @@ test("Browser Fetch keeps the lock of a large body until the upload has read it"
     Object.defineProperty(globalThis, "process", { ...descriptor, get: () => undefined });
     const pending = hpkeFetch("https://api.example.test/items", { method: "POST", body, duplex: "half" });
     queueMicrotask(take);
-    await assert.rejects(pending, (error) => error instanceof FetchTransportError && error.code === "outer_status");
+    await assert.rejects(pending, (error) => error instanceof HpkeError && error.code === "outer_status");
   } finally {
     Object.defineProperty(globalThis, "process", descriptor);
     hpkeFetch.close();
@@ -1294,16 +1329,18 @@ test("Fetch abort cancels a pending outer response body", { timeout: 5000 }, asy
     },
   });
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async () => {
+        transportReturned();
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": RESPONSE_MEDIA_TYPE },
+        });
+      },
+    }),
     psk: PSK,
     pskId: PSK_ID,
-    fetch: async () => {
-      transportReturned();
-      return new Response(body, {
-        status: 200,
-        headers: { "content-type": RESPONSE_MEDIA_TYPE },
-      });
-    },
   });
 
   try {
@@ -1324,32 +1361,34 @@ test("Fetch adapter bounds actual bytes instead of trusting declared length", as
   const keys = generateKeyPair(KEY_ID);
   const server = new Server(keys.privateKey, keys.publicKey);
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        const envelope = new Uint8Array(await request.arrayBuffer());
+        const opened = openWhole(server, envelope, PSK);
+        const large = opened.request.path === "/large";
+        return new Response(opened.protectResponse(large
+          ? { status: 200, body: new TextEncoder().encode("ab") }
+          : { status: 204 }), {
+          status: 200,
+          headers: {
+            "content-length": large ? "0" : "99999999",
+            "content-type": RESPONSE_MEDIA_TYPE,
+          },
+        });
+      },
+    }),
     psk: PSK,
     pskId: PSK_ID,
     limits: { maxBodyLength: 1 },
-    fetch: async (input, init) => {
-      const request = new Request(input, init);
-      const envelope = new Uint8Array(await request.arrayBuffer());
-      const opened = openWhole(server, envelope, PSK);
-      const large = opened.request.path === "/large";
-      return new Response(opened.protectResponse(large
-        ? { status: 200, body: new TextEncoder().encode("ab") }
-        : { status: 204 }), {
-        status: 200,
-        headers: {
-          "content-length": large ? "0" : "99999999",
-          "content-type": RESPONSE_MEDIA_TYPE,
-        },
-      });
-    },
   });
 
   const response = await hpkeFetch("https://api.example.test/health");
   assert.equal(response.status, 204);
   await assert.rejects(
     hpkeFetch("https://api.example.test/large"),
-    (error) => error instanceof ProtocolError && error.code === "limit_exceeded",
+    (error) => error instanceof HpkeError && error.code === "limit_exceeded",
   );
   hpkeFetch.close();
   server.close();
@@ -1364,25 +1403,27 @@ test("Fetch waits for outer EOF before returning a finite response", async () =>
   let releaseEof;
   const eofGate = new Promise((resolve) => { releaseEof = resolve; });
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
+        const envelope = opened.protectResponse({ status: 200, body: new TextEncoder().encode("complete") });
+        return new Response(new ReadableStream({
+          start(controller) { controller.enqueue(envelope); },
+          async pull(controller) {
+            reachedEofRead();
+            await eofGate;
+            controller.close();
+          },
+        }, { highWaterMark: 0 }), {
+          status: 200,
+          headers: { "content-type": RESPONSE_MEDIA_TYPE },
+        });
+      },
+    }),
     psk: PSK,
     pskId: PSK_ID,
-    fetch: async (input, init) => {
-      const request = new Request(input, init);
-      const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
-      const envelope = opened.protectResponse({ status: 200, body: new TextEncoder().encode("complete") });
-      return new Response(new ReadableStream({
-        start(controller) { controller.enqueue(envelope); },
-        async pull(controller) {
-          reachedEofRead();
-          await eofGate;
-          controller.close();
-        },
-      }, { highWaterMark: 0 }), {
-        status: 200,
-        headers: { "content-type": RESPONSE_MEDIA_TYPE },
-      });
-    },
   });
   let eofReleased = false;
   let settledBeforeEof = false;
@@ -1424,20 +1465,22 @@ test("Fetch adapter rejects malformed record bytes and cancels the body", async 
     },
   });
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async () =>
+        new Response(body, {
+          status: 200,
+          headers: { "content-type": RESPONSE_MEDIA_TYPE },
+        }),
+    }),
     psk: PSK,
     pskId: PSK_ID,
     limits: { maxBodyLength: 1 },
-    fetch: async () =>
-      new Response(body, {
-        status: 200,
-        headers: { "content-type": RESPONSE_MEDIA_TYPE },
-      }),
   });
 
   await assert.rejects(
     hpkeFetch("https://api.example.test/health"),
-    (error) => error instanceof ProtocolError && error.code === "malformed_envelope",
+    (error) => error instanceof HpkeError && error.code === "malformed_envelope",
   );
   assert.equal(canceled, true);
   hpkeFetch.close();
@@ -1449,34 +1492,36 @@ test("Fetch adapter coalesces tiny and empty response chunks before authenticati
   const server = new Server(keys.privateKey, keys.publicKey);
   const expected = new Uint8Array(2048).fill(7);
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (input, init) => {
+        const outer = new Request(input, init);
+        const envelope = new Uint8Array(await outer.arrayBuffer());
+        const opened = openWhole(server, envelope, PSK);
+        const protectedResponse = opened.protectResponse({ status: 200, body: expected });
+        let offset = 0;
+        let empty = true;
+        return new Response(
+          new ReadableStream({
+            pull(controller) {
+              if (offset === protectedResponse.byteLength) {
+                controller.close();
+              } else if (empty) {
+                controller.enqueue(new Uint8Array());
+                empty = false;
+              } else {
+                controller.enqueue(protectedResponse.subarray(offset, offset + 1));
+                offset += 1;
+                empty = true;
+              }
+            },
+          }),
+          { status: 200, headers: { "content-type": RESPONSE_MEDIA_TYPE } },
+        );
+      },
+    }),
     psk: PSK,
     pskId: PSK_ID,
-    fetch: async (input, init) => {
-      const outer = new Request(input, init);
-      const envelope = new Uint8Array(await outer.arrayBuffer());
-      const opened = openWhole(server, envelope, PSK);
-      const protectedResponse = opened.protectResponse({ status: 200, body: expected });
-      let offset = 0;
-      let empty = true;
-      return new Response(
-        new ReadableStream({
-          pull(controller) {
-            if (offset === protectedResponse.byteLength) {
-              controller.close();
-            } else if (empty) {
-              controller.enqueue(new Uint8Array());
-              empty = false;
-            } else {
-              controller.enqueue(protectedResponse.subarray(offset, offset + 1));
-              offset += 1;
-              empty = true;
-            }
-          },
-        }),
-        { status: 200, headers: { "content-type": RESPONSE_MEDIA_TYPE } },
-      );
-    },
   });
 
   const response = await hpkeFetch("https://api.example.test/tiny-chunks");
@@ -1495,20 +1540,22 @@ test("Fetch adapter maps response-stream failures to network errors", async () =
     },
   });
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async () =>
+        new Response(body, {
+          status: 200,
+          headers: { "content-type": RESPONSE_MEDIA_TYPE },
+        }),
+    }),
     psk: PSK,
     pskId: PSK_ID,
-    fetch: async () =>
-      new Response(body, {
-        status: 200,
-        headers: { "content-type": RESPONSE_MEDIA_TYPE },
-      }),
   });
 
   await assert.rejects(
     hpkeFetch("https://api.example.test/items"),
     (error) =>
-      error instanceof FetchTransportError &&
+      error instanceof HpkeError &&
       error.code === "network_error" &&
       error.cause instanceof TypeError,
   );
@@ -1519,16 +1566,135 @@ test("an endpoint needs a valid root list before any key GET", async () => {
   await initialize();
   const endpoint = "https://api.example.test/protected";
   const root = signedKey.root;
-  for (const options of [undefined, {}, { trustedRoots: [] }, { trustedRoots: root }, { trustedRoots: [undefined] }]) {
-    assert.throws(() => new DiscoveredEndpoint(endpoint, options), /trustedRoots must be a list/);
+  for (const options of [undefined, {}, { trustedRoots: [root], pinnedKey: signedKey.publicKey }]) {
+    assert.throws(() => new HpkeEndpoint(endpoint, options), /give one of trustedRoots and pinnedKey/);
   }
-  const source = new DiscoveredEndpoint(endpoint, {
+  for (const options of [{ trustedRoots: [] }, { trustedRoots: root }, { trustedRoots: [undefined] }]) {
+    assert.throws(() => new HpkeEndpoint(endpoint, options), /trustedRoots must be a list/);
+  }
+  const source = new HpkeEndpoint(endpoint, {
     trustedRoots: [root, signedKey.publicKey],
     fetch: async () => assert.fail("a wrong root list must not reach the network"),
   });
   await assert.rejects(source.getKey(new AbortController().signal),
-    (error) => error instanceof ProtocolError && error.code === "invalid_configuration");
+    (error) => error instanceof HpkeError && error.code === "invalid_configuration");
   source.close();
+});
+
+test("a pinned endpoint gives its key with no GET, and its lease does not end", async () => {
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  const endpoint = new HpkeEndpoint("https://api.example.test/protected", {
+    pinnedKey: keys.publicKey,
+    fetch: async () => assert.fail("a pinned key must not send a GET"),
+  });
+  const lease = await endpoint.getKey(new AbortController().signal);
+  assert.deepEqual(lease.serverKey.keyId, KEY_ID);
+  assert.equal(lease.valid(), true);
+  assert.throws(() => new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: "not a key" }),
+    (error) => error instanceof HpkeError && error.code === "invalid_configuration");
+  endpoint.close();
+  await assert.rejects(endpoint.getKey(new AbortController().signal),
+    (error) => error instanceof HpkeError && error.code === "state_consumed");
+});
+
+test("a closed endpoint stops the calls of its clients, for a pinned key too", async () => {
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  for (const options of [{ pinnedKey: keys.publicKey }, { trustedRoots: [signedKey.root] }]) {
+    const calls = [];
+    const endpoint = new HpkeEndpoint("https://api.example.test/protected", {
+      ...options,
+      fetch: async (_input, init) => {
+        calls.push(init?.method ?? "GET");
+        throw new Error("no outer call is expected");
+      },
+    });
+    const hpkeFetch = createHpkeFetch({ endpoint, psk: PSK, pskId: PSK_ID });
+    endpoint.close();
+    await assert.rejects(hpkeFetch("https://api.example.test/health"),
+      (error) => error instanceof HpkeError && error.code === "state_consumed");
+    assert.deepEqual(calls, []);
+    hpkeFetch.close();
+  }
+});
+
+test("a bad app field gives invalid_configuration for each key source, with no POST", async () => {
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  for (const options of [{ pinnedKey: keys.publicKey }, { trustedRoots: [signedKey.root] }]) {
+    const methods = [];
+    const endpoint = new HpkeEndpoint("https://api.example.test/protected", {
+      ...options,
+      fetch: async (input, init) => {
+        methods.push(new Request(input, init).method);
+        return new Response(signedKey.record, { status: 200, headers: { "content-type": "application/octet-stream" } });
+      },
+    });
+    const hpkeFetch = createHpkeFetch({ endpoint, psk: PSK, pskId: PSK_ID });
+    try {
+      await assert.rejects(hpkeFetch("https://api.example.test/a%2Fb"),
+        (error) => error instanceof HpkeError && error.code === "invalid_configuration");
+      assert.deepEqual(methods, options.pinnedKey === undefined ? ["GET"] : []);
+    } finally {
+      hpkeFetch.close();
+      endpoint.close();
+    }
+  }
+});
+
+test("closing Fetch aborts a POST that waits for the server", { timeout: 5000 }, async () => {
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  let posted;
+  const reached = new Promise((resolve) => { posted = resolve; });
+  let abortedWith;
+  const endpoint = new HpkeEndpoint("https://api.example.test/protected", {
+    pinnedKey: keys.publicKey,
+    fetch: (_input, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => { abortedWith = init.signal.reason; reject(init.signal.reason); });
+      posted();
+    }),
+  });
+  const hpkeFetch = createHpkeFetch({ endpoint, psk: PSK, pskId: PSK_ID });
+  try {
+    const call = hpkeFetch("https://api.example.test/items", { method: "POST", body: "small" });
+    await reached;
+    hpkeFetch.close();
+    await assert.rejects(call, (error) => error instanceof HpkeError && error.code === "state_consumed");
+    assert.equal(abortedWith?.code, "state_consumed");
+  } finally {
+    hpkeFetch.close();
+    endpoint.close();
+  }
+});
+
+test("a key GET that passes its time limit rejects with a TimeoutError", { timeout: 5000 }, async () => {
+  await initialize();
+  const endpoint = new HpkeEndpoint("https://api.example.test/protected", {
+    trustedRoots: [signedKey.root],
+    getTimeoutMs: 20,
+    fetch: (_input, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => reject(new TypeError("fetch failed")));
+    }),
+  });
+  try {
+    await assert.rejects(endpoint.getKey(new AbortController().signal),
+      (error) => error instanceof DOMException && error.name === "TimeoutError" && !(error instanceof HpkeError));
+  } finally {
+    endpoint.close();
+  }
+});
+
+test("a key GET time limit outside 1 to 2^31 - 1 ms is a RangeError", () => {
+  for (const getTimeoutMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648]) {
+    assert.throws(() => new HpkeEndpoint("https://api.example.test/protected", {
+      trustedRoots: [signedKey.root], getTimeoutMs, fetch: async () => new Response(),
+    }), RangeError, String(getTimeoutMs));
+  }
+  new HpkeEndpoint("https://api.example.test/protected", {
+    trustedRoots: [signedKey.root], getTimeoutMs: 2_147_483_647, fetch: async () => new Response(),
+  }).close();
 });
 
 test("a key stops at its end date inside its lease", async (context) => {
@@ -1537,7 +1703,7 @@ test("a key stops at its end date inside its lease", async (context) => {
   const start = (end - 10) * 1000;
   let now = start;
   context.mock.method(Date, "now", () => now);
-  const source = new DiscoveredEndpoint("https://api.example.test/protected", {
+  const source = new HpkeEndpoint("https://api.example.test/protected", {
     trustedRoots: [signedKey.root],
     fetch: async () => new Response(signedKey.record, { headers: { "content-type": "application/octet-stream" } }),
   });
@@ -1551,7 +1717,7 @@ test("a key stops at its end date inside its lease", async (context) => {
     assert.equal(lease.valid(), false);
     now = end * 1000;
     await assert.rejects(source.getKey(new AbortController().signal),
-      (error) => error instanceof FetchTransportError && error.code === "expired_key");
+      (error) => error instanceof HpkeError && error.code === "expired_key");
   } finally { source.close(); }
 });
 
@@ -1562,14 +1728,16 @@ test("Browser Fetch buffers a body of one part and of many parts to the same byt
   const body = new Uint8Array(randomBytes(100 * 1024));
   const received = [];
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (_input, init) => {
+        // A byte envelope, so the adapter sent the body in one POST and not as a stream.
+        const opened = openWhole(server, new Uint8Array(init.body), PSK);
+        received.push(opened.request.body);
+        return new Response(opened.protectResponse({ status: 204 }), { headers: { "content-type": RESPONSE_MEDIA_TYPE } });
+      },
+    }),
     psk: PSK, pskId: PSK_ID,
-    fetch: async (_input, init) => {
-      // A byte envelope, so the adapter sent the body in one POST and not as a stream.
-      const opened = openWhole(server, new Uint8Array(init.body), PSK);
-      received.push(opened.request.body);
-      return new Response(opened.protectResponse({ status: 204 }), { headers: { "content-type": RESPONSE_MEDIA_TYPE } });
-    },
   });
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, "process");
   try {
@@ -1611,17 +1779,19 @@ test("Fetch reads small and large records from one outer part", async () => {
   const blocks = [10, 10 * 1024, 100 * 1024, 10].map((size) => new TextEncoder().encode(`data:${"x".repeat(size)}\n\n`));
   const finite = new Uint8Array(randomBytes(200 * 1024));
   const hpkeFetch = createHpkeFetch({
-    endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (_input, init) => {
+        const opened = openWhole(server, new Uint8Array(init.body), PSK);
+        if (opened.request.path === "/finite") {
+          return new Response(opened.protectResponse({ status: 200, body: finite }), { headers: { "content-type": RESPONSE_MEDIA_TYPE } });
+        }
+        const writer = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
+        const wire = Buffer.concat([writer.start, ...blocks.map((block) => writer.sealSseBlock(block)), writer.finish()]);
+        return new Response(wire, { headers: { "content-type": RESPONSE_MEDIA_TYPE } });
+      },
+    }),
     psk: PSK, pskId: PSK_ID, limits: { maxBodyLength: 256 * 1024 },
-    fetch: async (_input, init) => {
-      const opened = openWhole(server, new Uint8Array(init.body), PSK);
-      if (opened.request.path === "/finite") {
-        return new Response(opened.protectResponse({ status: 200, body: finite }), { headers: { "content-type": RESPONSE_MEDIA_TYPE } });
-      }
-      const writer = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
-      const wire = Buffer.concat([writer.start, ...blocks.map((block) => writer.sealSseBlock(block)), writer.finish()]);
-      return new Response(wire, { headers: { "content-type": RESPONSE_MEDIA_TYPE } });
-    },
   });
   try {
     assert.deepEqual(new Uint8Array(await (await hpkeFetch("https://api.example.test/finite")).arrayBuffer()), finite);

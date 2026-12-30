@@ -91,37 +91,69 @@ export interface KeyPair {
 }
 
 /**
- * Stable protocol failure from the Rust engine or from this package.
+ * Each failure code of this package. The README lists them with their meaning.
  *
- * `code` is language-neutral. Use it for control flow. The message contains no
- * plaintext, credential, or parser offset. The code `native_error` means a fault
- * in the native module. Its message is internal text: do not send it to a peer.
+ * The first group comes from the Rust engine (`rust/hpke-http/src/error.rs`), the second from this package, and the
+ * third from the Fetch adapter.
  */
-export class ProtocolError extends Error {
+export type HpkeErrorCode =
+  | "invalid_configuration"
+  | "limit_exceeded"
+  | "malformed_envelope"
+  | "unsupported_version"
+  | "unsupported_suite"
+  | "unsupported_method"
+  | "unknown_recipient_key"
+  | "invalid_credential"
+  | "authentication_failed"
+  | "replay_rejected"
+  | "invalid_request_time"
+  | "replay_decision_mismatch"
+  | "clock_unavailable"
+  | "entropy_unavailable"
+  | "untrusted_key"
+  | "expired_key"
+  | "unsupported_key_record"
+  | "crypto_failure"
+  | "state_consumed"
+  | "initialization_failed"
+  | "native_error"
+  | "invalid_target"
+  | "request_too_large"
+  | "network_error"
+  | "outer_status"
+  | "outer_content_type"
+  | "outer_content_encoding"
+  | "inner_content_encoding"
+  | "invalid_inner_response"
+  | "discovery_network"
+  | "discovery_status"
+  | "discovery_response"
+  | "discovery_expired";
+
+/**
+ * The one error class of this package. Use `code` for control flow; the README lists the codes.
+ *
+ * The message contains no plaintext, credential, or parser offset. The message of `native_error` is internal text:
+ * do not send it to a peer.
+ */
+export class HpkeError extends Error {
   /** Stable language-neutral failure code. */
-  public readonly code: string;
+  public readonly code: HpkeErrorCode;
+  /** HTTP status of a refused key GET. Only `discovery_status` sets it. */
+  public readonly statusCode?: number;
 
-  public constructor(code: string, message: string) {
-    super(message);
-    this.name = "ProtocolError";
+  public constructor(code: HpkeErrorCode, message: string, options?: ErrorOptions & { readonly statusCode?: number }) {
+    super(message, options);
+    this.name = "HpkeError";
     this.code = code;
+    if (options?.statusCode !== undefined) { this.statusCode = options.statusCode; }
   }
 }
 
-/** The object was closed or already used, or `openResponse` received an SSE reply. */
-export class StateError extends ProtocolError {
-  public constructor() {
-    super("state_consumed", "continuation already consumed");
-    this.name = "StateError";
-  }
-}
-
-/** `initialize()` did not complete, or the native module does not match this package. */
-export class InitializationError extends Error {
-  public constructor(message: string) {
-    super(message);
-    this.name = "InitializationError";
-  }
+/** The object was closed or already used, or `openResponse` received an SSE reply. @internal */
+export function stateError(): HpkeError {
+  return new HpkeError("state_consumed", "continuation already consumed");
 }
 
 /** What the WASM module and the Node add-on both have. */
@@ -143,10 +175,10 @@ const serverLimits = new WeakMap<Server, number>();
 export function installNative(module: NativeModule): void {
   const [version, keyRecord, body, ...connectionFields] = module.facts().split(" ");
   if (version !== PACKAGE_VERSION) {
-    throw new InitializationError(`hpke-http ${PACKAGE_VERSION} has an engine of version ${String(version)}`);
+    throw new HpkeError("initialization_failed", `hpke-http ${PACKAGE_VERSION} has an engine of version ${String(version)}`);
   }
   if (nativeModule !== undefined && nativeModule !== module) {
-    throw new InitializationError("hpke-http was already initialized with another module");
+    throw new HpkeError("initialization_failed", "hpke-http was already initialized with another module");
   }
   nativeModule = module;
   engineFacts = { maxKeyRecordLength: Number(keyRecord), defaultMaxBodyLength: Number(body), connectionFields };
@@ -170,7 +202,7 @@ export function isInitialized(): boolean {
  * Python command `python -m hpke_http.keys sign`.
  *
  * @param keyId - Public ID with 1 to 255 bytes.
- * @throws {@link ProtocolError} with `invalid_configuration` for an invalid ID,
+ * @throws {@link HpkeError} with `invalid_configuration` for an invalid ID,
  * `entropy_unavailable` when secure entropy fails, or `crypto_failure` if the
  * crypto library fails.
  */
@@ -199,7 +231,7 @@ export function generateKeyPair(keyId: Uint8Array): KeyPair {
  *
  * @param privateKey - PEM text of the server private key file.
  * @param keyId - Public ID of this key, with 1 to 255 bytes.
- * @throws {@link ProtocolError} with `invalid_configuration` for an invalid file or ID.
+ * @throws {@link HpkeError} with `invalid_configuration` for an invalid file or ID.
  */
 export function publicKeyFromPrivate(privateKey: string, keyId: Uint8Array): string {
   return callNative(() =>
@@ -232,7 +264,7 @@ export class ServerKey {
    *
    * @param record - Raw bytes of the GET body, not the PEM file.
    * @param trustedRoots - Root public keys as PEM text, written in the client code.
-   * @throws {@link ProtocolError} with `untrusted_key` if no listed root signed
+   * @throws {@link HpkeError} with `untrusted_key` if no listed root signed
    * the record, `expired_key` from its end date, `unsupported_key_record` for
    * another version or key type, `malformed_envelope` for all other bytes, or
    * `invalid_configuration` for an invalid or empty root list. A value of the
@@ -254,7 +286,7 @@ export class ServerKey {
    * Trust one server public key file, with no signature and no end date.
    * Get the file through a channel that you trust.
    *
-   * @throws {@link ProtocolError} with `invalid_configuration` if the text is
+   * @throws {@link HpkeError} with `invalid_configuration` if the text is
    * not one valid server public key.
    */
   public static pinned(publicKey: string): ServerKey {
@@ -286,7 +318,7 @@ export class Client {
    * @param psk - Secret of at least 32 bytes with at least 32 bytes of entropy.
    * @param pskId - Non-empty public opaque identifier, at most 255 bytes and not equal to `psk`.
    * @param limits - Optional limits applied to every request and response.
-   * @throws {@link ProtocolError} with `invalid_configuration` for an invalid PSK,
+   * @throws {@link HpkeError} with `invalid_configuration` for an invalid PSK,
    * ID, or limit. A key, PSK, or ID of the wrong type throws `TypeError`.
    */
   public constructor(
@@ -321,7 +353,7 @@ export class Client {
   /**
    * Start one protected request. The body can arrive in any byte cuts.
    *
-   * @throws {@link ProtocolError} with `expired_key`, `unsupported_method`,
+   * @throws {@link HpkeError} with `expired_key`, `unsupported_method`,
    * `invalid_configuration` for an invalid field, or `limit_exceeded`.
    */
   public beginStream(head: RequestHead): StreamRequestSealer {
@@ -340,7 +372,7 @@ export class Client {
    *
    * Each call creates a fresh envelope. Retries must call `protect` again.
    *
-   * @throws {@link ProtocolError} with `expired_key`, `unsupported_method`,
+   * @throws {@link HpkeError} with `expired_key`, `unsupported_method`,
    * `invalid_configuration` for an invalid field, or `limit_exceeded`.
    */
   public protect(request: Request): ProtectedRequest {
@@ -389,7 +421,7 @@ export class ProtectedRequest {
 
   /**
    * Check a complete finite reply. Collect the HTTP body to its real EOF first.
-   * This uses the response right, also after an error. An SSE reply throws `StateError`.
+   * This uses the response right, also after an error. An SSE reply throws `HpkeError` with `state_consumed`.
    */
   public openResponse(envelope: Uint8Array): Response {
     const opener = this.intoOpener();
@@ -398,16 +430,16 @@ export class ProtectedRequest {
       while (offset < envelope.byteLength) {
         const { consumed, record } = opener.feed(envelope.subarray(offset, Math.min(offset + 64 * 1024, envelope.byteLength)));
         if (record?.kind === "start" && record.mode === "sse") {
-          throw new StateError();
+          throw stateError();
         }
         if (consumed === 0) {
-          throw new ProtocolError("malformed_envelope", "response reader made no progress");
+          throw new HpkeError("malformed_envelope", "response reader made no progress");
         }
         offset += consumed;
       }
       const response = opener.finishEof();
       if (response === undefined) {
-        throw new ProtocolError("malformed_envelope", "finite response body is missing");
+        throw new HpkeError("malformed_envelope", "finite response body is missing");
       }
       return response;
     } finally {
@@ -584,7 +616,7 @@ export class Server {
    * @param publicKey - Signed key record of this private key, or its public key file.
    * @param limits - Optional limits applied to every request and response.
    * @param acceptedKeys - Other pairs to accept: a private key, then its key record or public key file.
-   * @throws {@link ProtocolError} with `invalid_configuration` for an invalid file,
+   * @throws {@link HpkeError} with `invalid_configuration` for an invalid file,
    * files that do not belong together, the same key ID twice, or an invalid limit.
    * A key that is not text throws `TypeError`.
    */
@@ -630,7 +662,7 @@ export class Server {
   /**
    * Read one exact START before the host resolves its public PSK ID.
    *
-   * @throws {@link ProtocolError} with `malformed_envelope`, `unsupported_version`,
+   * @throws {@link HpkeError} with `malformed_envelope`, `unsupported_version`,
    * `unsupported_suite`, `unknown_recipient_key`, or `limit_exceeded`.
    */
   public preparseStream(first: Uint8Array): PreparsedStreamRequest {
@@ -669,7 +701,7 @@ export class PreparsedStreamRequest {
   /**
    * Authenticate START with the PSK resolved for `pskId`. An error also uses this stage.
    *
-   * @throws {@link ProtocolError} with `invalid_credential` for a PSK that is too
+   * @throws {@link HpkeError} with `invalid_credential` for a PSK that is too
    * short or equals its ID, `authentication_failed`, or `invalid_request_time`.
    */
   public authenticate(psk: Uint8Array): AuthenticatedStreamRequest {
@@ -714,7 +746,7 @@ export class AuthenticatedStreamRequest {
   /**
    * Apply the replay result before its deadline and release checked fields on success.
    *
-   * @throws {@link ProtocolError} with `replay_rejected` if `accepted` is false, or
+   * @throws {@link HpkeError} with `replay_rejected` if `accepted` is false, or
    * `invalid_request_time` from `retainUntilExclusive`.
    */
   public admit(options: { readonly accepted: boolean }): OpenedStreamRequest {
@@ -766,7 +798,7 @@ export class OpenedStreamRequest {
    * `input.subarray(consumed)` again until all bytes are used. The replay ID is
    * already used at this point.
    *
-   * @throws {@link ProtocolError} with `authentication_failed`, `malformed_envelope`,
+   * @throws {@link HpkeError} with `authentication_failed`, `malformed_envelope`,
    * or `limit_exceeded`.
    */
   public feed(input: Uint8Array): { readonly consumed: number; readonly record?: CheckedRequestRecord } {
@@ -786,7 +818,7 @@ export class OpenedStreamRequest {
    * is each byte after START, up to real outer EOF. The body must fit
    * `maxBodyLength`, because it stays in memory.
    *
-   * @throws {@link ProtocolError} with the codes of `feed` and `finishEof`, and
+   * @throws {@link HpkeError} with the codes of `feed` and `finishEof`, and
    * `invalid_configuration` after a call of `feed`: use one of the two.
    */
   public readToEnd(rest: Uint8Array): { readonly body: Uint8Array; readonly right: StreamResponseRight } {
@@ -808,7 +840,7 @@ export class OpenedStreamRequest {
    * Call after the transport reports real outer EOF. Check END and grant the
    * one-use response right. This method cannot observe transport EOF itself.
    *
-   * @throws {@link ProtocolError} with `malformed_envelope` without END.
+   * @throws {@link HpkeError} with `malformed_envelope` without END.
    */
   public finishEof(): StreamResponseRight {
     const native = requireHandle(this.#native);
@@ -932,13 +964,14 @@ const EMPTY_BYTES = new Uint8Array();
 
 function validateResponseStatus(status: number): void {
   if (!Number.isSafeInteger(status) || status < 200 || status > 599) {
-    throw new ProtocolError("invalid_configuration", "response status must be an integer from 200 through 599");
+    throw new HpkeError("invalid_configuration", "response status must be an integer from 200 through 599");
   }
 }
 
 function requireNative(): NativeModule {
   if (nativeModule === undefined) {
-    throw new InitializationError("hpke-http is not initialized; await initialize() from the browser or node entry point",
+    throw new HpkeError("initialization_failed",
+      "hpke-http is not initialized; await initialize() from the browser or node entry point",
     );
   }
   return nativeModule;
@@ -975,7 +1008,7 @@ export function normalizeLimits(limits: Limits): Limits {
     const minimum = name === "maxRequestBytes" ? 1 : 0;
     const maximum = MAXIMUM_LIMITS[name];
     if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
-      throw new ProtocolError(
+      throw new HpkeError(
         "invalid_configuration",
         `${name} must be an integer from ${String(minimum)} through ${String(maximum)}`,
       );
@@ -988,14 +1021,14 @@ export function normalizeLimits(limits: Limits): Limits {
 function currentUnixSeconds(): number {
   const seconds = Math.floor(Date.now() / 1000);
   if (!Number.isSafeInteger(seconds) || seconds < 0) {
-    throw new ProtocolError("clock_unavailable", "system clock cannot provide a Unix timestamp");
+    throw new HpkeError("clock_unavailable", "system clock cannot provide a Unix timestamp");
   }
   return seconds;
 }
 
 function requireHandle<T>(handle: T | undefined): T {
   if (handle === undefined) {
-    throw new StateError();
+    throw stateError();
   }
   return handle;
 }
@@ -1011,7 +1044,7 @@ export function maximumBodyLength(limits: Limits): number {
 
 function checkLength(length: number, maximum: number): void {
   if (length > maximum) {
-    throw new ProtocolError("limit_exceeded", "limit exceeded");
+    throw new HpkeError("limit_exceeded", "limit exceeded");
   }
 }
 
@@ -1030,9 +1063,9 @@ function mapNativeError(error: unknown): Error {
     : error instanceof Error && "code" in error && error.code === "GenericFailure" ? error.message : undefined;
   if (raw !== undefined) {
     const [, code = "native_error", message = raw] = /^([a-z_]+)\n([^]*)$/.exec(raw) ?? [];
-    return code === "state_consumed" ? new StateError() : new ProtocolError(code, message);
+    return new HpkeError(code as HpkeErrorCode, message);
   }
-  return error instanceof Error ? error : new ProtocolError("native_error", String(error));
+  return error instanceof Error ? error : new HpkeError("native_error", String(error));
 }
 
 /**

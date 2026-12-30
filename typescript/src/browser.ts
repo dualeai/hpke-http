@@ -1,4 +1,4 @@
-import { InitializationError, installNative } from "./index.js";
+import { HpkeError, installNative } from "./index.js";
 
 export * from "./api.js";
 
@@ -28,10 +28,11 @@ let initialization: Promise<void> | undefined;
 export function initialize(input?: BrowserWasmInput): Promise<void> {
   initialization ??= initializeOnce(input).catch((error: unknown) => {
     initialization = undefined;
-    if (error instanceof InitializationError) {
+    if (error instanceof HpkeError && error.code === "initialization_failed") {
       throw error;
     }
-    throw new InitializationError(
+    throw new HpkeError(
+      "initialization_failed",
       `could not initialize hpke-http browser WASM; check the JS glue, WASM asset URL, and CSP: ${String(error)}`,
     );
   });

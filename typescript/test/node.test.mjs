@@ -8,7 +8,8 @@ import { runInNewContext } from "node:vm";
 import {
   PACKAGE_VERSION,
   Client,
-  ProtocolError,
+  HpkeEndpoint,
+  HpkeError,
   Server,
   ServerKey,
   createHpkeFetch,
@@ -86,7 +87,7 @@ test("Node loader and complete hpke-http transaction", async () => {
   assert.equal(response.status, expectedResponse.status);
   assert.deepEqual(response.headers, expectedResponse.headers);
   assert.deepEqual(response.body, expectedResponse.body);
-  assert.throws(() => protectedRequest.openResponse(protectedResponse), { name: "StateError", code: "state_consumed" });
+  assert.throws(() => protectedRequest.openResponse(protectedResponse), { name: "HpkeError", code: "state_consumed" });
 
   client.close();
   server.close();
@@ -129,7 +130,7 @@ test("server accepts the old KID while it advertises a new key", async () => {
       assert.equal(opened.request.path, "/items");
       protectedRequest.openResponse(opened.protectResponse({ status: 200 }));
     }
-    assert.throws(() => new Server(newKeys.privateKey, newKeys.publicKey, {}, [[sameIdKeys.privateKey, sameIdKeys.publicKey]]), ProtocolError);
+    assert.throws(() => new Server(newKeys.privateKey, newKeys.publicKey, {}, [[sameIdKeys.privateKey, sameIdKeys.publicKey]]), HpkeError);
   } finally {
     oldClient.close();
     newClient.close();
@@ -326,14 +327,14 @@ test("binding size guards reject before copying and preserve one-shot consumptio
 
   assert.throws(
     () => client.protect({ method: "POST", authority: "api.example.test", path: "/", body: oversizedBody }),
-    (error) => error instanceof ProtocolError && error.code === "limit_exceeded",
+    (error) => error instanceof HpkeError && error.code === "limit_exceeded",
   );
 
   const protectedRequest = client.protect({ method: "POST", authority: "api.example.test", path: "/" });
   const opened = openWhole(server, protectedRequest.envelope, PSK);
   assert.throws(
     () => opened.protectResponse({ status: 200, body: oversizedBody }),
-    (error) => error instanceof ProtocolError && error.code === "limit_exceeded",
+    (error) => error instanceof HpkeError && error.code === "limit_exceeded",
   );
   assert.equal(opened.responseConsumed, true);
   const largeServer = new Server(keys.privateKey, keys.publicKey);
@@ -341,7 +342,7 @@ test("binding size guards reject before copying and preserve one-shot consumptio
   const validLargeResponse = largeOpened.protectResponse({ status: 200, body: oversizedBody });
   assert.throws(
     () => protectedRequest.openResponse(validLargeResponse),
-    (error) => error instanceof ProtocolError && error.code === "limit_exceeded",
+    (error) => error instanceof HpkeError && error.code === "limit_exceeded",
   );
   assert.equal(protectedRequest.consumed, true);
   client.close();
@@ -385,7 +386,7 @@ test("replay rejection stays a stable protocol error", async () => {
   const authenticated = preparseWhole(server, protectedRequest.envelope).preparsed.authenticate(PSK);
   assert.throws(
     () => authenticated.admit({ accepted: false }),
-    (error) => error instanceof ProtocolError && error.code === "replay_rejected",
+    (error) => error instanceof HpkeError && error.code === "replay_rejected",
   );
   protectedRequest.close();
   client.close();
@@ -406,7 +407,7 @@ test("closing a server revokes pending pre-authentication stages", async () => {
 
   server.close();
 
-  assert.throws(() => preparsed.authenticate(PSK), { name: "StateError", code: "state_consumed" });
+  assert.throws(() => preparsed.authenticate(PSK), { name: "HpkeError", code: "state_consumed" });
   preparsed.close();
   protectedRequest.close();
   client.close();
@@ -428,7 +429,7 @@ test("replay admission rechecks the authenticated deadline", async () => {
   try {
     assert.throws(
       () => authenticated.admit({ accepted: true }),
-      (error) => error instanceof ProtocolError && error.code === "invalid_request_time",
+      (error) => error instanceof HpkeError && error.code === "invalid_request_time",
     );
   } finally {
     Date.now = originalDateNow;
@@ -453,7 +454,7 @@ test("response statuses are validated before the native module converts them", a
   for (const status of [Number.NaN, Number.POSITIVE_INFINITY, 199, 600, 201.5, 65_736]) {
     assert.throws(
       () => opened.protectResponse({ status }),
-      (error) => error instanceof ProtocolError && error.code === "invalid_configuration",
+      (error) => error instanceof HpkeError && error.code === "invalid_configuration",
     );
   }
   const protectedResponse = opened.protectResponse({ status: 204 });
@@ -492,7 +493,7 @@ test("the public key file comes from the private key file and its ID", async () 
   // The core tests own the file and ID rules. Here: the frozen file, the error mapping and the facade guard.
   const { privateKey, publicKey, keyId } = signedKey;
   assert.equal(publicKeyFromPrivate(privateKey, keyId), publicKey);
-  assert.throws(() => publicKeyFromPrivate(publicKey, keyId), { name: "ProtocolError", code: "invalid_configuration" });
+  assert.throws(() => publicKeyFromPrivate(publicKey, keyId), { name: "HpkeError", code: "invalid_configuration" });
   // The add-on error for a value that is not text shows the key bytes, so the facade refuses it first.
   assert.throws(() => publicKeyFromPrivate(new TextEncoder().encode(privateKey), keyId), TypeError);
 });
@@ -500,7 +501,7 @@ test("the public key file comes from the private key file and its ID", async () 
 test("wrong keys have stable errors", async (context) => {
   await initialize();
   const { record, root, privateKey, publicKey } = signedKey;
-  const code = (expected) => (error) => error instanceof ProtocolError && error.code === expected;
+  const code = (expected) => (error) => error instanceof HpkeError && error.code === expected;
   const changed = Uint8Array.from(record);
   changed[changed.length - 1] ^= 1;
   assert.throws(() => ServerKey.fromRecord(changed, [root]), code("untrusted_key"));
@@ -539,7 +540,7 @@ test("text and number lists are never taken for secret bytes", async () => {
     assert.throws(() => new Client(serverKey, PSK, wrong), TypeError);
     assert.throws(() => generateKeyPair(wrong), TypeError);
     assert.throws(() => createHpkeFetch({
-      endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: wrong, pskId: PSK_ID,
+      endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey }), psk: wrong, pskId: PSK_ID,
     }), TypeError);
   }
   const server = new Server(keys.privateKey, keys.publicKey);
@@ -560,7 +561,7 @@ test("text and number lists are never taken for secret bytes", async () => {
 /** Run `initialize` in a new process, because it keeps its result. */
 async function initializeError(setup) {
   const script = `${setup}; const { initialize } = await import("./dist/node.js");
-    try { await initialize(); console.log("loaded"); } catch (error) { console.log(error.name, error.message); }`;
+    try { await initialize(); console.log("loaded"); } catch (error) { console.log(error.name, error.code, error.message); }`;
   const options = { cwd: new URL("..", import.meta.url), encoding: "utf8" };
   return (await execFileAsync(process.execPath, ["--input-type=module", "-e", script], options)).stdout;
 }
@@ -573,7 +574,7 @@ test("a missing Node add-on gives an initialization error", async () => {
     initializeError(`Object.defineProperty(process, "arch", { value: "${otherCpu}" })`),
   ]);
   assert.equal(loaded, "loaded\n");
-  assert.match(missing, /^InitializationError could not initialize the hpke-http Node add-on: .*Cannot find native binding/);
+  assert.match(missing, /^HpkeError initialization_failed could not initialize the hpke-http Node add-on: .*Cannot find native binding/);
 });
 
 test("native byte results are plain arrays that own their memory", async () => {
@@ -646,7 +647,7 @@ test("an engine panic has one stable code, whatever its text", async () => {
     ["limit_exceeded\nlimit exceeded", "limit_exceeded"],
   ]) {
     for (thrown of [text, Object.assign(new Error(text), { code: "GenericFailure" })]) {
-      assert.throws(() => facade.generateKeyPair(KEY_ID), { name: "ProtocolError", code });
+      assert.throws(() => facade.generateKeyPair(KEY_ID), { name: "HpkeError", code });
     }
   }
 });
