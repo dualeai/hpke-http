@@ -190,7 +190,7 @@ class StateError(ProtocolError):
     endpoint, and for an endpoint on another event loop.
     """
 
-    def __init__(self, message: str = "state already consumed or closed") -> None:
+    def __init__(self, message: str = "the object is closed or already used") -> None:
         super().__init__("state_consumed", message)
 
 
@@ -1037,7 +1037,7 @@ class OpenSocket(NamedTuple):
 
 
 _T = TypeVar("_T")
-_STATE_ERRORS = frozenset({"continuation already consumed", "object is in use by another call"})
+_STATE_ERRORS = frozenset({"the object is closed or already used", "object is in use by another call"})
 
 
 def _call(function: Callable[..., _T], *args: object) -> _T:

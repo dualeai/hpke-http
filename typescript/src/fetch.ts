@@ -9,6 +9,7 @@ export const RESPONSE_MEDIA_TYPE = "message/vnd.dualeai.hpke-http-res";
 
 const MAX_BUFFER_CHUNK = 64 * 1024;
 const KEY_MEDIA_TYPE = "application/octet-stream";
+const BODY_TOO_LARGE = "the body is over maxBodyLength, and this runtime cannot send it as a stream";
 
 const FETCH_HIDDEN_RESPONSE_HEADERS = new Set(["set-cookie", "set-cookie2"]);
 
@@ -176,7 +177,7 @@ export class HpkeEndpoint {
         if (this.closed) { throw stateError(); }
         const key = new KeyLease(serverKey, startedMonotonic, startedWall);
         if (!key.valid()) {
-          throw new HpkeError("discovery_response", "key GET consumed its lifetime");
+          throw new HpkeError("discovery_response", "the lease of the server key ended during the key GET");
         }
         this.key = key;
         return key;
@@ -267,7 +268,7 @@ export class ClientCore {
     this.#pskId = ownedBytes(configuration.pskId, "pskId");
     const [psk, pskId] = [this.#psk, this.#pskId];
     if (psk.byteLength < 32 || pskId.byteLength < 1 || pskId.byteLength > 255 || bytesEqual(psk, pskId)) {
-      throw new HpkeError("invalid_configuration", "invalid PSK or PSK identity");
+      throw new HpkeError("invalid_configuration", "invalid PSK or PSK ID");
     }
   }
 
@@ -275,7 +276,7 @@ export class ClientCore {
   public target(input: string | URL): URL {
     const target = parseHttpsUrl(input);
     if (target.origin !== this.#targetOrigin) {
-      throw new HpkeError("invalid_target", "logical target has the wrong HTTPS origin");
+      throw new HpkeError("invalid_target", "the app URL has the wrong HTTPS origin");
     }
     return target;
   }
@@ -303,7 +304,7 @@ export class ClientCore {
         client.close();
       }
     }
-    throw new HpkeError("discovery_expired", "key lifetime ended before the call started");
+    throw new HpkeError("discovery_expired", "the lease of the server key ended before the call started");
   }
 
   /** Abort each call and each socket, refuse new ones, and clear the PSK. */
@@ -409,7 +410,7 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
     } else {
       const { source, read } = inspected;
       try {
-        if (!supportsRequestStreaming()) { throw new HpkeError("request_too_large", "body exceeds the byte POST limit"); }
+        if (!supportsRequestStreaming()) { throw new HpkeError("request_too_large", BODY_TOO_LARGE); }
         const { started, lease } = await core.start((client) => client.begin(head), ({ writer, reader }) => {
           writer.close();
           reader.close();
@@ -488,18 +489,18 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
 
 function parseKeyEndpoint(input: string): URL {
   if (typeof input !== "string" || input.includes("?") || input.includes("#")) {
-    throw new HpkeError("invalid_target", "key endpoint must be one HTTPS URL without query or fragment");
+    throw new HpkeError("invalid_target", "the endpoint must be one HTTPS URL without query or fragment");
   }
   return parseHttpsUrl(input);
 }
 
 function parseTargetOrigin(input: string): string {
   if (typeof input !== "string" || input.includes("?") || input.includes("#")) {
-    throw new HpkeError("invalid_target", "logical origin must be one HTTPS origin");
+    throw new HpkeError("invalid_target", "targetOrigin must be one HTTPS origin");
   }
   const url = parseHttpsUrl(input);
   if (url.pathname !== "/") {
-    throw new HpkeError("invalid_target", "logical origin must have no path");
+    throw new HpkeError("invalid_target", "targetOrigin must have no path");
   }
   return url.origin;
 }
@@ -528,13 +529,13 @@ async function fetchKey(
   }
   if (response.status !== 200) {
     refuse(response.body, new HpkeError(
-      "discovery_status", "key endpoint returned an invalid status", { statusCode: response.status },
+      "discovery_status", `the key GET returned status ${String(response.status)}, not 200`, { statusCode: response.status },
     ));
   }
   const type = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
   const coding = response.headers.get("content-encoding");
   if (type !== KEY_MEDIA_TYPE || (coding !== null && coding.trim().toLowerCase() !== "identity")) {
-    refuse(response.body, new HpkeError("discovery_response", "key endpoint returned invalid key bytes"));
+    refuse(response.body, new HpkeError("discovery_response", `the key GET must return ${KEY_MEDIA_TYPE} without a Content-Encoding`));
   }
   const maximum = requireFacts().maxKeyRecordLength;
   let record: InspectedBody;
@@ -551,7 +552,7 @@ async function fetchKey(
     return ServerKey.fromRecord(record.body, trustedRoots);
   } catch (error: unknown) {
     if (error instanceof HpkeError && error.code === "malformed_envelope") {
-      throw new HpkeError("discovery_response", "key endpoint returned an invalid key record");
+      throw new HpkeError("discovery_response", "the key GET returned an invalid key record");
     }
     throw error;
   }
@@ -622,7 +623,7 @@ function makeStreamEnvelope(
       try {
         if (!firstSent) {
           if (!lease.valid()) {
-            throw new HpkeError("discovery_expired", "key lifetime ended before protected POST");
+            throw new HpkeError("discovery_expired", "the lease of the server key ended before the POST");
           }
           firstSent = true;
           controller.enqueue(first);
@@ -783,7 +784,7 @@ function validateOuterResponse(response: globalThis.Response): void {
   }
   const contentEncoding = response.headers.get("content-encoding");
   if (contentEncoding !== null && contentEncoding.trim().toLowerCase() !== "identity") {
-    refuse(response.body, new HpkeError("outer_content_encoding", "protected envelope must not use content encoding"));
+    refuse(response.body, new HpkeError("outer_content_encoding", "the outer reply has a Content-Encoding: disable HTTP compression in the proxy"));
   }
 }
 
@@ -851,7 +852,7 @@ export function responseToWeb(method: Method, { status, headers, body }: Respons
 export function copyEndToEndHeaders(headers: Headers): readonly Header[] {
   const coding = headers.get("content-encoding");
   if (coding !== null && coding.split(",").some((name) => name.trim().toLowerCase() !== "identity")) {
-    throw new HpkeError("inner_content_encoding", "logical request supports only identity content coding");
+    throw new HpkeError("inner_content_encoding", "the app request supports only the identity content coding");
   }
   // The engine writes content-encoding itself.
   const excluded = new Set(["accept-encoding", "content-encoding", "content-length", ...requireFacts().connectionFields]);
@@ -883,7 +884,7 @@ function headersToWeb(fields: readonly Header[]): Headers {
   } catch (error: unknown) {
     throw new HpkeError(
       "invalid_inner_response",
-      "authenticated response contains a field that Fetch cannot represent",
+      "the reply has a field that Fetch cannot hold",
       { cause: error },
     );
   }

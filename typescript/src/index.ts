@@ -206,7 +206,7 @@ export class RefusalError extends HpkeError {
 
 /** The object was closed or already used. @internal */
 export function stateError(): HpkeError {
-  return new HpkeError("state_consumed", "continuation already consumed");
+  return new HpkeError("state_consumed", "the object is closed or already used");
 }
 
 /** What the WASM module and the Node add-on both have. */

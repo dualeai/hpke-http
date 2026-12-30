@@ -578,7 +578,7 @@ class HPKEStreamResponse(CheckedReply):
 async def _read_finite(opening: Coroutine[Any, Any, HPKEStreamResponse]) -> HPKEResponse:
     async with aclosing(await opening) as stream:
         if stream.mode == "sse":
-            raise StateError("use stream() for an SSE response")
+            raise StateError("use stream() for an SSE reply")
         return HPKEResponse(
             status=stream.status,
             headers=stream.headers.items(),

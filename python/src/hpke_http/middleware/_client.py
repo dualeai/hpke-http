@@ -65,9 +65,11 @@ class OuterReply:
 def reject_options(options: dict[str, Any], forbidden: set[str]) -> None:
     """Refuse outer HTTP options that add credentials or request state, and the proxy state of the environment."""
     if found := forbidden.intersection(options):
-        raise ValueError(f"outer transport cannot use request defaults or credentials: {', '.join(sorted(found))}")
+        raise ValueError(
+            f"HPKEEndpoint refuses these options, because they can change the outer request: {', '.join(sorted(found))}"
+        )
     if options.pop("trust_env", False) is not False:
-        raise ValueError("outer transport cannot use ambient proxy or netrc state: trust_env")
+        raise ValueError("HPKEEndpoint refuses trust_env, because the environment can add a proxy or credentials")
 
 
 class EndpointCore(ABC):
@@ -205,7 +207,7 @@ class ClientCore(Generic[_EndpointT, _UrlT, _ReplyT]):
         """Check one app request before its body is built, before a key GET, and before a read of its body."""
         self._check_open()
         if not same_origin(url, self._target_origin):
-            raise TransportError("invalid_target", "logical target has the wrong HTTPS origin")
+            raise TransportError("invalid_target", "the app URL has the wrong HTTPS origin")
         try:
             return Method(method.upper())
         except ValueError as error:

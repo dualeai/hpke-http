@@ -33,7 +33,7 @@ export function initialize(input?: BrowserWasmInput): Promise<void> {
     }
     throw new HpkeError(
       "initialization_failed",
-      `could not initialize hpke-http browser WASM; check the JS glue, WASM asset URL, and CSP: ${String(error)}`,
+      `could not load the WebAssembly module of hpke-http; check its JavaScript module, the WASM asset URL, and the CSP: ${String(error)}`,
     );
   });
   return initialization;

@@ -107,7 +107,9 @@ def validate_outer_response(
     if len(content_types) != 1 or media_type(content_types[0]) != RESPONSE_MEDIA_TYPE:
         raise TransportError("outer_content_type", f"protected endpoint must return {RESPONSE_MEDIA_TYPE}")
     if len(content_encodings) > 1 or (content_encodings and content_encodings[0].lower() != "identity"):
-        raise TransportError("outer_content_encoding", "protected envelope must not use content encoding")
+        raise TransportError(
+            "outer_content_encoding", "the outer reply has a Content-Encoding: disable HTTP compression in the proxy"
+        )
 
 
 __all__ = [

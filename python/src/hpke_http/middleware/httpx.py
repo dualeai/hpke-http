@@ -209,7 +209,7 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
         """
         async with aclosing(await self._open_stream(method, url, request_options, live=False)) as stream:
             if stream.mode == "sse":
-                raise StateError("use stream() for an SSE response")
+                raise StateError("use stream() for an SSE reply")
             return httpx.Response(
                 status_code=stream.status_code,
                 headers=stream.headers,

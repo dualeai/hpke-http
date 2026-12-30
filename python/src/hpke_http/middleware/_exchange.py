@@ -44,7 +44,7 @@ async def write_request(
     try:
         check_open()
         if not lease.valid():
-            raise TransportError("discovery_expired", "key lifetime ended before protected POST")
+            raise TransportError("discovery_expired", "the lease of the server key ended before the POST")
         yield first
         turn = Turn()
         async with aclosing(chunks):
@@ -100,7 +100,7 @@ class CheckedStream:
     async def _next_part(self) -> ResponsePart | None:
         while True:
             if self._closed:
-                raise StateError("response stream is closed")
+                raise StateError("the reply is closed")
             for part in self._parts:
                 return part
             if self._ended:
@@ -112,29 +112,29 @@ class CheckedStream:
                 self._ended = True
             except Exception as error:
                 if self._closed:
-                    raise StateError("response stream is closed") from error
+                    raise StateError("the reply is closed") from error
                 raise TransportError("network_error", "protected HTTP response failed") from error
             else:
                 self._parts = self._reader.feed(bytes(chunk))
 
     def _claim(self) -> None:
         if self._claimed:
-            raise StateError("response body already has a reader")
+            raise StateError("the body of the reply already has a reader")
         self._claimed = True
 
     async def read(self) -> bytes:
         """Return the body of a finite reply."""
         if not isinstance(self.reply, Response):
-            raise StateError("read() requires a finite response")
+            raise StateError("read() needs a finite reply: use iter_sse()")
         if self._closed:
-            raise StateError("response stream is closed")
+            raise StateError("the reply is closed")
         self._claim()
         return self.reply.body
 
     async def iter_sse(self) -> AsyncIterator[bytes]:
         """Yield one whole checked event at a time."""
         if isinstance(self.reply, Response):
-            raise StateError("iter_sse() requires an SSE response")
+            raise StateError("iter_sse() needs an SSE reply: use read()")
         self._claim()
         splitter = SseSplitter(self._max_event_len)
         while (part := await self._next_part()) is not None:

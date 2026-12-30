@@ -50,7 +50,7 @@ impl From<SocketFault> for Fault {
 }
 
 pub(crate) fn consumed_error() -> Fault {
-    Fault::new("state_consumed", "continuation already consumed")
+    Fault::new("state_consumed", "the object is closed or already used")
 }
 
 /// Values of the engine for the TypeScript code, with one space between them: version, largest key

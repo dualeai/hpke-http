@@ -841,7 +841,7 @@ fn native_error(error: Error) -> PyErr {
 }
 
 fn continuation_consumed() -> PyErr {
-    PyRuntimeError::new_err("continuation already consumed")
+    PyRuntimeError::new_err("the object is closed or already used")
 }
 
 #[pymodule]

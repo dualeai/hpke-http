@@ -104,7 +104,7 @@ class SharedKey:
                 raise TimeoutError("key GET timed out") from error
             key = KeyLease(server_key, started_monotonic, started_wall)
             if not key.valid():
-                raise TransportError("discovery_response", "key GET consumed its lifetime")
+                raise TransportError("discovery_response", "the lease of the server key ended during the key GET")
             self._key = key
             return key
         finally:

@@ -181,7 +181,7 @@ def test_one_whole_exchange() -> None:
         lambda: body.read_to_end(b""),
         lambda: right.protect(200),
     ):
-        with pytest.raises(StateError, match="continuation already consumed"):
+        with pytest.raises(StateError, match="the object is closed or already used"):
             again()
     with pytest.raises(ProtocolError, match="malformed envelope"):
         list(reader.feed(b"x"))

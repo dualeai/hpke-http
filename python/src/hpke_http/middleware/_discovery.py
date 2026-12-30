@@ -40,11 +40,14 @@ def validate_client_configuration(psk: bytes, psk_id: bytes, limits: Limits) -> 
 def validate_key_response(status: int, content_types: Sequence[str], content_encodings: Sequence[str]) -> None:
     """Check one key GET response before reading its raw body."""
     if status != _KEY_OK_STATUS:
-        raise TransportError("discovery_status", "key endpoint returned an invalid status", status_code=status)
+        raise TransportError("discovery_status", f"the key GET returned status {status}, not 200", status_code=status)
     if len(content_types) != 1 or media_type(content_types[0]) != KEY_MEDIA_TYPE:
-        raise TransportError("discovery_response", "key endpoint returned an invalid content type")
+        raise TransportError("discovery_response", f"the key GET must return {KEY_MEDIA_TYPE}")
     if len(content_encodings) > 1 or (content_encodings and content_encodings[0].lower() != "identity"):
-        raise TransportError("discovery_response", "key endpoint returned encoded key bytes")
+        raise TransportError(
+            "discovery_response",
+            "the reply of the key GET has a Content-Encoding: disable HTTP compression in the proxy",
+        )
 
 
 def validate_trusted_roots(trusted_roots: Sequence[str]) -> tuple[str, ...]:
@@ -67,7 +70,7 @@ async def read_key_record(chunks: AsyncIterable[bytes], trusted_roots: tuple[str
         return ServerKey.from_record(bytes(record), trusted_roots)
     except ProtocolError as error:
         if error.code == "malformed_envelope":
-            raise TransportError("discovery_response", "key endpoint returned an invalid key record") from error
+            raise TransportError("discovery_response", "the key GET returned an invalid key record") from error
         raise TransportError(error.code, str(error)) from error
 
 
@@ -91,7 +94,7 @@ async def start(
             client.close()
         if not last_try:
             client, lease = await renew()
-    raise TransportError("discovery_expired", "key lifetime ended before the first protected byte")
+    raise TransportError("discovery_expired", "the lease of the server key ended before the call started")
 
 
 def https_origin(value: str, *, endpoint: bool = False) -> tuple[str, int]:
@@ -111,7 +114,11 @@ def https_origin(value: str, *, endpoint: bool = False) -> tuple[str, int]:
         except ValueError:
             return idna.encode(host).decode("ascii"), port
     except (UnicodeError, ValueError) as error:
-        raise TransportError("invalid_target", "an absolute HTTPS URL without credentials is required") from error
+        raise TransportError(
+            "invalid_target",
+            "an absolute HTTPS URL without credentials, query, or fragment is required; "
+            "a target_origin must also have no path",
+        ) from error
 
 
 def validate_endpoint(value: str) -> str:
