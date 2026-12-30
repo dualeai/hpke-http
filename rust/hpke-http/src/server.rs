@@ -406,7 +406,11 @@ fn date_refusal(right: ResponseRight, now: u64) -> Refusal {
                 (b"content-type", b"application/problem+json"),
             ];
             let error = Error::InvalidRequestTime;
-            Refusal::with_content(right, 400, error, &fields, DATE_PROBLEM)
+            let content = match right.0.method {
+                Method::Head => &[][..],
+                _ => DATE_PROBLEM,
+            };
+            Refusal::with_content(right, 400, error, &fields, content)
         }
         Err(error) => Refusal::protected(right, 503, error),
     }

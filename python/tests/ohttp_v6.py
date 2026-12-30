@@ -696,9 +696,9 @@ def _refused(status: int, *fields: tuple[str, str], content: bytes = b"") -> dic
     return {"result": "encapsulated", "status": status, "reply": reply}
 
 
-def _bad_date(now: int = NOW) -> dict[str, Any]:
+def _bad_date(now: int = NOW, content: bytes = DATE_PROBLEM) -> dict[str, Any]:
     problem = ("content-type", "application/problem+json")
-    return _refused(400, ("date", http_date(now)), problem, content=DATE_PROBLEM) | {"now": now}
+    return _refused(400, ("date", http_date(now)), problem, content=content) | {"now": now}
 
 
 def _admitted(
@@ -892,6 +892,11 @@ def _make_requests(key: HybridKey, date: str) -> list[dict[str, object]]:
         ("date too old", too_old, _bad_date()),
         ("date too old, sent again", too_old, _bad_date()),
         ("date too new", sealed(dated(too_new)), _bad_date()),
+        (
+            "HEAD and an old date",
+            sealed(encode_request("HEAD", AUTHORITY, "/v6/items", [("date", old)], b"")),
+            _bad_date(content=b""),
+        ),
         (
             "other authority and an old date",
             sealed(encode_request("GET", "other.example.test", "/", [("date", old)], b"")),
