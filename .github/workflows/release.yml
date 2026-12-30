@@ -245,8 +245,6 @@ jobs:
           draft: true
           body: |
             Coordinated Rust, Python, and TypeScript release from `${{ github.sha }}`.
-
-            This release becomes public after the three registry publish jobs pass.
           fail_on_unmatched_files: true
           files: |
             release/rust/*
