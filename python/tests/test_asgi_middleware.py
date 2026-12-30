@@ -33,6 +33,7 @@ from hpke_http import (
     ServerKey,
     SseSplitter,
 )
+from hpke_http.middleware import _native_async
 from hpke_http.middleware import fastapi as fastapi_middleware
 from hpke_http.middleware.fastapi import HPKEMiddleware, PSKResolver, ReplayAdmitter
 from hpke_http.testing import make_local_keys
@@ -543,8 +544,11 @@ async def test_a_small_call_needs_one_worker_job() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_before_the_seal_of_an_event_keeps_the_reply() -> None:
-    # The cancel comes before the seal of the event starts, so no chunk is lost and the reply goes on.
+async def test_a_cancel_before_the_seal_of_an_event_keeps_the_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The cancel comes before the seal of the event starts, so no chunk is lost and the reply goes on. With this turn,
+    # each send lets the other tasks run first.
+    monkeypatch.setattr(_native_async, "_TURN_LEN", 0)
+
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
         await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
         task = asyncio.ensure_future(send({"type": "http.response.body", "body": b"data: two\n\n", "more_body": True}))
@@ -588,10 +592,11 @@ async def test_a_cancel_in_the_host_send_of_the_last_part_sends_no_second_last_p
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_between_two_events_of_one_message_breaks_the_reply() -> None:
+async def test_a_cancel_between_two_events_of_one_message_breaks_the_reply(monkeypatch: pytest.MonkeyPatch) -> None:
     # One send holds more events than one turn seals. The cancel comes after the first events reached the host and
     # before the next seal. The rest of the message is lost, so the reply must break: the client must not get a valid
     # end.
+    monkeypatch.setattr(_native_async, "_TURN_LEN", 0)
     log: list[str] = []
     outer: list[Message] = []
     deadline: list[asyncio.Timeout] = []

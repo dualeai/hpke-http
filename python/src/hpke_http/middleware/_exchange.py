@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import aclosing
 from dataclasses import dataclass
 from typing import cast
 
-from hpke_http.middleware._native_async import INLINE_LEN, run_native
+from hpke_http.middleware._native_async import INLINE_LEN, Turn, run_native
 from hpke_http.middleware._shared_key import KeyLease
 from hpke_http.protocol import (
     RequestWriter,
@@ -47,6 +46,7 @@ async def write_request(
         if not lease.valid():
             raise TransportError("discovery_expired", "key lifetime ended before protected POST")
         yield first
+        turn = Turn()
         async with aclosing(chunks):
             async for chunk in chunks:
                 check_open()
@@ -54,8 +54,7 @@ async def write_request(
                 for offset in range(0, len(data), _PUSH_LEN):
                     part = data[offset : offset + _PUSH_LEN]
                     if len(part) <= INLINE_LEN:
-                        # Let other tasks run between parts, as the wait for a worker thread does.
-                        await asyncio.sleep(0)
+                        await turn.used(len(part))
                         yield writer.push(part)
                     else:
                         yield await run_native(writer.push, part)

@@ -8,7 +8,7 @@ from contextlib import suppress
 from typing import Protocol
 
 from hpke_http import _native
-from hpke_http.middleware._native_async import cancel_and_wait
+from hpke_http.middleware._native_async import Turn, cancel_and_wait
 from hpke_http.protocol import (
     SocketClose,
     SocketFaultError,
@@ -21,10 +21,8 @@ from hpke_http.protocol import (
 
 # About this many bytes wait in each direction. One message always fits.
 _QUEUE_LEN = 1024 * 1024
-# What a message costs in a queue and in a turn, next to its bytes.
+# What a message costs in a queue, next to its bytes.
 _MESSAGE_COST = 1024
-# A task that never has to wait lets the other tasks run after this many bytes.
-_TURN_LEN = 256 * 1024
 
 # Close codes of RFC 6455, section 7.4.1. The last two are never sent.
 GOING_AWAY = 1001
@@ -98,19 +96,6 @@ class _Queue:
         """Take no more. The messages in the queue stay."""
         self._refuses = True
         self._room.set()
-
-
-class _Turn:
-    """Lets the other tasks run from time to time. A receive or a send can end without a wait, again and again."""
-
-    def __init__(self) -> None:
-        self._left = _TURN_LEN
-
-    async def used(self, size: int) -> None:
-        self._left -= size + _MESSAGE_COST
-        if self._left <= 0:
-            self._left = _TURN_LEN
-            await asyncio.sleep(0)
 
 
 class SocketCore:
@@ -249,7 +234,7 @@ class SocketCore:
             raise fault
 
     async def _read(self) -> None:
-        loop, turn = asyncio.get_running_loop(), _Turn()
+        loop, turn = asyncio.get_running_loop(), Turn()
         while True:
             message = await self._outer.receive()
             if message is None:
@@ -284,7 +269,7 @@ class SocketCore:
 
     async def _write(self) -> None:
         """Send until the Close is out."""
-        turn = _Turn()
+        turn = Turn()
         if self._first is not None:
             await self._outer.send(self._first)
         while True:

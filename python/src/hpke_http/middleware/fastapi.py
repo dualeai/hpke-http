@@ -18,7 +18,7 @@ from hpke_http.middleware._discovery import (
     KEY_MEDIA_TYPE,
     https_origin,
 )
-from hpke_http.middleware._native_async import INLINE_LEN, cancel_and_wait, run_native
+from hpke_http.middleware._native_async import INLINE_LEN, Turn, cancel_and_wait, run_native
 from hpke_http.middleware._socket import OUTER_FAILED, OUTER_OK, OUTER_TIMEOUT
 from hpke_http.protocol import (
     DEFAULT_LIMITS,
@@ -470,6 +470,7 @@ class _ResponseSink:
         self._sse: tuple[SseSplitter, ResponseWriter] | None = None
         # Bytes that the splitter holds for the next event.
         self._sse_held = 0
+        self._turn = Turn()
         self._lock = asyncio.Lock()
         self._closed = False
         self._broken = False
@@ -544,9 +545,9 @@ class _ResponseSink:
             # Nothing of this message went to the host yet, and the next seal has not started. After the first event, a
             # cancel would lose the rest of the message, or join its held part to the next message.
             self._resumable = offset == 0
-            if self._sse_held + len(chunk) - offset <= INLINE_LEN:
-                # Let other tasks run between the turns, as the wait for a worker thread does.
-                await asyncio.sleep(0)
+            left = len(chunk) - offset
+            if self._sse_held + left <= INLINE_LEN:
+                await self._turn.used(left)
                 offset, sealed = self._seal_events(splitter, writer, chunk, offset, INLINE_LEN)
             else:
                 # A job that has not started when a cancel comes never runs, so the reply can go on.

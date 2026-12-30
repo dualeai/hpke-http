@@ -33,7 +33,7 @@ from hpke_http import (
     StateError,
     _native,
 )
-from hpke_http.middleware import _socket
+from hpke_http.middleware import _native_async
 from hpke_http.middleware._socket import SocketCore, SocketEndedError
 from hpke_http.testing import make_local_keys
 
@@ -543,7 +543,7 @@ async def test_a_fault_of_the_library_is_not_silent(monkeypatch: pytest.MonkeyPa
 
 
 async def test_small_messages_let_other_tasks_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_socket, "_TURN_LEN", 10_000)
+    monkeypatch.setattr(_native_async, "_TURN_LEN", 10_000)
     turns = 0
 
     async def count() -> None:

@@ -14,9 +14,13 @@ _T = TypeVar("_T")
 # Mac: 11 us to seal a reply of 16 KiB, and 36 us for an empty job in a worker thread.
 # NOTE: Native work that does not use run_native does not suspend the task, so a cancel takes effect at the next await
 # that suspends, not at a thread hop. asyncio raises CancelledError only where a task waits. Results, errors, and order
-# stay the same. A loop of such work needs an await that suspends, such as asyncio.sleep(0), to let a cancel in.
+# stay the same. A loop of such work needs an await that suspends to let a cancel in: use Turn.
 # Source: https://docs.python.org/3/library/asyncio-task.html#task-cancellation
 INLINE_LEN = 16 * 1024
+# A task that never has to wait lets the other tasks run after this many bytes.
+_TURN_LEN = 256 * 1024
+# What one step costs in a turn, next to its bytes.
+_STEP_COST = 1024
 
 
 async def run_native(operation: Callable[..., _T], *args: object, **kwargs: object) -> _T:
@@ -53,6 +57,20 @@ async def run_native(operation: Callable[..., _T], *args: object, **kwargs: obje
     if not future.cancelled() and future.exception() is None:
         discard(future.result())
     raise cancel
+
+
+class Turn:
+    """Lets the other tasks run from time to time. A loop of small steps can go on without a wait, again and again."""
+
+    def __init__(self) -> None:
+        self._left = _TURN_LEN
+
+    async def used(self, size: int) -> None:
+        """Count one step of ``size`` bytes. The task waits for one loop turn when the turn is used up."""
+        self._left -= size + _STEP_COST
+        if self._left <= 0:
+            self._left = _TURN_LEN
+            await asyncio.sleep(0)
 
 
 async def cancel_and_wait(*tasks: asyncio.Future[Any]) -> asyncio.CancelledError | None:
