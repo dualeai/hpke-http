@@ -15,13 +15,12 @@ import uvicorn
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from hpke_http import TransportError
-from hpke_http.middleware import PinnedKey
-from hpke_http.middleware.aiohttp import DiscoveredEndpoint as AiohttpDiscoveredEndpoint
 from hpke_http.middleware.aiohttp import HPKEClientSession
+from hpke_http.middleware.aiohttp import HPKEEndpoint as AiohttpEndpoint
 from hpke_http.middleware.aiohttp import HPKEStreamResponse as AiohttpStreamResponse
 from hpke_http.middleware.fastapi import HPKEMiddleware
-from hpke_http.middleware.httpx import DiscoveredEndpoint as HttpxDiscoveredEndpoint
 from hpke_http.middleware.httpx import HPKEAsyncClient
+from hpke_http.middleware.httpx import HPKEEndpoint as HttpxEndpoint
 from hpke_http.middleware.httpx import HPKEStreamResponse as HttpxStreamResponse
 from hpke_http.testing import LocalKeys, make_local_keys
 
@@ -100,21 +99,19 @@ async def test_both_clients_discover_over_https_and_reject_untrusted_tls(tmp_pat
 
     keys = make_local_keys(KEY_ID)
     async with live_host(_middleware(app, keys), tmp_path) as (endpoint, client_tls):
-        async with HttpxDiscoveredEndpoint(endpoint, trusted_roots=[keys.root_public_key], verify=client_tls) as source:
+        async with HttpxEndpoint(endpoint, trusted_roots=[keys.root_public_key], verify=client_tls) as source:
             async with HPKEAsyncClient(source, PSK, PSK_ID, target_origin="https://api.example.test") as client:
                 assert (await client.get("https://api.example.test/items")).content == b"discovered"
         connector = aiohttp.TCPConnector(ssl=client_tls)
-        async with AiohttpDiscoveredEndpoint(
-            endpoint, trusted_roots=[keys.root_public_key], connector=connector
-        ) as source:
+        async with AiohttpEndpoint(endpoint, trusted_roots=[keys.root_public_key], connector=connector) as source:
             async with HPKEClientSession(source, PSK, PSK_ID, target_origin="https://api.example.test") as client:
                 assert await (await client.get("https://api.example.test/items")).read() == b"discovered"
-        async with HttpxDiscoveredEndpoint(endpoint, trusted_roots=[keys.root_public_key]) as source:
+        async with HttpxEndpoint(endpoint, trusted_roots=[keys.root_public_key]) as source:
             async with HPKEAsyncClient(source, PSK, PSK_ID, target_origin="https://api.example.test") as client:
                 with pytest.raises(TransportError) as captured:
                     await client.get("https://api.example.test/items")
                 assert captured.value.code == "discovery_network"
-        async with AiohttpDiscoveredEndpoint(endpoint, trusted_roots=[keys.root_public_key]) as source:
+        async with AiohttpEndpoint(endpoint, trusted_roots=[keys.root_public_key]) as source:
             async with HPKEClientSession(source, PSK, PSK_ID, target_origin="https://api.example.test") as client:
                 with pytest.raises(TransportError) as captured:
                     await client.get("https://api.example.test/items")
@@ -127,17 +124,22 @@ async def _live_client(
 ) -> AsyncGenerator[HPKEAsyncClient | HPKEClientSession, None]:
     """Serve one app over TLS and give a client of one library for it."""
     keys = make_local_keys(KEY_ID)
-    pin = PinnedKey(keys.server_public_key)
+    pin = keys.server_public_key
     origin = "https://api.example.test"
     async with live_host(_middleware(app, keys), path) as (endpoint, tls):
-        async with (
-            HPKEAsyncClient(pin, PSK, PSK_ID, target_origin=origin, verify=tls, endpoint=endpoint)
-            if library == "httpx"
-            else HPKEClientSession(
-                pin, PSK, PSK_ID, target_origin=origin, connector=aiohttp.TCPConnector(ssl=tls), endpoint=endpoint
-            )
-        ) as client:
-            yield client
+        if library == "httpx":
+            async with (
+                HttpxEndpoint(endpoint, pinned_key=pin, verify=tls) as source,
+                HPKEAsyncClient(source, PSK, PSK_ID, target_origin=origin) as client,
+            ):
+                yield client
+        else:
+            connector = aiohttp.TCPConnector(ssl=tls)
+            async with (
+                AiohttpEndpoint(endpoint, pinned_key=pin, connector=connector) as source,
+                HPKEClientSession(source, PSK, PSK_ID, target_origin=origin) as client,
+            ):
+                yield client
 
 
 def _status(response: HttpxStreamResponse | AiohttpStreamResponse) -> int:

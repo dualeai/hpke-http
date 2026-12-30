@@ -11,8 +11,7 @@ import httpx
 import pytest
 
 from hpke_http import Response, Server
-from hpke_http.middleware import PinnedKey
-from hpke_http.middleware.httpx import DiscoveredEndpoint, HPKEAsyncClient
+from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE
 from tests.local_keys import record_body
@@ -36,9 +35,8 @@ async def test_a_content_chunk_that_is_not_bytes_stops_the_upload() -> None:
 
     transport = httpx.MockTransport(lambda _request: httpx.Response(500))
     async with (
-        HPKEAsyncClient(
-            PinnedKey(keys.server_public_key), PSK, PSK_ID, transport=transport, endpoint=ENDPOINT
-        ) as client,
+        HPKEEndpoint(ENDPOINT, pinned_key=keys.server_public_key, transport=transport) as endpoint,
+        HPKEAsyncClient(endpoint, PSK, PSK_ID) as client,
         aclosing(source()) as chunks,
     ):
         with pytest.raises(TypeError, match="bytes-like object is required"):
@@ -49,9 +47,9 @@ async def test_a_content_chunk_that_is_not_bytes_stops_the_upload() -> None:
 def test_both_key_sources_refuse_a_psk_that_is_not_bytes(psk: object, psk_id: object) -> None:
     keys = make_local_keys(KEY_ID)
     with pytest.raises(TypeError, match="bytes-like object is required"):
-        HPKEAsyncClient(PinnedKey(keys.server_public_key), psk, psk_id, endpoint=ENDPOINT)  # pyright: ignore[reportArgumentType]
+        HPKEAsyncClient(HPKEEndpoint(ENDPOINT, pinned_key=keys.server_public_key), psk, psk_id)  # pyright: ignore[reportArgumentType]
     with pytest.raises(TypeError, match="bytes-like object is required"):
-        HPKEAsyncClient(DiscoveredEndpoint(ENDPOINT, trusted_roots=[keys.root_public_key]), psk, psk_id)  # pyright: ignore[reportArgumentType]
+        HPKEAsyncClient(HPKEEndpoint(ENDPOINT, trusted_roots=[keys.root_public_key]), psk, psk_id)  # pyright: ignore[reportArgumentType]
 
 
 @pytest.mark.asyncio
@@ -78,13 +76,12 @@ async def test_pinned_key_uses_one_post_for_each_body_shape() -> None:
         )
 
     try:
-        async with HPKEAsyncClient(
-            PinnedKey(keys.server_public_key),
-            PSK,
-            PSK_ID,
-            transport=httpx.MockTransport(transport),
-            endpoint=ENDPOINT,
-        ) as client:
+        async with (
+            HPKEEndpoint(
+                ENDPOINT, pinned_key=keys.server_public_key, transport=httpx.MockTransport(transport)
+            ) as endpoint,
+            HPKEAsyncClient(endpoint, PSK, PSK_ID) as client,
+        ):
             assert (await client.post(LOGICAL_URL, content=b"bytes")).content == b"ok"
             assert (await client.post(LOGICAL_URL, content=source())).content == b"ok"
             caller_file = io.BytesIO(b"file-content")
@@ -128,7 +125,7 @@ async def test_discovery_reads_key_before_one_use_source() -> None:
         )
 
     try:
-        async with DiscoveredEndpoint(
+        async with HPKEEndpoint(
             ENDPOINT, trusted_roots=[keys.root_public_key], transport=httpx.MockTransport(transport)
         ) as key_source:
             async with HPKEAsyncClient(key_source, PSK, PSK_ID) as client:

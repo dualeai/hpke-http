@@ -41,6 +41,15 @@ class KeyLease:
         return True
 
 
+@dataclass(frozen=True, slots=True)
+class FixedLease(KeyLease):
+    """The lease of a pinned key. It has no record, so it does not end."""
+
+    def valid(self) -> bool:
+        """Return ``True``: a pinned key has no lease time and no end date."""
+        return True
+
+
 class SharedKey:
     """Keep one checked key and share one GET among callers on one event loop."""
 
@@ -59,26 +68,37 @@ class SharedKey:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
 
-    def _check_loop(self) -> None:
+    def check_loop(self) -> None:
+        """Bind to the first event loop, and refuse each other one."""
         loop = asyncio.get_running_loop()
         if self._loop is None:
             self._loop = loop
         elif loop is not self._loop:
-            raise StateError("shared key source belongs to another event loop")
+            raise StateError("endpoint belongs to another event loop")
+
+    def check_open(self) -> None:
+        """Raise ``StateError`` after a close."""
+        if self._closed:
+            raise StateError("endpoint is closed")
 
     async def get(self) -> KeyLease:
         """Return a live lease, with one GET for all cold callers."""
-        self._check_loop()
-        if self._closed:
-            raise StateError("shared key source is closed")
+        self.check_loop()
+        self.check_open()
         key = self._key
         if key is not None and key.valid():
             return key
         task = self._task
         if task is None:
             task = asyncio.create_task(self._load())
+            # Read the error, so that asyncio does not log it when no caller waits.
+            task.add_done_callback(lambda done: done.cancelled() or done.exception())
             self._task = task
-        return await asyncio.shield(task)
+        # A cancel of this caller ends its wait only. Only aclose() cancels the GET.
+        await asyncio.wait((task,))
+        if task.cancelled():
+            raise StateError("endpoint is closed")
+        return task.result()
 
     async def _load(self) -> KeyLease:
         started_monotonic = time.monotonic()
@@ -87,9 +107,7 @@ class SharedKey:
             try:
                 server_key = await asyncio.wait_for(self._fetch(), self._get_timeout_s)
             except TimeoutError as error:
-                raise TransportError("discovery_network", "key GET timed out") from error
-            if self._closed:
-                raise StateError("shared key source is closed")
+                raise TimeoutError("key GET timed out") from error
             key = KeyLease(server_key, started_monotonic, started_wall)
             if not key.valid():
                 raise TransportError("discovery_response", "key GET consumed its lifetime")
@@ -101,7 +119,7 @@ class SharedKey:
 
     async def aclose(self) -> None:
         """Stop new callers and the source-owned GET task."""
-        self._check_loop()
+        self.check_loop()
         if self._closed:
             return
         self._closed = True
@@ -113,4 +131,4 @@ class SharedKey:
             self._task = None
 
 
-__all__ = ["KeyLease", "SharedKey"]
+__all__ = ["FixedLease", "KeyLease", "SharedKey"]

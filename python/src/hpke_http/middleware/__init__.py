@@ -2,15 +2,15 @@
 
 Import adapters from their dependency-specific modules:
 
-- ``hpke_http.middleware.httpx.HPKEAsyncClient``
-- ``hpke_http.middleware.aiohttp.HPKEClientSession``
+- ``hpke_http.middleware.httpx.HPKEEndpoint`` and ``HPKEAsyncClient``
+- ``hpke_http.middleware.aiohttp.HPKEEndpoint`` and ``HPKEClientSession``
 - ``hpke_http.middleware.fastapi.HPKEMiddleware`` for FastAPI and Starlette
 
-The adapters use ``hpke-http/4`` and run on asyncio only. Share a discovered
-endpoint across clients, or use ``PinnedKey`` when the public key is known.
+The adapters run on asyncio only. An ``HPKEEndpoint`` takes the trusted roots
+of the service, or a pinned server key, and is shared by the clients of one
+event loop.
 """
 
-from hpke_http.middleware._discovery import PinnedKey
 from hpke_http.middleware._shared_key import KeyLease
 
-__all__ = ["KeyLease", "PinnedKey"]
+__all__ = ["KeyLease"]

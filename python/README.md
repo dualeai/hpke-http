@@ -86,7 +86,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from hpke_http.middleware.fastapi import HPKEMiddleware
-from hpke_http.middleware.httpx import DiscoveredEndpoint, HPKEAsyncClient
+from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.testing import make_local_keys
 
 
@@ -122,12 +122,12 @@ async def main():
     )
     try:
         transport = httpx.ASGITransport(app=protected_app)
-        async with DiscoveredEndpoint(
+        async with HPKEEndpoint(
             "https://api.example.test/protected",
             trusted_roots=[keys.root_public_key],
             transport=transport,
-        ) as key_source:
-            async with HPKEAsyncClient(key_source, psk, psk_id) as client:
+        ) as endpoint:
+            async with HPKEAsyncClient(endpoint, psk, psk_id) as client:
                 reply = await client.post(
                     "https://api.example.test/echo",
                     json={"message": "hello"},
@@ -274,11 +274,11 @@ explains them:
 - `psk_id`: the PSK ID, as `bytes`, for example `b"tenant-42"`.
 
 ```python
-from hpke_http.middleware.httpx import DiscoveredEndpoint, HPKEAsyncClient
+from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
 
-endpoint = "https://api.example.test/protected"
-async with DiscoveredEndpoint(endpoint, trusted_roots=[root]) as key_source:
-    async with HPKEAsyncClient(key_source, psk, psk_id) as client:
+url = "https://api.example.test/protected"
+async with HPKEEndpoint(url, trusted_roots=[root]) as endpoint:
+    async with HPKEAsyncClient(endpoint, psk, psk_id) as client:
         response = await client.post("https://api.example.test/items", json={"name": "Ada"})
         response.raise_for_status()
         with open("large.bin", "rb") as file:
@@ -296,8 +296,7 @@ For an SSE reply, call `client.stream()` while the client is open. Supply
 `handle_sse_block` to decode and process each block:
 
 ```python
-url = "https://api.example.test/events"
-async with client.stream("GET", url, timeout=30.0) as response:
+async with client.stream("GET", "https://api.example.test/events", timeout=30.0) as response:
     if response.mode != "sse":
         raise RuntimeError(f"expected SSE; received status {response.status_code}")
     async for block in response.iter_sse():
@@ -309,15 +308,15 @@ The live reply has its own type, not `httpx.Response`: see its
 
 ## Send requests with aiohttp
 
-This example uses the `endpoint`, `root`, `psk`, and `psk_id` of the
+This example uses the `url`, `root`, `psk`, and `psk_id` of the
 [HTTPX example](#send-requests-with-httpx).
 
 ```python
 import aiohttp
-from hpke_http.middleware.aiohttp import DiscoveredEndpoint, HPKEClientSession
+from hpke_http.middleware.aiohttp import HPKEClientSession, HPKEEndpoint
 
-async with DiscoveredEndpoint(endpoint, trusted_roots=[root]) as key_source:
-    async with HPKEClientSession(key_source, psk, psk_id) as session:
+async with HPKEEndpoint(url, trusted_roots=[root]) as endpoint:
+    async with HPKEClientSession(endpoint, psk, psk_id) as session:
         with open("large.bin", "rb") as file:
             form = aiohttp.FormData()
             form.add_field("upload", file, filename="large.bin")
@@ -330,9 +329,8 @@ The session returns an `HPKEResponse`: it has no live `.content` reader.
 For SSE, call `session.stream()` while the session is open:
 
 ```python
-url = "https://api.example.test/events"
 timeout = aiohttp.ClientTimeout(total=None, sock_read=30)
-async with session.stream("GET", url, timeout=timeout) as response:
+async with session.stream("GET", "https://api.example.test/events", timeout=timeout) as response:
     if response.mode != "sse":
         raise RuntimeError(f"expected SSE; received status {response.status}")
     async for block in response.iter_sse():
@@ -360,17 +358,17 @@ HTTPX uses `status_code`; aiohttp uses `status`.
 Use a pin when you already have the server public key file (`api-2026.public.pem`):
 
 ```python
-from hpke_http.middleware import PinnedKey
-from hpke_http.middleware.httpx import HPKEAsyncClient
+from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
 
-pin = PinnedKey(server_public_key)
-async with HPKEAsyncClient(pin, psk, psk_id, endpoint=endpoint) as client:
-    response = await client.get("https://api.example.test/items")
-    response.raise_for_status()
+async with HPKEEndpoint(url, pinned_key=server_public_key) as endpoint:
+    async with HPKEAsyncClient(endpoint, psk, psk_id) as client:
+        response = await client.get("https://api.example.test/items")
+        response.raise_for_status()
 ```
 
-`HPKEClientSession` accepts the same pin and `endpoint=`. A pin needs no GET and no
-root. It has no end date and no automatic refresh: update it when the key changes.
+The aiohttp `HPKEEndpoint` takes `pinned_key` in the same way. A pin needs no GET and
+no root. It has no end date and no automatic refresh: update it when the key changes.
+Give `HPKEEndpoint` either `trusted_roots` or `pinned_key`, not both.
 
 To make a server key pair from code, call `generate_key_pair(key_id)`. For the root,
 use `generate_root_key_pair()` and `sign_key_record()` from `hpke_http.keys`. To make
@@ -393,7 +391,8 @@ port) as the endpoint. If the app has another origin, such as behind a gateway, 
 - Credentials: put bearer tokens in `headers`. The client encrypts them. A proxy can
   read the outer request, so the clients keep default credentials out of it: they
   turn off or refuse default `auth`, cookie settings, and proxy credentials from the
-  environment. The aiohttp session also refuses client `middlewares`.
+  environment. The aiohttp `HPKEEndpoint` also refuses `middlewares`, `trace_configs`,
+  and `request_class`: each can add credentials.
 - Redirects: you get an app redirect as its 3xx reply; the clients do not follow it.
 - Headers: the clients remove transport fields, such as `Connection` and `Host`.
   Other headers must obey the
@@ -401,35 +400,42 @@ port) as the endpoint. If the app has another origin, such as behind a gateway, 
 
 ### Keys and transport
 
-Make one `DiscoveredEndpoint` (a **key source**) for each endpoint URL, and keep it
-open across calls. Use it on one event loop only. It holds the HTTP connections, and
-gives its clients the same server key until the key's **lease** ends (one hour by
-default; the key record sets it). The key GET sends no bearer token, cookies, or PSK
-ID.
+Make one `HPKEEndpoint` for each endpoint URL, and keep it open across calls. Use it
+on one event loop only. It holds the HTTP connections, and gives its clients the same
+server key until the key's **lease** ends (one hour by default; the key record sets
+it). The key GET sends no bearer token, cookies, or PSK ID.
 
-Set HTTPX TLS and pool options, and aiohttp connector and session options, on
-`DiscoveredEndpoint`. Set HTTPX default `headers`, `params`, and `timeout` on
-`HPKEAsyncClient`. With a [pinned key](#pinned-keys), set all of them on the client.
+Set HTTPX TLS, pool, and timeout options, and aiohttp connector and session options,
+on `HPKEEndpoint`, for a [pinned key](#pinned-keys) too. Set HTTPX default `headers`
+and `params` on `HPKEAsyncClient`.
 
 For your own transport, `get_key()` returns a `hpke_http.middleware.KeyLease` with
 `server_key` and `valid()`. Check `valid()` just before you start a POST.
 
 ### Timeouts
 
-- Key GET: the `get_timeout_s` (10 seconds by default) and the HTTP timeout of
-  `DiscoveredEndpoint`.
-- POST: the `timeout` of the request. Without it, the timeout of `HPKEAsyncClient`
-  (HTTPX) or of the aiohttp session applies.
+- Key GET: only the `get_timeout_s` of `HPKEEndpoint` (10 seconds by default). A GET
+  that takes longer raises `TimeoutError`.
+- POST: the `timeout` of the request, or else the `timeout` option of `HPKEEndpoint`.
+  Without both, the default of the HTTP library applies: 5 seconds without data for
+  HTTPX, and 5 minutes in total for aiohttp. A POST that takes longer raises
+  `TransportError` with `network_error`.
 - `stream()`: give `timeout=`, as the SSE examples do. Without it, a live reply has
   no read timeout, and with aiohttp no total timeout.
 - Whole call: use your own deadline, such as `asyncio.wait_for()`.
 
 ### Cleanup and retries
 
-Use `async with` to close clients, key sources, and live replies. For manual cleanup:
+Use `async with` to close clients, endpoints, and live replies. For manual cleanup:
 
-- HTTPX: call `await client.aclose()`, then `await key_source.aclose()`.
-- aiohttp: call `await session.close()`, then `await key_source.close()`.
+- HTTPX: call `await client.aclose()`, then `await endpoint.aclose()`.
+- aiohttp: call `await session.close()`, then `await endpoint.close()`.
+- A closed client gives no reply: its open calls and live replies raise `StateError`.
+  A call that waits for your body source or for the server raises it after that wait.
+- A closed endpoint stops all its clients. A call that has not sent its POST raises
+  `StateError`. A call that waits for its reply, and an open live reply, raise
+  `TransportError` with `network_error`. A call that still connects, or that waits for
+  your body source, can end later, with one of these two errors.
 - Async body sources: the client does not close your async iterable. Put the cleanup
   of an async generator in a `finally` block inside it. Do not call `aclose()` just
   after a cancel, a timeout, or an early reply: with aiohttp and some HTTPX transports,
@@ -549,7 +555,9 @@ A failed call raises one of these:
 | `ProtocolError` | A check of the engine failed. See its `code` below. |
 | `StateError` (`state_consumed`) | A kind of `ProtocolError`: the object is closed or used, another call uses it, or the body reader does not fit the reply |
 | `TypeError`, `ValueError` | An argument is not valid |
-| `TimeoutError`, `CancelledError` | Your own deadline or cancel. See [timeouts](#timeouts). |
+| `TimeoutError` | The key GET or your own deadline. See [timeouts](#timeouts). |
+| `CancelledError` | Your own cancel |
+| Each other error | An error of your body source comes out unchanged |
 
 | `code` | Cause and check |
 | --- | --- |

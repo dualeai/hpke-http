@@ -99,7 +99,7 @@ async def check_adapter_discovery(keys: LocalKeys) -> None:
 
     from hpke_http.middleware.aiohttp import HPKEClientSession
     from hpke_http.middleware.fastapi import HPKEMiddleware
-    from hpke_http.middleware.httpx import DiscoveredEndpoint, HPKEAsyncClient
+    from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
 
     if not (
         HPKEClientSession.__module__.startswith("hpke_http.") and HPKEMiddleware.__module__.startswith("hpke_http.")
@@ -142,7 +142,7 @@ async def check_adapter_discovery(keys: LocalKeys) -> None:
 
     try:
         endpoint = "https://artifact.example.test/protected"
-        async with DiscoveredEndpoint(
+        async with HPKEEndpoint(
             endpoint, trusted_roots=[keys.root_public_key], transport=httpx.ASGITransport(app=host)
         ) as source:
             for _ in range(2):

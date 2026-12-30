@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
+from dataclasses import dataclass
 from typing import Generic, Protocol, TypeVar
 
 from hpke_http.middleware._native_async import INLINE_LEN, run_native
@@ -24,15 +25,25 @@ from hpke_http.protocol import (
 from hpke_http.transport import TransportError
 
 
+@dataclass(slots=True)
+class RequestEnd:
+    """How the body of one request ended: its response right, or its error."""
+
+    right: ProtectedRequest | None = None
+    error: Exception | None = None
+
+
 async def seal_request(
     sealer: StreamRequestSealer,
     first: bytes,
     chunks: AsyncGenerator[bytes, None],
     lease: KeyLease | None,
-    response_right: list[ProtectedRequest],
+    outcome: RequestEnd,
+    check_open: Callable[[], None],
 ) -> AsyncIterator[bytes]:
-    """Yield START, the DATA frames of the clear chunks, and END of one request. Put its response right in the list."""
+    """Yield START, the DATA frames of the clear chunks, and END of one request. Keep how it ended in ``outcome``."""
     try:
+        check_open()
         if lease is not None and not lease.valid():
             raise TransportError("discovery_expired", "key lifetime ended before protected POST")
         yield first
@@ -40,6 +51,7 @@ async def seal_request(
         held = 0
         async with aclosing(chunks):
             async for chunk in chunks:
+                check_open()
                 data = _as_bytes(chunk)
                 offset = 0
                 while offset < len(data):
@@ -55,8 +67,12 @@ async def seal_request(
                     if frame is not None:
                         yield frame
         end, right = sealer.finish() if held <= INLINE_LEN else await run_native(sealer.finish)
-        response_right.append(right)
+        outcome.right = right
         yield end
+    except Exception as error:
+        # aiohttp hides an error of the body in an error of its own.
+        outcome.error = error
+        raise
     finally:
         sealer.close()
 
@@ -133,6 +149,8 @@ class CheckedStream:
             except (ProtocolError, TransportError):
                 raise
             except Exception as error:
+                if self._closed:
+                    raise StateError("response stream is closed") from error
                 raise TransportError("network_error", "protected HTTP response failed") from error
             self._pending = bytes(chunk)
 

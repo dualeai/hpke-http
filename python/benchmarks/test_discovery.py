@@ -9,8 +9,7 @@ import httpx
 import pytest
 
 from hpke_http import Response, Server
-from hpke_http.middleware import PinnedKey
-from hpke_http.middleware.httpx import DiscoveredEndpoint, HPKEAsyncClient
+from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import RESPONSE_MEDIA_TYPE
 from tests.stream_request import open_stream_request
@@ -34,22 +33,12 @@ def test_httpx_adapter_roundtrip(benchmark: Any, mode: Literal["pin", "discover"
         return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=envelope)
 
     loop = asyncio.new_event_loop()
-    endpoint = "https://api.example.test/protected"
-    source = (
-        DiscoveredEndpoint(endpoint, trusted_roots=[keys.root_public_key], transport=httpx.MockTransport(transport))
-        if mode == "discover"
-        else None
+    url = "https://api.example.test/protected"
+    key: dict[str, Any] = (
+        {"trusted_roots": [keys.root_public_key]} if mode == "discover" else {"pinned_key": keys.server_public_key}
     )
-    if source is None:
-        client = HPKEAsyncClient(
-            PinnedKey(keys.server_public_key),
-            psk,
-            psk_id,
-            transport=httpx.MockTransport(transport),
-            endpoint=endpoint,
-        )
-    else:
-        client = HPKEAsyncClient(source, psk, psk_id)
+    source = HPKEEndpoint(url, transport=httpx.MockTransport(transport), **key)
+    client = HPKEAsyncClient(source, psk, psk_id)
 
     def roundtrip() -> bytes:
         return loop.run_until_complete(client.get("https://api.example.test/items")).content
@@ -59,8 +48,7 @@ def test_httpx_adapter_roundtrip(benchmark: Any, mode: Literal["pin", "discover"
             raise AssertionError("adapter benchmark returned the wrong body")
     finally:
         loop.run_until_complete(client.aclose())
-        if source is not None:
-            loop.run_until_complete(source.aclose())
+        loop.run_until_complete(source.aclose())
         loop.close()
         server.close()
 
@@ -68,7 +56,7 @@ def test_httpx_adapter_roundtrip(benchmark: Any, mode: Literal["pin", "discover"
 def test_httpx_shared_client_lifecycle(benchmark: Any) -> None:
     """Measure client setup and close when a long-lived source owns the pool."""
     endpoint = "https://api.example.test/protected"
-    source = DiscoveredEndpoint(
+    source = HPKEEndpoint(
         endpoint,
         trusted_roots=[make_local_keys().root_public_key],
         transport=httpx.MockTransport(lambda _request: httpx.Response(503)),

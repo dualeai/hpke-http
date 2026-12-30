@@ -1,0 +1,764 @@
+"""Rules of the endpoint and its clients that are the same for HTTPX and aiohttp, over a real TLS server."""
+
+from __future__ import annotations
+
+import asyncio
+import ssl
+import time
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
+from types import SimpleNamespace
+from typing import Any
+
+import aiohttp
+import httpx
+import pytest
+import trustme
+from aiohttp import web
+
+from hpke_http import (
+    Header,
+    Limits,
+    ProtocolError,
+    Response,
+    Server,
+    StateError,
+    TransportError,
+    generate_key_pair,
+)
+from hpke_http.keys import generate_root_key_pair, sign_key_record
+from hpke_http.middleware import _client
+from hpke_http.middleware import aiohttp as aiohttp_adapter
+from hpke_http.middleware import httpx as httpx_adapter
+from hpke_http.testing import make_local_keys
+from hpke_http.transport import RESPONSE_MEDIA_TYPE
+from tests.stream_request import BufferedStreamRequest, open_stream_request
+
+KEY_ID = b"primary-2026-09"
+PSK = b"a 32-byte minimum test credential!"
+PSK_ID = b"tenant-42"
+KEYS = make_local_keys(KEY_ID)
+ROOTS: dict[str, Any] = {"trusted_roots": [KEYS.root_public_key]}
+PINNED: dict[str, Any] = {"pinned_key": KEYS.server_public_key}
+# No server listens there.
+NO_SERVER = "https://127.0.0.1:1/protected"
+
+each_library = pytest.mark.parametrize("library", ["httpx", "aiohttp"])
+each_key_source = pytest.mark.parametrize("key", [ROOTS, PINNED], ids=["roots", "pinned"])
+
+
+def _endpoint(
+    library: str, url: str, tls: ssl.SSLContext | None = None, *, connections: int = 10, timeout: float = 30, **key: Any
+) -> Any:
+    if library == "httpx":
+        limits = httpx.Limits(max_connections=connections)
+        return httpx_adapter.HPKEEndpoint(url, verify=tls or True, limits=limits, timeout=timeout, **key)
+    connector = aiohttp.TCPConnector(ssl=tls or True, limit=connections)
+    return aiohttp_adapter.HPKEEndpoint(url, connector=connector, timeout=aiohttp.ClientTimeout(total=timeout), **key)
+
+
+def _new_client(library: str, endpoint: Any, **options: Any) -> Any:
+    adapter: Any = httpx_adapter.HPKEAsyncClient if library == "httpx" else aiohttp_adapter.HPKEClientSession
+    return adapter(endpoint, PSK, PSK_ID, **options)
+
+
+async def _close(owner: Any) -> None:
+    await (owner.aclose() if hasattr(owner, "aclose") else owner.close())
+
+
+async def _get(client: Any, url: str, **options: Any) -> bytes:
+    reply = await client.get(url, **options)
+    return reply.content if isinstance(reply, httpx.Response) else await reply.read()
+
+
+async def _post(client: Any, url: str, body: AsyncIterator[bytes]) -> None:
+    name = "content" if isinstance(client, httpx_adapter.HPKEAsyncClient) else "data"
+    await client.post(url, **{name: body})
+
+
+def _pool_is_closed(endpoint: Any) -> bool:
+    http = endpoint._http  # noqa: SLF001
+    return http.is_closed if isinstance(http, httpx.AsyncClient) else http.closed
+
+
+class _Service:
+    """The server side. A test replaces ``on_get`` or ``on_post``."""
+
+    def __init__(self) -> None:
+        self.server = Server(KEYS.server_private_key, KEYS.key_record)
+        self.requests: list[web.Request] = []
+        self.on_get: Callable[[web.Request], Awaitable[web.StreamResponse]] = self.send_key
+        self.on_post: Callable[[web.Request], Awaitable[web.StreamResponse]] = self.send_ok
+        self.origin = ""
+        self.tls = ssl.create_default_context()
+
+    @property
+    def url(self) -> str:
+        return self.origin + "/protected"
+
+    @property
+    def methods(self) -> list[str]:
+        return [request.method for request in self.requests]
+
+    async def handle(self, request: web.Request) -> web.StreamResponse:
+        self.requests.append(request)
+        return await (self.on_get if request.method == "GET" else self.on_post)(request)
+
+    async def send_key(self, _request: web.Request) -> web.Response:
+        return web.Response(content_type="application/octet-stream", body=self.server.key_record)
+
+    async def open(self, request: web.Request) -> BufferedStreamRequest:
+        return open_stream_request(self.server, await request.read(), PSK)
+
+    async def send_ok(self, request: web.Request) -> web.Response:
+        opened = await self.open(request)
+        body = opened.protect_response(Response(status=200, body=b"ok"))
+        return web.Response(headers={"content-type": RESPONSE_MEDIA_TYPE}, body=body)
+
+
+@asynccontextmanager
+async def _service() -> AsyncGenerator[_Service, None]:
+    service = _Service()
+    authority = trustme.CA()
+    server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    authority.issue_cert("127.0.0.1").configure_cert(server_tls)  # pyright: ignore[reportUnknownMemberType]
+    authority.configure_trust(service.tls)  # pyright: ignore[reportUnknownMemberType]
+    application = web.Application()
+    application.router.add_route("*", "/{path:.*}", service.handle)
+    # A handler that a test holds must not hold the end of the test.
+    runner = web.AppRunner(application, shutdown_timeout=0.1)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0, ssl_context=server_tls).start()
+        service.origin = f"https://127.0.0.1:{runner.addresses[0][1]}"
+        yield service
+    finally:
+        await runner.cleanup()
+        service.server.close()
+
+
+@asynccontextmanager
+async def _connected(library: str, service: _Service, **options: Any) -> AsyncGenerator[tuple[Any, Any], None]:
+    endpoint = _endpoint(library, service.url, service.tls, **options)
+    client = _new_client(library, endpoint)
+    try:
+        yield endpoint, client
+    finally:
+        await _close(client)
+        await _close(endpoint)
+
+
+# Arguments
+
+
+@pytest.mark.parametrize(
+    ("library", "option"),
+    [
+        *(("httpx", name) for name in ("auth", "base_url", "cookies", "event_hooks", "follow_redirects")),
+        *(("httpx", name) for name in ("headers", "params", "trust_env")),
+        *(("aiohttp", name) for name in ("auth", "base_url", "cookie_jar", "cookies", "headers", "middlewares")),
+        *(("aiohttp", name) for name in ("request_class", "trace_configs", "trust_env")),
+    ],
+)
+def test_an_endpoint_refuses_each_option_that_adds_credentials(library: str, option: str) -> None:
+    adapter: Any = httpx_adapter if library == "httpx" else aiohttp_adapter
+    # trust_env can only be False: also None and 0 are refused.
+    for value in (True, None, 0):
+        with pytest.raises(ValueError, match=option):
+            adapter.HPKEEndpoint(NO_SERVER, **PINNED, **{option: value})
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_a_client_names_the_wrong_argument(library: str) -> None:
+    other = "aiohttp" if library == "httpx" else "httpx"
+    endpoint, wrong = _endpoint(library, NO_SERVER, **PINNED), _endpoint(other, NO_SERVER, **PINNED)
+    for value in (wrong, NO_SERVER):
+        with pytest.raises(TypeError, match=rf"hpke_http\.middleware\.{library}\.HPKEEndpoint"):
+            _new_client(library, value)
+    with pytest.raises(TypeError, match=r"limits must be hpke_http\.Limits"):
+        _new_client(library, endpoint, limits=httpx.Limits())
+    with pytest.raises(TypeError, match="verify"):
+        _new_client(library, endpoint, verify=False)
+    adapter: Any = httpx_adapter.HPKEAsyncClient if library == "httpx" else aiohttp_adapter.HPKEClientSession
+    for psk_id in (b"", "tenant-42", b"x" * 256):
+        with pytest.raises((TypeError, ProtocolError)):
+            adapter(endpoint, PSK, psk_id)
+    await _close(endpoint)
+    await _close(wrong)
+
+
+def test_an_httpx_endpoint_refuses_the_limits_of_a_client() -> None:
+    with pytest.raises(TypeError, match=r"httpx\.Limits"):
+        httpx_adapter.HPKEEndpoint(NO_SERVER, **PINNED, limits=Limits())
+
+
+# The key GET
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_parallel_first_calls_share_one_get_after_a_caller_stops(library: str) -> None:
+    async with _service() as service, _connected(library, service, **ROOTS) as (endpoint, first):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold(request: web.Request) -> web.Response:
+            entered.set()
+            await release.wait()
+            return await service.send_key(request)
+
+        service.on_get = hold
+        second = _new_client(library, endpoint)
+        stopped = asyncio.create_task(_get(first, service.origin + "/items"))
+        active = [asyncio.create_task(_get(second, service.origin + "/items")) for _ in range(5)]
+        await entered.wait()
+        stopped.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stopped
+        release.set()
+        assert await asyncio.gather(*active) == [b"ok"] * 5
+        assert await _get(first, service.origin + "/items") == b"ok"
+        assert service.methods == ["GET", *["POST"] * 6]
+        await _close(second)
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_a_new_key_comes_when_the_lease_of_the_old_key_ends(
+    library: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [time.monotonic(), time.time()]
+    monkeypatch.setattr(
+        "hpke_http.middleware._shared_key.time",
+        SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[1]),
+    )
+    new = make_local_keys(b"next-2026-09")
+    roots = [KEYS.root_public_key, new.root_public_key]
+    async with _service() as service, _connected(library, service, trusted_roots=roots) as (_, client):
+        assert await _get(client, service.origin + "/items") == b"ok"
+        service.server.close()
+        service.server = Server(
+            new.server_private_key, new.key_record, accepted_keys=[(KEYS.server_private_key, KEYS.key_record)]
+        )
+        assert await _get(client, service.origin + "/items") == b"ok"
+        now[0] += 61
+        now[1] += 61
+        assert await _get(client, service.origin + "/items") == b"ok"
+        assert service.methods == ["GET", "POST", "POST", "GET", "POST"]
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_a_signed_key_after_its_end_date_gets_no_post(library: str) -> None:
+    root = generate_root_key_pair()
+    pair = generate_key_pair(KEY_ID)
+    record = sign_key_record(root.private_key, pair.public_key, expires_at=int(time.time()) - 1, use_for_s=60)
+    async with _service() as service, _connected(library, service, trusted_roots=[root.public_key]) as (_, client):
+        service.server.close()
+        service.server = Server(pair.private_key, record)
+        with pytest.raises(TransportError) as captured:
+            await _get(client, service.origin + "/items")
+        assert captured.value.code == "expired_key"
+        assert service.methods == ["GET"]
+
+
+# Outer HTTP
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_an_outer_cookie_never_reaches_a_later_exchange(library: str) -> None:
+    async with _service() as service, _connected(library, service, **ROOTS) as (_, client):
+
+        async def key(request: web.Request) -> web.Response:
+            reply = await service.send_key(request)
+            reply.set_cookie("from-get", "outer-secret")
+            return reply
+
+        async def ok(request: web.Request) -> web.Response:
+            reply = await service.send_ok(request)
+            reply.set_cookie("from-post", "outer-secret")
+            return reply
+
+        service.on_get, service.on_post = key, ok
+        for _ in range(2):
+            assert await _get(client, service.origin + "/items") == b"ok"
+        assert service.methods == ["GET", "POST", "POST"]
+        assert not any("cookie" in request.headers for request in service.requests)
+
+
+@pytest.mark.asyncio
+@each_library
+@pytest.mark.parametrize(("key", "code"), [(ROOTS, "discovery_status"), (PINNED, "outer_status")], ids=["GET", "POST"])
+async def test_a_redirect_is_not_followed(library: str, key: dict[str, Any], code: str) -> None:
+    async with _service() as service, _connected(library, service, **key) as (_, client):
+
+        async def redirect(request: web.Request) -> web.Response:
+            await request.read()
+            return web.Response(status=307, headers={"location": "/other"})
+
+        service.on_get = service.on_post = redirect
+        with pytest.raises(TransportError) as captured:
+            await _get(client, service.origin + "/items")
+        assert captured.value.code == code
+        assert [request.path for request in service.requests] == ["/protected"]
+
+
+@pytest.mark.asyncio
+@each_library
+@each_key_source
+async def test_a_refused_reply_gives_its_connection_back(library: str, key: dict[str, Any]) -> None:
+    async with _service() as service, _connected(library, service, connections=1, **key) as (_, client):
+
+        async def refuse(request: web.Request) -> web.StreamResponse:
+            await request.read()
+            reply = web.StreamResponse(status=503)
+            await reply.prepare(request)
+            await reply.write(b"x")
+            await asyncio.Event().wait()
+            return reply
+
+        service.on_get = service.on_post = refuse
+        for _ in range(2):
+            with pytest.raises(TransportError) as captured:
+                await asyncio.wait_for(_get(client, service.origin + "/items"), 5)
+            assert captured.value.status_code == 503
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_a_lost_reply_is_not_sent_again(library: str) -> None:
+    async with _service() as service, _connected(library, service, **ROOTS) as (_, client):
+
+        async def lose(request: web.Request) -> web.Response:
+            opened = await service.open(request)
+            opened.close()
+            assert request.transport is not None
+            request.transport.abort()
+            return web.Response()
+
+        service.on_post = lose
+        with pytest.raises(TransportError) as captured:
+            await _get(client, service.origin + "/items")
+        assert captured.value.code == "network_error"
+        assert isinstance(captured.value.__cause__, (httpx.HTTPError, aiohttp.ClientError))
+        assert service.methods == ["GET", "POST"]
+        service.on_post = service.send_ok
+        assert await _get(client, service.origin + "/items") == b"ok"
+        assert service.methods == ["GET", "POST", "POST"]
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_a_finite_body_waits_for_the_outer_end(library: str) -> None:
+    async with _service() as service, _connected(library, service, **PINNED) as (_, client):
+        sent, release = asyncio.Event(), asyncio.Event()
+
+        async def hold(request: web.Request) -> web.StreamResponse:
+            opened = await service.open(request)
+            reply = web.StreamResponse(headers={"content-type": RESPONSE_MEDIA_TYPE})
+            await reply.prepare(request)
+            await reply.write(opened.protect_response(Response(status=200, body=b"complete")))
+            sent.set()
+            await release.wait()
+            return reply
+
+        service.on_post = hold
+        waiting = asyncio.create_task(_get(client, service.origin + "/items"))
+        await sent.wait()
+        done, _ = await asyncio.wait((waiting,), timeout=0.2)
+        assert not done
+        release.set()
+        assert await waiting == b"complete"
+        assert not client._streams  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_a_reply_before_the_end_of_the_request_is_a_network_error() -> None:
+    # HTTPX reads the reply only after it sent the whole request.
+    async with _service() as service, _connected("aiohttp", service, **PINNED) as (_, client):
+        replied = asyncio.Event()
+
+        async def early(_request: web.Request) -> web.Response:
+            replied.set()
+            return web.Response(headers={"content-type": RESPONSE_MEDIA_TYPE}, body=b"x")
+
+        async def body() -> AsyncIterator[bytes]:
+            yield b"a" * 70_000
+            await replied.wait()
+            await asyncio.sleep(0.2)
+            yield b"b"
+
+        service.on_post = early
+        with pytest.raises(TransportError) as captured:
+            await _post(client, service.origin + "/items", body())
+        assert captured.value.code == "network_error"
+
+
+# The request body
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_an_error_of_the_app_body_comes_out_unchanged(library: str) -> None:
+    async with _service() as service, _connected(library, service, **PINNED) as (_, client):
+        fault = RuntimeError("the app cannot read its data")
+
+        async def fails() -> AsyncIterator[bytes]:
+            yield b"first"
+            raise fault
+
+        with pytest.raises(RuntimeError) as captured:
+            await _post(client, service.origin + "/items", fails())
+        assert captured.value is fault
+
+        async def not_bytes() -> AsyncIterator[Any]:
+            yield b"first"
+            yield 5  # bytes(5) would send five zero bytes with no error
+
+        with pytest.raises(TypeError, match="bytes-like object is required"):
+            await _post(client, service.origin + "/items", not_bytes())
+
+
+# Time limits
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_a_slow_key_get_raises_timeout_error(library: str) -> None:
+    async with _service() as service, _connected(library, service, get_timeout_s=0.2, **ROOTS) as (endpoint, client):
+
+        async def hold(_request: web.Request) -> web.Response:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        async def hold_body(request: web.Request) -> web.StreamResponse:
+            reply = web.StreamResponse(headers={"content-type": "application/octet-stream"})
+            await reply.prepare(request)
+            await reply.write(b"x")
+            return await hold(request)
+
+        for service.on_get in (hold, hold_body):
+            for call in (endpoint.get_key(), _get(client, service.origin + "/items")):
+                with pytest.raises(TimeoutError, match="key GET timed out"):
+                    await call
+        assert set(service.methods) == {"GET"}
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_the_endpoint_timeout_limits_the_post_and_not_the_key_get(library: str) -> None:
+    async with _service() as service, _connected(library, service, timeout=0.3, **ROOTS) as (_, client):
+
+        async def slow_key(request: web.Request) -> web.Response:
+            await asyncio.sleep(0.6)
+            return await service.send_key(request)
+
+        async def slow_reply(request: web.Request) -> web.Response:
+            await asyncio.sleep(0.6)
+            return await service.send_ok(request)
+
+        service.on_get, service.on_post = slow_key, slow_reply
+        with pytest.raises(TransportError) as captured:
+            await _get(client, service.origin + "/items")
+        assert captured.value.code == "network_error"
+        assert service.methods == ["GET", "POST"]
+        # The limit of one request replaces it, and a live reply has no read limit.
+        own: Any = 30 if library == "httpx" else aiohttp.ClientTimeout(total=30)
+        assert await _get(client, service.origin + "/items", timeout=own) == b"ok"
+        async with client.stream("GET", service.origin + "/items") as reply:
+            assert await reply.read() == b"ok"
+
+
+# Close
+
+
+@pytest.mark.asyncio
+@each_library
+@each_key_source
+async def test_a_closed_endpoint_refuses_each_new_call(library: str, key: dict[str, Any]) -> None:
+    async with _service() as service, _connected(library, service, **key) as (endpoint, client):
+        await _close(endpoint)
+        await _close(endpoint)
+        assert _pool_is_closed(endpoint)
+        for call in (endpoint.get_key(), _get(client, service.origin + "/items")):
+            with pytest.raises(StateError, match="endpoint is closed"):
+                await call
+        assert service.methods == []
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_an_endpoint_close_ends_the_calls_that_wait_for_the_key(library: str) -> None:
+    async with _service() as service, _connected(library, service, **ROOTS) as (endpoint, client):
+        entered = asyncio.Event()
+
+        async def hold(_request: web.Request) -> web.Response:
+            entered.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        service.on_get = hold
+        # A CancelledError would leave a task group with no error, and the work would be lost.
+        with pytest.raises(ExceptionGroup) as captured:
+            async with asyncio.TaskGroup() as group:
+                for _ in range(2):
+                    group.create_task(_get(client, service.origin + "/items"))
+                await entered.wait()
+                await _close(endpoint)
+        assert captured.group_contains(StateError, match="endpoint is closed")
+        assert service.methods == ["GET"]
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_an_endpoint_close_that_is_cancelled_still_closes_the_pool(library: str) -> None:
+    async with _service() as service, _connected(library, service, **ROOTS) as (endpoint, client):
+        entered = asyncio.Event()
+
+        async def hold(_request: web.Request) -> web.Response:
+            entered.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        service.on_get = hold
+        call = asyncio.create_task(_get(client, service.origin + "/items"))
+        await entered.wait()
+        closing = asyncio.create_task(_close(endpoint))
+        await asyncio.sleep(0)
+        closing.cancel()
+        with suppress(asyncio.CancelledError):
+            await closing
+        with pytest.raises(StateError):
+            await call
+        assert _pool_is_closed(endpoint)
+
+
+@pytest.mark.asyncio
+@each_library
+@pytest.mark.parametrize("owner", ["client", "endpoint"])
+async def test_a_close_during_start_sends_no_request(library: str, owner: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _service() as service, _connected(library, service, **PINNED) as (endpoint, client):
+        start_request = _client.start_request
+
+        async def close_after_start(*arguments: Any) -> Any:
+            started = await start_request(*arguments)
+            await _close(client if owner == "client" else endpoint)
+            return started
+
+        monkeypatch.setattr(_client, "start_request", close_after_start)
+        with pytest.raises(StateError, match=f"{owner} is closed"):
+            await _get(client, service.origin + "/items")
+        assert service.methods == []
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_an_endpoint_close_ends_a_post_and_a_call_that_waits_for_a_connection(library: str) -> None:
+    async with _service() as service, _connected(library, service, connections=1, **PINNED) as (endpoint, client):
+        entered = asyncio.Event()
+        opened: list[BufferedStreamRequest] = []
+
+        async def hold(request: web.Request) -> web.Response:
+            opened.append(await service.open(request))
+            entered.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        service.on_post = hold
+        sent = asyncio.create_task(_get(client, service.origin + "/items"))
+        await entered.wait()
+        waiting = asyncio.create_task(_get(client, service.origin + "/items"))
+        await asyncio.sleep(0.1)
+        await _close(endpoint)
+        with pytest.raises(TransportError) as captured:
+            await asyncio.wait_for(sent, 5)
+        assert captured.value.code == "network_error"
+        with pytest.raises(StateError, match="endpoint is closed"):
+            await asyncio.wait_for(waiting, 5)
+        assert len(opened) == 1
+
+
+@pytest.mark.asyncio
+@each_library
+@pytest.mark.parametrize("phase", ["key", "reply"])
+async def test_a_closed_client_gives_no_reply(library: str, phase: str) -> None:
+    async with _service() as service, _connected(library, service, **ROOTS) as (_, client):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_key(request: web.Request) -> web.Response:
+            entered.set()
+            await release.wait()
+            return await service.send_key(request)
+
+        async def hold_reply(request: web.Request) -> web.Response:
+            entered.set()
+            await release.wait()
+            return await service.send_ok(request)
+
+        if phase == "key":
+            service.on_get = hold_key
+        else:
+            service.on_post = hold_reply
+        call = asyncio.create_task(_get(client, service.origin + "/items"))
+        await entered.wait()
+        await _close(client)
+        release.set()
+        with pytest.raises(StateError, match="client is closed"):
+            await call
+        assert service.methods == ["GET"] + ["POST"] * (phase == "reply")
+        assert client._psk == b""  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_a_live_reply_ends_with_its_client_or_its_endpoint(library: str) -> None:
+    async with _service() as service, _connected(library, service, **PINNED) as (endpoint, client):
+
+        async def events(request: web.Request) -> web.StreamResponse:
+            opened = await service.open(request)
+            sealer, start = opened.into_sealer(200, (Header("content-type", "text/event-stream"),))
+            reply = web.StreamResponse(headers={"content-type": RESPONSE_MEDIA_TYPE})
+            await reply.prepare(request)
+            await reply.write(start + sealer.seal_sse_block(b"data: 1\n\n"))
+            await asyncio.Event().wait()
+            return reply
+
+        service.on_post = events
+        other = _new_client(library, endpoint)
+        with pytest.raises(StateError, match="use stream"):
+            await _get(client, service.origin + "/items")
+        first = await client.stream("GET", service.origin + "/items").__aenter__()
+        second = await other.stream("GET", service.origin + "/items").__aenter__()
+        first_blocks, second_blocks = first.iter_sse(), second.iter_sse()
+        assert await anext(first_blocks) == await anext(second_blocks) == b"data: 1\n\n"
+        await _close(client)
+        with pytest.raises(StateError, match="closed"):
+            await asyncio.wait_for(anext(first_blocks), 3)
+        await _close(endpoint)
+        with pytest.raises(TransportError) as captured:
+            await asyncio.wait_for(anext(second_blocks), 3)
+        assert captured.value.code == "network_error"
+        await _close(other)
+
+
+@pytest.mark.asyncio
+@each_library
+@pytest.mark.parametrize(("owner", "phase"), [("client", "block"), ("endpoint", "start"), ("endpoint", "block")])
+async def test_a_close_wakes_a_call_that_reads_a_reply(library: str, owner: str, phase: str) -> None:
+    async with _service() as service, _connected(library, service, **PINNED) as (endpoint, client):
+        sent = asyncio.Event()
+
+        async def events(request: web.Request) -> web.StreamResponse:
+            opened = await service.open(request)
+            sealer, start = opened.into_sealer(200, (Header("content-type", "text/event-stream"),))
+            reply = web.StreamResponse(headers={"content-type": RESPONSE_MEDIA_TYPE})
+            await reply.prepare(request)
+            await reply.write(start + sealer.seal_sse_block(b"data: 1\n\n") if phase == "block" else start[:5])
+            sent.set()
+            await asyncio.Event().wait()
+            return reply
+
+        async def read() -> None:
+            async with client.stream("GET", service.origin + "/items") as reply:
+                async for _ in reply.iter_sse():
+                    pass
+
+        service.on_post = events
+        call = asyncio.create_task(read())
+        await sent.wait()
+        await asyncio.sleep(0.05)
+        await _close(client if owner == "client" else endpoint)
+        done, _ = await asyncio.wait((call,), timeout=3)
+        call.cancel()
+        assert done
+        with pytest.raises(StateError if owner == "client" else TransportError) as captured:
+            await call
+        assert captured.value.code == ("state_consumed" if owner == "client" else "network_error")
+
+
+@pytest.mark.asyncio
+@each_library
+@pytest.mark.parametrize("owner", ["client", "endpoint"])
+async def test_a_close_stops_an_upload_that_runs(library: str, owner: str) -> None:
+    async with _service() as service, _connected(library, service, **PINNED) as (endpoint, client):
+        running = asyncio.Event()
+
+        async def source() -> AsyncIterator[bytes]:
+            while True:
+                yield b"a" * 65536
+                running.set()
+                await asyncio.sleep(0)
+
+        call = asyncio.create_task(_post(client, service.origin + "/items", source()))
+        await running.wait()
+        await _close(client if owner == "client" else endpoint)
+        done, _ = await asyncio.wait((call,), timeout=3)
+        call.cancel()
+        assert done
+        with pytest.raises((StateError, TransportError)):
+            await call
+
+
+@pytest.mark.asyncio
+async def test_a_form_whose_source_is_cancelled_ends_the_call() -> None:
+    async with _service() as service, _connected("aiohttp", service, **PINNED) as (_, client):
+
+        async def source() -> AsyncIterator[bytes]:
+            yield b"a"
+            raise asyncio.CancelledError
+
+        form = aiohttp.FormData()
+        form.add_field("upload", source(), filename="x.bin")
+        with pytest.raises(TransportError):
+            await asyncio.wait_for(client.post(service.origin + "/items", data=form), 3)
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_a_reply_with_a_bad_start_gives_its_connection_back(library: str) -> None:
+    async with _service() as service, _connected(library, service, connections=1, **PINNED) as (_, client):
+
+        async def bad(request: web.Request) -> web.StreamResponse:
+            await request.read()
+            reply = web.StreamResponse(headers={"content-type": RESPONSE_MEDIA_TYPE})
+            await reply.prepare(request)
+            await reply.write(bytes(200))
+            await asyncio.Event().wait()
+            return reply
+
+        service.on_post = bad
+        # A kept error keeps its call alive, so that only a close frees the connection.
+        errors: list[ProtocolError] = []
+        for _ in range(2):
+            with pytest.raises(ProtocolError) as captured:
+                await asyncio.wait_for(_get(client, service.origin + "/items"), 3)
+            errors.append(captured.value)
+        assert [error.code for error in errors] == ["malformed_envelope"] * 2
+
+
+@each_library
+@each_key_source
+def test_an_endpoint_belongs_to_one_event_loop(library: str, key: dict[str, Any]) -> None:
+    made: list[Any] = []
+
+    async def first() -> None:
+        made.append(_endpoint(library, NO_SERVER, **key))
+        if key is PINNED:
+            await made[0].get_key()
+        else:
+            with pytest.raises(TransportError):
+                await made[0].get_key()
+
+    async def second() -> None:
+        for call in (made[0].get_key(), _close(made[0])):
+            with pytest.raises(StateError, match="another event loop"):
+                await call
+
+    with asyncio.Runner() as owner:
+        owner.run(first())
+        with asyncio.Runner() as other:
+            other.run(second())
+        assert not _pool_is_closed(made[0])
+        owner.run(_close(made[0]))
+        assert _pool_is_closed(made[0])

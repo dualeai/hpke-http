@@ -18,9 +18,8 @@ from starlette.requests import Request as StarletteRequest
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from hpke_http import Client, Limits, Method, ProtectedRequest, RequestHead, Response, ServerKey
-from hpke_http.middleware import PinnedKey
 from hpke_http.middleware.fastapi import HPKEMiddleware
-from hpke_http.middleware.httpx import HPKEAsyncClient
+from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.testing import LocalKeys, make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE
 from tests.test_live_sse import live_host
@@ -272,13 +271,14 @@ async def test_cancelled_httpx_async_source_closes_without_end() -> None:
         await request.aread()
         pytest.fail("source must be cancelled before END")
 
-    async with HPKEAsyncClient(
-        PinnedKey(keys.server_public_key),
-        PSK,
-        PSK_ID,
-        transport=httpx.MockTransport(transport),
-        endpoint="https://api.example.test/protected",
-    ) as client:
+    async with (
+        HPKEEndpoint(
+            "https://api.example.test/protected",
+            pinned_key=keys.server_public_key,
+            transport=httpx.MockTransport(transport),
+        ) as endpoint,
+        HPKEAsyncClient(endpoint, PSK, PSK_ID) as client,
+    ):
         task = asyncio.create_task(client.post("https://api.example.test/upload", content=source()))
         await asyncio.wait_for(entered.wait(), 2)
         task.cancel()
@@ -353,15 +353,11 @@ async def test_file_backed_httpx_upload_over_64_mib_over_tls(tmp_path: Path, mon
         expected_authority="api.example.test",
     )
     async with live_host(middleware, tmp_path) as (endpoint, tls):
-        async with HPKEAsyncClient(
-            PinnedKey(keys.server_public_key),
-            PSK,
-            PSK_ID,
-            target_origin="https://api.example.test",
-            verify=tls,
-            endpoint=endpoint,
-            timeout=90,  # the wait_for below bounds the call; httpx's 5 s read timeout fails on a busy machine
-        ) as client:
+        async with (
+            # The wait_for below bounds the call. The 5 s read timeout of HTTPX fails on a busy machine.
+            HPKEEndpoint(endpoint, pinned_key=keys.server_public_key, verify=tls, timeout=90) as source,
+            HPKEAsyncClient(source, PSK, PSK_ID, target_origin="https://api.example.test") as client,
+        ):
             with path.open("rb") as upload:
                 response = await asyncio.wait_for(
                     client.post("https://api.example.test/upload", data={"note": "one"}, files={"upload": upload}), 90
