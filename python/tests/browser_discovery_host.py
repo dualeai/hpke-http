@@ -17,7 +17,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request as StarletteRequest
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.websockets import WebSocket
 
+from hpke_http import _native
 from hpke_http.middleware.fastapi import HPKEMiddleware
 from hpke_http.testing import make_local_keys
 
@@ -82,6 +84,16 @@ def write_certificate(key_path: Path, cert_path: Path) -> None:
     cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
 
 
+async def serve_socket(websocket: WebSocket) -> None:
+    """Send each message back."""
+    if websocket.url.path != "/live" or websocket.headers.get("authorization") != "Bearer inner-only":
+        await websocket.close()
+        return
+    await websocket.accept(subprotocol=websocket.scope["subprotocols"][0])
+    while (message := await websocket.receive())["type"] == "websocket.receive":
+        await websocket.send({**message, "type": "websocket.send"})
+
+
 async def main(directory: Path) -> None:
     cert_path = directory / "cert.pem"
     key_path = directory / "key.pem"
@@ -89,6 +101,9 @@ async def main(directory: Path) -> None:
     probe: Probe
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "websocket":
+            await serve_socket(WebSocket(scope, receive, send))
+            return
         if scope.get("path") == "/stats":
             body = json.dumps(
                 {
@@ -158,6 +173,8 @@ async def main(directory: Path) -> None:
         ssl_keyfile=str(key_path),
         lifespan="off",
         log_level="error",
+        ws_max_size=_native.MAX_CLIENT_MESSAGE,
+        ws_per_message_deflate=False,
     )
     server = uvicorn.Server(config)
     task = asyncio.create_task(server.serve())

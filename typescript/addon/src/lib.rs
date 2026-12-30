@@ -15,10 +15,11 @@
 
 #[path = "../../native/src/boundary.rs"]
 mod boundary;
+mod socket;
 
 use boundary::{
     Fault, PartData, consumed_error, key_pairs, limits, parse_headers, read, request_head,
-    serialize_headers, text, unix_seconds,
+    serialize_headers, socket_head, text, unix_seconds,
 };
 use hpke_http as engine;
 use napi::{
@@ -27,6 +28,7 @@ use napi::{
     sys,
 };
 use napi_derive::napi;
+use socket::{AuthenticatedSocket, SocketOpening};
 use zeroize::Zeroizing;
 
 type Result<T> = napi::Result<T>;
@@ -263,6 +265,24 @@ impl Client {
         })
     }
 
+    #[napi(catch_unwind)]
+    pub fn connect(
+        &self,
+        authority: String,
+        path: String,
+        headers_json: String,
+        now_unix_s: f64,
+    ) -> Result<SocketOpening> {
+        let head = socket_head(authority, path, &headers_json)?;
+        let (opening, bytes) = live(&self.0)?
+            .connect_at(&head, unix_seconds(now_unix_s)?)
+            .map_err(fail)?;
+        Ok(SocketOpening {
+            bytes,
+            opening: Some(opening),
+        })
+    }
+
     #[napi]
     pub fn free(&mut self) {
         self.0 = None;
@@ -439,6 +459,21 @@ impl Server {
             .map_err(fail)
     }
 
+    #[napi(catch_unwind, js_name = "authenticate_socket")]
+    pub fn authenticate_socket(
+        &self,
+        start: &mut RequestStart,
+        psk: Option<Uint8ArraySlice<'_>>,
+        now_unix_s: f64,
+    ) -> Result<AuthenticatedSocket> {
+        let server = live(&self.0)?;
+        let now = unix_seconds(now_unix_s)?;
+        server
+            .authenticate_socket_at(take(&mut start.start)?, psk.as_deref(), now)
+            .map(|authenticated| AuthenticatedSocket(Some(authenticated)))
+            .map_err(fail)
+    }
+
     #[napi]
     pub fn free(&mut self) {
         self.0 = None;
@@ -489,6 +524,15 @@ pub struct RequestStart {
 
 #[napi]
 impl RequestStart {
+    #[napi(factory, catch_unwind, js_name = "from_message")]
+    pub fn from_message(message: &[u8]) -> Result<Self> {
+        let start = engine::RequestStart::from_message(message).map_err(fail)?;
+        Ok(Self {
+            used: 0,
+            start: Some(start),
+        })
+    }
+
     #[napi(getter)]
     pub fn used(&self) -> u32 {
         self.used

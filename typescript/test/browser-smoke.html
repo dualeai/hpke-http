@@ -9,6 +9,7 @@
     Server,
     StartReader,
     createHpkeFetch,
+    createHpkeWebSocket,
     generateKeyPair,
     initialize,
   } from "../dist/browser.js";
@@ -20,6 +21,7 @@
   let overflowFetch;
   let discoveryFetch;
   let discoverySource;
+  let HpkeWebSocket;
   let badDiscoveryFetch;
   let badDiscoverySource;
   let server;
@@ -229,6 +231,29 @@
     if (uploaded.status !== 200 || (await uploaded.text()) !== "browser-form-upload-ok") {
       throw new Error("browser FormData did not reach the app with its field");
     }
+    HpkeWebSocket = createHpkeWebSocket({
+      endpoint: discoverySource, targetOrigin: "https://api.example.test", psk, pskId,
+    });
+    const result = (socket, type) => new Promise((resolve, reject) => {
+      socket.addEventListener(type, resolve, { once: true });
+      if (type !== "error") socket.addEventListener("error", (event) => reject(event.error), { once: true });
+    });
+    const socket = new HpkeWebSocket("wss://api.example.test/live", {
+      protocols: ["echo"], headers: { authorization: "Bearer inner-only" },
+    });
+    socket.binaryType = "arraybuffer";
+    await result(socket, "open");
+    if (socket.protocol !== "echo") throw new Error("the app did not get the subprotocol or the bearer token");
+    socket.send("h\u00e9llo");
+    if ((await result(socket, "message")).data !== "h\u00e9llo") throw new Error("the text message changed");
+    socket.send(new Uint8Array(200_000).fill(7));
+    const large = new Uint8Array((await result(socket, "message")).data);
+    if (large.length !== 200_000 || large.some((value) => value !== 7)) throw new Error("the large message changed");
+    socket.close(3000, "done");
+    const ended = await result(socket, "close");
+    if (ended.code !== 3000 || !ended.wasClean) throw new Error(`the socket ended with ${ended.code}`);
+    const refused = (await result(new HpkeWebSocket("wss://api.example.test/no-socket"), "error")).error;
+    if (refused.code !== "socket_refused" || refused.statusCode !== 403) throw refused;
     const fault = await globalThis.fetch(`${endpoint}?bad=1`, { credentials: "omit" });
     // A plain refusal has a status and no body.
     if (fault.status !== 400 || (await fault.text()) !== "") {
@@ -265,6 +290,7 @@
     hpkeFetch?.close();
     overflowFetch?.close();
     discoveryFetch?.close();
+    HpkeWebSocket?.close();
     discoverySource?.close();
     badDiscoveryFetch?.close();
     badDiscoverySource?.close();

@@ -76,8 +76,8 @@ export type ResponsePart =
  */
 export interface Limits {
   /**
-   * Body bytes of a finite reply, one SSE event that the server writes, or a request body that the
-   * library holds whole: `Client.protect` and `readToEnd`.
+   * Body bytes of a finite reply, one SSE event that the server writes, one received message of a socket, or a
+   * request body that the library holds whole: `Client.protect` and `readToEnd`.
    */
   readonly maxBodyLength?: number;
 
@@ -112,7 +112,7 @@ export interface KeyPair {
  * Each failure code of this package. The README lists them with their meaning.
  *
  * The first group comes from the Rust engine (`rust/hpke-http/src/error.rs`), the second from this package, and the
- * third from the Fetch adapter.
+ * third from the Fetch and WebSocket adapters.
  */
 export type HpkeErrorCode =
   | "invalid_configuration"
@@ -140,6 +140,9 @@ export type HpkeErrorCode =
   | "outer_status"
   | "outer_content_type"
   | "outer_content_encoding"
+  | "outer_subprotocol"
+  | "outer_closed"
+  | "socket_refused"
   | "inner_content_encoding"
   | "invalid_inner_response"
   | "discovery_network"
@@ -156,14 +159,22 @@ export type HpkeErrorCode =
 export class HpkeError extends Error {
   /** Stable language-neutral failure code. */
   public readonly code: HpkeErrorCode;
-  /** HTTP status of a refused key GET or POST. Only `discovery_status` and `outer_status` set it. */
+  /** HTTP status of a refused key GET, POST or socket: `discovery_status`, `outer_status` and `socket_refused`. */
   public readonly statusCode?: number;
+  /** Close code of the server for `outer_closed`, or the code for your own Close after `SocketReader.read`. */
+  public readonly closeCode?: number;
+  /** The whole reply in place of a socket. Only `socket_refused` sets it. */
+  public readonly response?: globalThis.Response;
 
-  public constructor(code: HpkeErrorCode, message: string, options?: ErrorOptions & { readonly statusCode?: number }) {
+  public constructor(code: HpkeErrorCode, message: string, options?: ErrorOptions & {
+    readonly statusCode?: number; readonly closeCode?: number; readonly response?: globalThis.Response;
+  }) {
     super(message, options);
     this.name = "HpkeError";
     this.code = code;
     if (options?.statusCode !== undefined) { this.statusCode = options.statusCode; }
+    if (options?.closeCode !== undefined) { this.closeCode = options.closeCode; }
+    if (options?.response !== undefined) { this.response = options.response; }
   }
 }
 
@@ -171,17 +182,22 @@ export class HpkeError extends Error {
  * The server refuses a request. This error has what you send to the client.
  *
  * Without `reply`, send a plain reply with `status` and no body. With it, send `reply` as the body of an outer reply
- * with status 200 and the type `RESPONSE_MEDIA_TYPE`; `status` is the status inside. `code` is for the log of the
- * server: do not send it.
+ * with status 200 and the type `RESPONSE_MEDIA_TYPE`; `status` is the status inside. For a socket, send `reply` as one
+ * message, if there is one, and close the outer WebSocket with `closeCode`. `code` is for the log of the server: do not
+ * send it.
  */
 export class RefusalError extends HpkeError {
   /** Status of the plain reply, or of the reply inside `reply`. */
   public readonly status: number;
   /** Protected reply, if the start of the request opened. */
   public readonly reply: Uint8Array | undefined;
+  /** Code for the outer WebSocket. */
+  declare public readonly closeCode: number;
 
-  public constructor(code: HpkeErrorCode, message: string, status: number, reply: Uint8Array | undefined) {
-    super(code, message);
+  public constructor(
+    code: HpkeErrorCode, message: string, status: number, reply: Uint8Array | undefined, closeCode: number,
+  ) {
+    super(code, message, { closeCode });
     this.name = "RefusalError";
     this.status = status;
     this.reply = reply;
@@ -200,6 +216,12 @@ type NativeModule = Omit<typeof Native, "__napiBindingTarget">;
 interface Facts {
   readonly maxKeyRecordLength: number;
   readonly defaultMaxBodyLength: number;
+  /** The wait for the Close of the peer. */
+  readonly socketCloseSeconds: number;
+  /** The quiet time before a ping. */
+  readonly socketPingSeconds: number;
+  /** The pings with no answer that end a socket. */
+  readonly socketPings: number;
   readonly methods: readonly string[];
   readonly connectionFields: readonly string[];
 }
@@ -209,7 +231,8 @@ let engineFacts: Facts | undefined;
 
 /** @internal */
 export function installNative(module: NativeModule): void {
-  const [version, keyRecord, body, methods = "", ...connectionFields] = module.facts().split(" ");
+  const [version, keyRecord, body, socketClose, socketPing, socketPings, methods = "", ...connectionFields] =
+    module.facts().split(" ");
   if (version !== PACKAGE_VERSION) {
     throw new HpkeError("initialization_failed", `hpke-http ${PACKAGE_VERSION} has an engine of version ${String(version)}`);
   }
@@ -220,6 +243,9 @@ export function installNative(module: NativeModule): void {
   engineFacts = {
     maxKeyRecordLength: Number(keyRecord),
     defaultMaxBodyLength: Number(body),
+    socketCloseSeconds: Number(socketClose),
+    socketPingSeconds: Number(socketPing),
+    socketPings: Number(socketPings),
     methods: methods.split(","),
     connectionFields,
   };
@@ -469,6 +495,19 @@ export class Client {
   }
 
   /**
+   * Start a socket. Open an outer WebSocket with the subprotocol `SOCKET_PROTOCOL`, send `first` as a binary message,
+   * and give the first message of the server to `opening`. Send nothing more before its answer.
+   *
+   * @throws {@link HpkeError} with `expired_key`, `invalid_configuration` for an invalid field, or `limit_exceeded`.
+   */
+  public connect(head: SocketHead): { readonly first: Uint8Array; readonly opening: SocketOpening } {
+    const native = this.#handle.call((client) => client.connect(
+      head.authority, head.path, encodeHeaders(head.headers), currentUnixSeconds(),
+    ));
+    return { first: native.take_bytes(), opening: new SocketOpening(native) };
+  }
+
+  /**
    * Release native credential copies. This method is idempotent.
    *
    * It cannot clear arrays that the caller passed to the constructor.
@@ -594,6 +633,16 @@ export class RequestStart {
     requestStarts.set(this, new Handle(native));
   }
 
+  /**
+   * Read the first message of a client socket. It holds the whole start.
+   *
+   * @throws {@link RefusalError} with no `reply` and the `closeCode` 4400.
+   */
+  public static fromMessage(message: Uint8Array): RequestStart {
+    const bytes = bodyBytes(message);
+    return new RequestStart(callNative(() => requireNative().RequestStart.from_message(bytes)));
+  }
+
   /** Drop the request. */
   public close(): void { requestStarts.get(this)?.free(); }
 }
@@ -682,12 +731,26 @@ export class Server {
    * `entropy_unavailable`. With a `reply` for a request that opens and is not good.
    */
   public authenticate(start: RequestStart, psk: Uint8Array | undefined): Authenticated {
+    return new Authenticated(this.#open(start, psk, (server, ...rest) => server.authenticate(...rest)));
+  }
+
+  /**
+   * {@link authenticate} for a socket. Give it a start of {@link RequestStart.fromMessage}.
+   *
+   * @throws {@link RefusalError} as {@link authenticate} does.
+   */
+  public authenticateSocket(start: RequestStart, psk: Uint8Array | undefined): AuthenticatedSocket {
+    return new AuthenticatedSocket(this.#open(start, psk, (server, ...rest) => server.authenticate_socket(...rest)));
+  }
+
+  #open<T>(
+    start: RequestStart, psk: Uint8Array | undefined,
+    work: (server: Native.Server, native: Native.RequestStart, psk: Uint8Array | undefined, now: number) => T,
+  ): T {
     const secret = psk === undefined ? undefined : ownedBytes(psk, "psk");
     const handle = requestStarts.get(start);
-    if (handle === undefined) { throw new TypeError("start must come from a StartReader"); }
-    return new Authenticated(this.#handle.call((server) =>
-      handle.end((native) => server.authenticate(native, secret, currentUnixSeconds())),
-    ));
+    if (handle === undefined) { throw new TypeError("start must be a RequestStart"); }
+    return this.#handle.call((server) => handle.end((native) => work(server, native, secret, currentUnixSeconds())));
   }
 
   /** Release the native private-key copies. This method is idempotent and cannot clear key text that the caller holds. */
@@ -848,6 +911,257 @@ export class ResponseWriter {
   public close(): void { this.#handle.free(); }
 }
 
+/** The head of a socket request: from the app on the client, and checked on the server. */
+export interface SocketHead {
+  /** RFC 3986 host and optional decimal port, without user information. */
+  readonly authority: string;
+
+  /** Absolute path plus optional query. */
+  readonly path: string;
+
+  /**
+   * Ordered fields, such as `sec-websocket-protocol`. On the server, the first two are the `date` and the
+   * `sec-websocket-version` that the client library wrote.
+   */
+  readonly headers?: readonly Header[];
+}
+
+/** The two directions of an open socket. Send each message of `writer` in this order. */
+export interface SocketDirections {
+  /** Reads the messages of the peer. */
+  readonly reader: SocketReader;
+  /** Writes the messages of this side. */
+  readonly writer: SocketWriter;
+}
+
+/**
+ * The answer of a server to a socket request.
+ *
+ * - `open`: the socket is open. `headers` has the fields of the answer.
+ * - `refused`: the app or the server refused it with a whole reply. The server closes the outer WebSocket.
+ */
+export type SocketAnswer =
+  | ({ readonly kind: "open"; readonly headers: readonly Header[] } & SocketDirections)
+  | ({ readonly kind: "refused" } & Response);
+
+/**
+ * What a {@link SocketReader} gives.
+ *
+ * - `text` and `binary`: a whole message.
+ * - `ping`: send `writer.pong(bytes)`.
+ * - `pong`: the answer to a ping.
+ * - `too-long`: a message is over `maxBodyLength`. End the socket with the code 1009. The reader gives no message
+ *   after it, but still gives the `close` of the peer.
+ * - `close`: the peer ended its direction. Reply with a Close, if you did not send one.
+ */
+export type SocketEvent =
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "binary" | "ping" | "pong"; readonly bytes: Uint8Array }
+  | { readonly kind: "too-long" }
+  | { readonly kind: "close"; readonly code: number | undefined; readonly reason: string };
+
+// A byte order mark is part of the message.
+const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
+
+function socketEvent(part: Native.Part): SocketEvent {
+  switch (part.kind) {
+    case 4:
+      return { kind: "text", text: utf8.decode(part.bytes) };
+    case 5:
+      return { kind: "binary", bytes: part.bytes };
+    case 6:
+      return { kind: "ping", bytes: part.bytes };
+    case 7:
+      return { kind: "pong", bytes: part.bytes };
+    case 8:
+      return { kind: "too-long" };
+    default:
+      return { kind: "close", code: part.status === 0 ? undefined : part.status, reason: utf8.decode(part.bytes) };
+  }
+}
+
+function socketDirections(answer: Native.SocketAnswer): SocketDirections {
+  return { reader: new SocketReader(answer.take_reader()), writer: new SocketWriter(answer.take_writer()) };
+}
+
+/** A client socket that waits for the first message of the server. */
+export class SocketOpening {
+  readonly #handle: Handle<Native.SocketOpening>;
+
+  public constructor(native: Native.SocketOpening) { this.#handle = new Handle(native); }
+
+  /**
+   * Read the first message of the server. This uses the object up.
+   *
+   * @throws {@link HpkeError} for an answer that is not good. Then send nothing, and close the outer WebSocket
+   * with 4400.
+   */
+  public read(message: Uint8Array): SocketAnswer {
+    const bytes = bodyBytes(message);
+    return unpack(this.#handle.end((native) => native.read(bytes)), (answer): SocketAnswer => {
+      const headers = decodeHeaders(answer.headers_json);
+      return answer.status === 200
+        ? { kind: "open", headers, ...socketDirections(answer) }
+        : { kind: "refused", status: answer.status, headers, body: answer.bytes };
+    });
+  }
+
+  /** Drop the socket. */
+  public close(): void { this.#handle.free(); }
+}
+
+/** A socket request with a good start: {@link Authenticated} for a socket. */
+export class AuthenticatedSocket {
+  readonly #handle: Handle<Native.AuthenticatedSocket>;
+  /** The 32-byte key for one reservation in the replay store. */
+  public readonly replayId: Uint8Array;
+  /** See {@link Authenticated.retainUntil}. */
+  public readonly retainUntil: number;
+
+  public constructor(native: Native.AuthenticatedSocket) {
+    this.#handle = new Handle(native);
+    this.replayId = native.replay_id;
+    this.retainUntil = native.retain_until;
+  }
+
+  /**
+   * Give the answer of the replay store. This uses the object up.
+   *
+   * `accepted` is `true` only if the store had no entry for `replayId` and holds it now.
+   *
+   * @throws {@link RefusalError} with a `reply`.
+   */
+  public admit(options: { readonly accepted: boolean }): AdmittedSocket {
+    const accepted = isAccepted(options.accepted);
+    return new AdmittedSocket(this.#handle.end((native) => native.admit(accepted, currentUnixSeconds())));
+  }
+
+  /** Return a refusal with only a status, for example 503 for a store that fails. This uses the object up. */
+  public refuse(status: number): Uint8Array {
+    const checked = checkStatus(status);
+    return this.#handle.end((native) => native.refuse(checked));
+  }
+
+  /** Drop the request. */
+  public close(): void { this.#handle.free(); }
+}
+
+/**
+ * A socket request that the replay store accepted. Compare `head.authority` with your policy, and ask the app.
+ *
+ * An answer that is not valid gives an error and keeps the object, so you can send another one.
+ */
+export class AdmittedSocket {
+  readonly #handle: Handle<Native.AdmittedSocket>;
+  /** Checked head. */
+  public readonly head: Required<SocketHead>;
+
+  public constructor(native: Native.AdmittedSocket) {
+    this.#handle = new Handle(native);
+    this.head = { authority: native.authority, path: native.path, headers: decodeHeaders(native.headers_json) };
+  }
+
+  /**
+   * Open the socket. Send `first`, then the messages of `writer`.
+   *
+   * @param headers - Fields of the answer, such as the `sec-websocket-protocol` that the app chose.
+   */
+  public accept(headers: readonly Header[] = []): { readonly first: Uint8Array } & SocketDirections {
+    const answer = this.#handle.call((native) => native.accept(encodeHeaders(headers)));
+    this.close();
+    return unpack(answer, (native) => ({ first: native.bytes, ...socketDirections(native) }));
+  }
+
+  /**
+   * Refuse the socket with a whole reply. Send the bytes in one message, and close the outer WebSocket with 1000.
+   *
+   * @param status - From 300 through 599.
+   */
+  public refuse(status: number, headers: readonly Header[] = [], body: Uint8Array = EMPTY_BYTES): Uint8Array {
+    const [checked, bytes] = [checkStatus(status), bodyBytes(body)];
+    const reply = this.#handle.call((native) => native.refuse(checked, encodeHeaders(headers), bytes));
+    this.close();
+    return reply;
+  }
+
+  /** Drop the request. */
+  public close(): void { this.#handle.free(); }
+}
+
+/** Reads the messages of the peer, one outer message for each call. */
+export class SocketReader {
+  readonly #handle: Handle<Native.SocketReader>;
+
+  public constructor(native: Native.SocketReader) { this.#handle = new Handle(native); }
+
+  /**
+   * Read one outer message. `undefined`: a message goes on. Give an empty array for a text message, which is a fault.
+   *
+   * @throws {@link HpkeError} with a `closeCode` for bytes that are not good. Send `writer.end(closeCode)` if you
+   * did not end this direction, then close the outer WebSocket with 4400. The reader is closed.
+   */
+  public read(message: Uint8Array): SocketEvent | undefined {
+    const bytes = bodyBytes(message);
+    const part = this.#handle.step((reader) => reader.read(bytes));
+    return part === undefined ? undefined : unpack(part, socketEvent);
+  }
+
+  /** The key of the peer is near its limit: see {@link SocketWriter.nearLimit}. */
+  public get nearLimit(): boolean { return this.#handle.call((reader) => reader.near_limit); }
+
+  /** Stop reading. */
+  public close(): void { this.#handle.free(); }
+}
+
+/** Writes the messages of one side. Each result is one outer binary message, or a list of them. */
+export class SocketWriter {
+  readonly #handle: Handle<Native.SocketWriter>;
+
+  public constructor(native: Native.SocketWriter) { this.#handle = new Handle(native); }
+
+  /** Protect one whole message. A long one gives many outer messages. Send them in this order. */
+  public send(message: string | Uint8Array): Uint8Array[] {
+    const isText = typeof message === "string";
+    const data = isText ? new TextEncoder().encode(message) : bodyBytes(message);
+    return this.#handle.call((writer) => writer.send(isText, data));
+  }
+
+  /** Protect a ping with at most 125 bytes. The peer replies with a pong. */
+  public ping(data: Uint8Array = EMPTY_BYTES): Uint8Array {
+    const bytes = bodyBytes(data);
+    return this.#handle.call((writer) => writer.ping(bytes));
+  }
+
+  /** Reply to a ping with its data. */
+  public pong(data: Uint8Array): Uint8Array {
+    const bytes = bodyBytes(data);
+    return this.#handle.call((writer) => writer.pong(bytes));
+  }
+
+  /**
+   * End this direction with a Close, and close the writer.
+   *
+   * @param code - 1000 to 1003, 1007 to 1014, or 3000 to 4999. `undefined` sends a Close with no code.
+   * @param reason - At most 123 bytes of UTF-8, and none without a code.
+   * @throws {@link HpkeError} with `invalid_configuration` for another code or a longer reason. The writer stays open.
+   */
+  public end(code?: number, reason = ""): Uint8Array {
+    const checked = code === undefined ? undefined : wholeNumber(code, "code", 0, 65_535);
+    const bytes = this.#handle.call((writer) => writer.end(checked, reason));
+    this.close();
+    return bytes;
+  }
+
+  /**
+   * Whether the key of this direction is near its limit. A server then ends the socket with the code 1001, and the
+   * client opens a new one. A server also does this before the socket is one hour old.
+   */
+  public get nearLimit(): boolean { return this.#handle.call((writer) => writer.near_limit); }
+
+  /** Stop with no Close. The peer then sees a cut. */
+  public close(): void { this.#handle.free(); }
+}
+
 const EMPTY_BYTES = new Uint8Array();
 
 // The input of one native call.
@@ -940,11 +1254,13 @@ function mapNativeError(error: unknown): Error {
   if (raw === undefined) {
     return error instanceof Error ? error : new HpkeError("native_error", String(error));
   }
-  const [, code, status, reply = "", message = ""] = /^([a-z_]+)\n(?:(\d{3}) ([0-9a-f]*)\n)?([^]*)$/.exec(raw) ?? [];
+  const [, code, status, closeCode, reply = "", message = ""] =
+    /^([a-z_]+)\n(?:(\d+) (\d+) ([0-9a-f]*)\n)?([^]*)$/.exec(raw) ?? [];
   if (code === undefined) { return new HpkeError("native_error", raw); }
   if (status === undefined) { return new HpkeError(code as HpkeErrorCode, message); }
+  if (status === "0") { return new HpkeError(code as HpkeErrorCode, message, { closeCode: Number(closeCode) }); }
   const bytes = reply === "" ? undefined : fromHex(reply);
-  return new RefusalError(code as HpkeErrorCode, message, Number(status), bytes);
+  return new RefusalError(code as HpkeErrorCode, message, Number(status), bytes, Number(closeCode));
 }
 
 function fromHex(digits: string): Uint8Array {

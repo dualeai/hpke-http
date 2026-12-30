@@ -570,10 +570,15 @@ test("an error of the native module has one stable form", async () => {
     ["assertion `left == right` failed\n  left: 1\n right: 2", { name: "HpkeError", code: "native_error" }],
     ["index out of bounds", { name: "HpkeError", code: "native_error" }],
     ["limit_exceeded\nlimit exceeded", { name: "HpkeError", code: "limit_exceeded", message: "limit exceeded" }],
-    ["limit_exceeded\n400 \nlimit exceeded", {
-      name: "RefusalError", code: "limit_exceeded", message: "limit exceeded", status: 400, reply: undefined,
+    ["limit_exceeded\n400 4400 \nlimit exceeded", {
+      name: "RefusalError", code: "limit_exceeded", message: "limit exceeded", status: 400, reply: undefined, closeCode: 4400,
     }],
-    ["replay_rejected\n409 00ff\nreplay", { name: "RefusalError", code: "replay_rejected", status: 409, reply: Uint8Array.of(0, 255) }],
+    ["replay_rejected\n409 1000 00ff\nreplay", {
+      name: "RefusalError", code: "replay_rejected", status: 409, reply: Uint8Array.of(0, 255), closeCode: 1000,
+    }],
+    ["malformed_envelope\n0 1007 \nbad text", {
+      name: "HpkeError", code: "malformed_envelope", message: "bad text", closeCode: 1007,
+    }],
   ]) {
     for (thrown of [text, Object.assign(new Error(text), { code: "GenericFailure" })]) {
       assert.throws(() => facade.generateKeyPair(KEY_ID), expected);

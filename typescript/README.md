@@ -15,6 +15,8 @@ secret pre-shared key (PSK).
 - Make a Fetch function with `createHpkeFetch`, and call it as you call `fetch`.
   Each call returns a standard `Response`.
 - Upload a `Blob`, `FormData`, or a body stream.
+- Open protected WebSockets with `createHpkeWebSocket`, a class with the shape of the
+  platform's `WebSocket`.
 - Read complete replies after all checks pass, or live server-sent events (SSE)
   as they arrive, each part checked.
 - Trust only server keys that your root key signed, or pin the server key.
@@ -39,7 +41,7 @@ version 6 cannot talk to it.
 | Runtime | Import from |
 | --- | --- |
 | Node.js 24 and 26 on Linux (glibc or musl) and macOS, x64 and arm64 | `@dualeai/hpke-http/node` |
-| Browser with WebAssembly, Fetch, Web Crypto, and Web Streams | `@dualeai/hpke-http/browser` |
+| Browser with WebAssembly, Fetch, Web Crypto, Web Streams, and WebSocket | `@dualeai/hpke-http/browser` |
 
 - Import from one of these two paths: the package has no root export.
 - Use `import`, not `require()`: the package is an ES module only.
@@ -177,6 +179,42 @@ parses it under the
 - To continue after the stream ends or fails, send a new request: the package does
   not reconnect. The browser's `EventSource` cannot use this adapter.
 
+## Open a WebSocket
+
+`createHpkeWebSocket` makes a class that you use as the platform's `WebSocket`. It takes
+the same options as `createHpkeFetch`, so both can share one `HpkeEndpoint`:
+
+```ts
+import { HpkeErrorEvent, createHpkeWebSocket } from "@dualeai/hpke-http/browser";
+
+const HpkeWebSocket = createHpkeWebSocket({ endpoint, psk, pskId });
+const socket = new HpkeWebSocket("wss://api.example.test/live", {
+  protocols: ["chat"],
+  headers: { authorization: `Bearer ${token}` }, // Encrypted, also in a browser
+});
+socket.onopen = () => socket.send("hello");
+socket.onmessage = (event) => console.log(event.data);
+socket.onerror = (event) => {
+  if (event instanceof HpkeErrorEvent) console.error(event.error);
+};
+socket.onclose = (event) => console.log(event.code, event.wasClean);
+```
+
+You can also give the class to a library that takes a WebSocket class. The differences from
+the platform:
+
+- The second argument can have `headers` next to `protocols`.
+- The `error` event says what failed. If the app refuses the socket, `error.code` is
+  `socket_refused`, and `error.response` is a `Response` with its reply.
+- `send` takes text, an `ArrayBuffer`, or a view, but no `Blob`.
+- `bufferedAmount` counts the encrypted bytes.
+- A lost socket gives an `error` event, and then a `close` event with the code 1006.
+
+`maxBodyLength` limits each received message. The class answers and sends pings itself, but
+does not connect again: a server ends each socket with the code 1001 before it is one hour
+old. `openTimeoutMs` limits the time from the end of the key GET to the answer of the app
+(30 seconds by default). `HpkeWebSocket.close()` cuts all its sockets.
+
 ## Pinned keys
 
 To skip the GET, give the text of the server public key file. Close both objects
@@ -232,11 +270,12 @@ the server key until the key's **lease** ends (one hour by default; the key reco
 sets it).
 
 - The URL of `HpkeEndpoint`: a full HTTPS URL with no query, fragment, or credentials.
-- `targetOrigin`, for `createHpkeFetch`: set it when the app origin differs from the
+- `targetOrigin`, for both clients: set it when the app origin differs from the
   endpoint origin. For a gateway, pair `targetOrigin: "https://service.example.test:8443"`
   with `expected_authority="service.example.test:8443"` in the Python middleware.
 - `fetch`: your own function must obey `signal` and return decoded bytes, as native
   Fetch does.
+- `webSocket`: your own class for the outer WebSocket.
 - `getTimeoutMs`, for `HpkeEndpoint`: the limit of the key GET only, above 0 and at
   most 2,147,483,647, 10 seconds by default. After it, the call rejects with a
   `DOMException` named `TimeoutError`.
@@ -286,15 +325,16 @@ Use `'wasm-unsafe-eval'` in `script-src` to allow WASM without JavaScript
 ## Limits
 
 Give the client and the server the same limits: they do not exchange them. Pass one
-object to `Client` or `Server`, or as the option `limits` to `createHpkeFetch`. The
-`Limits` type gives each field, with its default and hard maximum:
+object to `Client` or `Server`, or as the option `limits` to `createHpkeFetch` or
+`createHpkeWebSocket`. The `Limits` type gives each field, with its default and hard maximum:
 
 ```ts
 const limits = { maxRequestBytes: 64 * 1024 * 1024, maxBodyLength: 4 * 1024 * 1024 };
 ```
 
 `maxRequestBytes` limits each request body. `maxBodyLength` limits finite replies,
-each SSE event that a server writes, and a request body that the library holds whole:
+each SSE event that a server writes, each received WebSocket message, and a request body
+that the library holds whole:
 `Client.protect()` and `readToEnd()`. It also sets the
 [browser upload choice](#upload-a-file-or-body-stream).
 
@@ -435,6 +475,47 @@ For SSE, call `const { first, writer } = right.begin(200, headers)`, and send `f
    endings.
 3. Send `writer.finish()`, then end the outer HTTP body. On an early end, close `writer`.
 
+### Serve a WebSocket
+
+Use the WebSocket server of your choice for the outer socket. Accept the subprotocol
+`SOCKET_PROTOCOL`, set the message limit to `MAX_CLIENT_MESSAGE` bytes, turn compression
+off, and check the outer path. All messages are binary. `outer` is the outer socket, and
+`runApp` gets the messages:
+
+```ts
+function onFirstMessage(message: Uint8Array): void {
+  try {
+    const start = RequestStart.fromMessage(message);
+    const authenticated = server.authenticateSocket(start, findPsk(start.pskId));
+    const accepted = replayStore.reserveIfAbsent(authenticated.replayId, authenticated.retainUntil);
+    const socket = authenticated.admit({ accepted });
+    if (!targetIsAllowed(socket.head)) {
+      outer.send(socket.refuse(421));
+      return outer.close(1000);
+    }
+    const { first, reader, writer } = socket.accept();
+    outer.send(first);
+    runApp(reader, writer);
+  } catch (error) {
+    if (!(error instanceof RefusalError)) throw error;
+    if (error.reply) outer.send(error.reply);
+    outer.close(error.closeCode);
+  }
+}
+```
+
+- **Receive:** `reader.read(message)` gives a `SocketEvent`, or `undefined` while a message
+  goes on. Reply to `ping` with `writer.pong(bytes)`, to `too-long` with `writer.end(1009)`,
+  and to `close` with `writer.end(code)`.
+- **Send:** `writer.send(message)` gives a list of outer messages. Send them in this order.
+- **End:** send `writer.end(code, reason)`. Close the outer socket with 1000 when both sides
+  sent a Close.
+- **Fault:** if `reader.read` throws, send `writer.end(error.closeCode)`, and close the outer
+  socket with 4400.
+- **Timers:** you own the time limits, the pings, and the one-hour limit of the
+  [socket rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#socket). Also end
+  a socket with the code 1001 when `reader.nearLimit` or `writer.nearLimit` is `true`.
+
 ## Errors and lifecycle
 
 An app 4xx or 5xx is a normal `Response`: check `ok` or `status`. The server library can
@@ -444,16 +525,16 @@ A failed call rejects with one of these:
 
 | Error | Meaning |
 | --- | --- |
-| `HpkeError` | An error of the package. Its `code` is one of the [error codes](https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes), and the type `HpkeErrorCode` lists them. `statusCode` is set for `discovery_status` and `outer_status`. |
-| `RefusalError` | A kind of `HpkeError`, for low-level servers: `status` and `reply` are what you send |
+| `HpkeError` | An error of the package. Its `code` is one of the [error codes](https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes), and the type `HpkeErrorCode` lists them. `statusCode` is set for `discovery_status`, `outer_status`, and `socket_refused`, and `closeCode` for `outer_closed`. |
+| `RefusalError` | A kind of `HpkeError`, for low-level servers: `status` and `reply` are what you send. For a WebSocket, `closeCode` is the code of the outer socket. |
 | `TypeError` | An argument has the wrong type, or native Fetch refused the input |
 | The reason of your `signal` | Often `AbortError` or `TimeoutError`. See [timeouts](#timeouts). |
-| `DOMException` named `TimeoutError` | The key GET reached `getTimeoutMs` |
+| `DOMException` named `TimeoutError` | The key GET reached `getTimeoutMs`, or a WebSocket reached `openTimeoutMs` |
 
 The [table of error codes](https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes) gives the cause and the check for each `code`.
 
 Call `close()` on each client, server, endpoint, writer, reader, request stage, response
-right, and `HpkeFetch` when you finish. A second call has no effect. Do not rely on
+right, Fetch function, and WebSocket class when you finish. A second call has no effect. Do not rely on
 garbage collection. `close()` releases only the secret copies that the library
 holds, so clear your secret `Uint8Array` values after use. JavaScript cannot erase
 text, such as a private key file: keep few copies of it.

@@ -1,5 +1,5 @@
 import { Client, HpkeError, ServerKey, checkTrustedRoots, maximumBodyLength, normalizeLimits, ownedBytes, requireFacts, stateError } from "./index.js";
-import type { Header, Limits, Method, RequestHead, ResponsePart, ResponseReader } from "./index.js";
+import type { Header, Limits, Method, RequestHead, Response, ResponsePart, ResponseReader } from "./index.js";
 
 /** Media type of the outer POST. */
 export const REQUEST_MEDIA_TYPE = "message/vnd.dualeai.hpke-http-req";
@@ -16,6 +16,9 @@ const BODYLESS_RESPONSE_STATUSES = new Set([204, 205, 304]);
 
 /** Fetch-compatible outer transport accepted for dependency injection. */
 export type FetchTransport = typeof globalThis.fetch;
+
+/** WebSocket class accepted for dependency injection. */
+export type WebSocketTransport = new (url: string, protocols: string) => WebSocket;
 
 /** One checked server key with a service-set lease that starts before GET. */
 export interface HpkeKeyLease {
@@ -52,6 +55,8 @@ class KeyLease implements HpkeKeyLease {
 interface HpkeEndpointTransportOptions {
   /** Function for the key GET and the POST. It must obey `signal`. The default is `globalThis.fetch`. */
   readonly fetch?: FetchTransport;
+  /** Class of the outer WebSocket. The default is `globalThis.WebSocket`. */
+  readonly webSocket?: WebSocketTransport;
   /**
    * Time limit of one key GET in milliseconds, above 0 and at most 2,147,483,647.
    * The default is 10,000. After this time the call rejects with a `DOMException`
@@ -92,6 +97,8 @@ export type HpkeEndpointOptions = HpkeEndpointRootOptions | HpkeEndpointPinnedOp
 export class HpkeEndpoint {
   private readonly endpointUrl: URL;
   private readonly fetchTransport: FetchTransport;
+  /** Class of the outer WebSocket. */
+  public readonly webSocket: WebSocketTransport;
   private readonly getTimeoutMs: number;
   private readonly trustedRoots: readonly string[];
   /** The lease of a pinned server key, or `undefined` for a key that the endpoint gives. */
@@ -131,6 +138,7 @@ export class HpkeEndpoint {
     if (typeof this.fetchTransport !== "function") {
       throw new HpkeError("network_error", "native Fetch is unavailable; provide options.fetch");
     }
+    this.webSocket = options.webSocket ?? globalThis.WebSocket;
     this.getTimeoutMs = options.getTimeoutMs ?? 10_000;
     // setTimeout runs at once for a delay above 2^31 - 1 ms (HTML, timer initialization steps).
     if (!Number.isFinite(this.getTimeoutMs) || this.getTimeoutMs <= 0 || this.getTimeoutMs > 2_147_483_647) {
@@ -215,9 +223,9 @@ function waitForCaller<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> 
   });
 }
 
-/** The configuration of one Fetch client. */
-export interface HpkeFetchConfiguration {
-  /** The endpoint, its Fetch function, and its server key. Clients can share it. */
+/** The configuration of `createHpkeFetch`, and a part of that of `createHpkeWebSocket`. */
+export interface HpkeClientConfiguration {
+  /** The endpoint, its outer transports, and its server key. Clients can share it. */
   readonly endpoint: HpkeEndpoint;
 
   /**
@@ -237,6 +245,81 @@ export interface HpkeFetchConfiguration {
 
   /** Optional message limits. Omitted fields use the shared engine defaults. */
   readonly limits?: Limits;
+}
+
+/**
+ * What the Fetch function and the WebSocket class share: the checked configuration, and the start of each call.
+ *
+ * @internal
+ */
+export class ClientCore {
+  public readonly endpoint: HpkeEndpoint;
+  public readonly limits: Limits;
+  /** One stop signal: `close` aborts each step of each call. */
+  public readonly stop = new AbortController();
+  readonly #targetOrigin: string;
+  readonly #psk: Uint8Array;
+  readonly #pskId: Uint8Array;
+
+  public constructor(configuration: HpkeClientConfiguration) {
+    this.limits = normalizeLimits(configuration.limits ?? {});
+    const endpoint: unknown = configuration.endpoint;
+    if (!(endpoint instanceof HpkeEndpoint)) {
+      throw new TypeError("endpoint must be an HpkeEndpoint");
+    }
+    this.endpoint = endpoint;
+    this.#targetOrigin = configuration.targetOrigin === undefined
+      ? endpoint.endpoint.origin
+      : parseTargetOrigin(configuration.targetOrigin);
+    this.#psk = ownedBytes(configuration.psk, "psk");
+    this.#pskId = ownedBytes(configuration.pskId, "pskId");
+    const [psk, pskId] = [this.#psk, this.#pskId];
+    if (psk.byteLength < 32 || pskId.byteLength < 1 || pskId.byteLength > 255 || bytesEqual(psk, pskId)) {
+      throw new HpkeError("invalid_configuration", "invalid PSK or PSK identity");
+    }
+  }
+
+  /** Check the origin of an app URL. */
+  public target(input: string | URL): URL {
+    const target = parseHttpsUrl(input);
+    if (target.origin !== this.#targetOrigin) {
+      throw new HpkeError("invalid_target", "logical target has the wrong HTTPS origin");
+    }
+    return target;
+  }
+
+  /**
+   * Seal the start of a call with a key that is valid after it. A key can reach its end during the seal, or while a
+   * body or a connection arrives, so this gets a new key one time.
+   *
+   * `drop` closes a start that came too late.
+   */
+  public async start<T>(
+    seal: (client: Client) => T, drop: (started: T) => void, signal: AbortSignal,
+  ): Promise<{ readonly started: T; readonly lease: HpkeKeyLease }> {
+    for (let tries = 0; tries < 2; tries += 1) {
+      const lease = await this.endpoint.getKey(signal);
+      throwIfAborted(signal);
+      const client = new Client(lease.serverKey, this.#psk, this.#pskId, this.limits);
+      try {
+        const started = seal(client);
+        if (lease.valid()) { return { started, lease }; }
+        drop(started);
+      } catch (error: unknown) {
+        if (!(error instanceof HpkeError && error.code === "expired_key")) { throw error; }
+      } finally {
+        client.close();
+      }
+    }
+    throw new HpkeError("discovery_expired", "key lifetime ended before the call started");
+  }
+
+  public close(): void {
+    if (!this.stop.signal.aborted) {
+      this.stop.abort(stateError());
+      this.#psk.fill(0);
+    }
+  }
 }
 
 /** A Fetch-shaped client with checked live SSE and finite replies. */
@@ -290,24 +373,10 @@ export interface HpkeFetch {
  * an invalid PSK, ID, or limit, or `TypeError` if `endpoint` is not an
  * `HpkeEndpoint`.
  */
-export function createHpkeFetch(configuration: HpkeFetchConfiguration): HpkeFetch {
-  const limits = normalizeLimits(configuration.limits ?? {});
-  const keySource: unknown = configuration.endpoint;
-  if (!(keySource instanceof HpkeEndpoint)) {
-    throw new TypeError("endpoint must be an HpkeEndpoint");
-  }
-  const transport = keySource.transport;
-  const endpoint = keySource.endpoint;
-  const targetOrigin = configuration.targetOrigin === undefined
-    ? endpoint.origin
-    : parseTargetOrigin(configuration.targetOrigin);
-  const psk = ownedBytes(configuration.psk, "psk");
-  const pskId = ownedBytes(configuration.pskId, "pskId");
-  if (psk.byteLength < 32 || pskId.byteLength < 1 || pskId.byteLength > 255 || bytesEqual(psk, pskId)) {
-    throw new HpkeError("invalid_configuration", "invalid PSK or PSK identity");
-  }
-  // One stop signal: close() aborts the key wait, the body read, the POST, and the live reply of each call.
-  const stop = new AbortController();
+export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFetch {
+  const core = new ClientCore(configuration);
+  const { stop } = core;
+  const { transport, endpoint } = core.endpoint;
 
   const hpkeFetch = async (
     input: RequestInfo | URL,
@@ -321,15 +390,12 @@ export function createHpkeFetch(configuration: HpkeFetchConfiguration): HpkeFetc
     // This shortcut skips the Request constructor and its check for a used body, and a used body with no
     // lock reads as empty below. Throw a TypeError when request.bodyUsed is true.
     // Source: https://fetch.spec.whatwg.org/#dom-request
-    const maxRequestLength = maximumBodyLength(limits);
+    const maxRequestLength = maximumBodyLength(core.limits);
     const request = input instanceof globalThis.Request && init === undefined
       ? input
       : new globalThis.Request(input, init);
     const signal = AbortSignal.any([request.signal, stop.signal]);
-    const target = parseHttpsUrl(request.url);
-    if (target.origin !== targetOrigin) {
-      throw new HpkeError("invalid_target", "logical target has the wrong HTTPS origin");
-    }
+    const target = core.target(request.url);
     const method = parseMethod(request.method);
     const headers = copyEndToEndHeaders(request.headers);
     const head: RequestHead = {
@@ -338,66 +404,39 @@ export function createHpkeFetch(configuration: HpkeFetchConfiguration): HpkeFetc
       path: `${target.pathname}${target.search}`,
       headers,
     };
-    // Each call takes the key of its lease, so that a pinned and a discovered key share one path.
-    let lease = await keySource.getKey(signal);
-    if (stop.signal.aborted) { throw stateError(); }
-    const requestClient = new Client(lease.serverKey, psk, pskId, limits);
-    let envelope: RequestEnvelope | undefined;
-    let finiteBody: Uint8Array | undefined;
-    let streamBody: ReadableStream<Uint8Array> | ReadableStreamDefaultReader<Uint8Array> | undefined;
-    try {
-      if (request.body !== null && isNodeRuntime() && supportsRequestStreaming()) {
-        streamBody = request.body;
-        envelope = makeStreamEnvelope(requestClient.begin(head), request.body, signal, lease);
-      } else if (request.body !== null && !isNodeRuntime()) {
-        const inspected = await inspectBody(request.body, maxRequestLength, signal);
-        if (inspected.kind === "complete") {
-          finiteBody = inspected.body;
-          envelope = makeFiniteEnvelope(requestClient.protect(head, inspected.body));
-        } else if (supportsRequestStreaming()) {
-          streamBody = inspected.reader;
-          try {
-            envelope = makeStreamEnvelope(requestClient.begin(head), inspected.reader, signal, lease, inspected.read);
-          } catch (error: unknown) {
-            if (!isExpiredKey(error)) { cancelReader(inspected.reader, error); }
-            throw error;
-          }
-        } else {
-          cancelReader(inspected.reader, new HpkeError("request_too_large", "body exceeds the byte POST limit"));
-          throw new HpkeError("request_too_large", "body exceeds the byte POST limit");
-        }
-      } else {
-        const body = await readBodyBounded(request.body, maxRequestLength, signal);
-        finiteBody = body;
-        envelope = makeFiniteEnvelope(requestClient.protect(head, body));
-      }
-    } catch (error: unknown) {
-      // The key can expire while the body arrives. A body in memory gets a new key below.
-      if (!isExpiredKey(error)) { throw error; }
-    } finally {
-      requestClient.close();
+    // Without a key, the call must not read the body.
+    await core.endpoint.getKey(signal);
+    const canStream = supportsRequestStreaming();
+    let inspected: InspectedBody;
+    if (request.body === null) {
+      inspected = { kind: "complete", body: new Uint8Array() };
+    } else if (isNodeRuntime() && canStream) {
+      inspected = { kind: "stream", source: request.body };
+    } else {
+      inspected = await inspectBody(request.body, maxRequestLength, signal);
     }
-
-    if (envelope === undefined || !lease.valid()) {
-      const expired = new HpkeError("discovery_expired", "key lifetime ended before protected POST");
-      if (envelope !== undefined) {
-        envelope.close(expired);
-      } else if (streamBody !== undefined) {
-        if ("releaseLock" in streamBody) { cancelReader(streamBody, expired); } else { requestCancel(streamBody, expired); }
-      }
-      if (finiteBody === undefined) { throw expired; }
-      lease = await keySource.getKey(signal);
-      const fresh = new Client(lease.serverKey, psk, pskId, limits);
+    let envelope: RequestEnvelope;
+    if (inspected.kind === "complete") {
+      const { body } = inspected;
+      const { started } = await core.start((client) => client.protect(head, body), ({ reader }) => reader.close(), signal);
+      envelope = makeFiniteEnvelope(started);
+    } else {
+      const { source, read } = inspected;
       try {
-        envelope = makeFiniteEnvelope(fresh.protect(head, finiteBody));
+        if (!canStream) { throw new HpkeError("request_too_large", "body exceeds the byte POST limit"); }
+        const { started, lease } = await core.start((client) => client.begin(head), ({ writer, reader }) => {
+          writer.close();
+          reader.close();
+        }, signal);
+        envelope = makeStreamEnvelope(started, source, signal, lease, read);
       } catch (error: unknown) {
-        throw isExpiredKey(error) ? expired : error;
-      } finally {
-        fresh.close();
-      }
-      if (!lease.valid()) {
-        envelope.close(expired);
-        throw expired;
+        // Only a browser body has parts that are read. For a wrong head, a body that nothing read stays usable.
+        if ("releaseLock" in source) {
+          cancelReader(source, error);
+        } else if (error instanceof HpkeError && error.code === "discovery_expired") {
+          requestCancel(source, error);
+        }
+        throw error;
       }
     }
 
@@ -418,10 +457,10 @@ export function createHpkeFetch(configuration: HpkeFetchConfiguration): HpkeFetc
         if (first === undefined || first.kind === "sse") {
           throw new HpkeError("malformed_envelope", "the reply has no head");
         }
-        const init = { status: first.status, headers: headersToWeb(first.headers) };
         if (first.kind === "finite") {
+          const reply = responseToWeb(method, first);
           pump.close();
-          return new globalThis.Response(responseHasBody(method, first.status) ? toArrayBuffer(first.body) : null, init);
+          return reply;
         }
         const clear = new ReadableStream<Uint8Array>({
           start(controller) {
@@ -446,7 +485,7 @@ export function createHpkeFetch(configuration: HpkeFetchConfiguration): HpkeFetc
             pump.close(reason);
           },
         });
-        return new globalThis.Response(clear, init);
+        return new globalThis.Response(clear, { status: first.status, headers: headersToWeb(first.headers) });
       } catch (error: unknown) {
         pump.close(error);
         throw error;
@@ -457,12 +496,7 @@ export function createHpkeFetch(configuration: HpkeFetchConfiguration): HpkeFetc
     }
   };
 
-  hpkeFetch.close = (): void => {
-    if (!stop.signal.aborted) {
-      stop.abort(stateError());
-      psk.fill(0);
-    }
-  };
+  hpkeFetch.close = (): void => core.close();
   return hpkeFetch;
 }
 
@@ -535,10 +569,6 @@ async function fetchKey(
     }
     throw error;
   }
-}
-
-function isExpiredKey(error: unknown): boolean {
-  return error instanceof HpkeError && error.code === "expired_key";
 }
 
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
@@ -670,12 +700,20 @@ function isNodeRuntime(): boolean {
   return typeof process !== "undefined" && typeof process.versions?.node === "string";
 }
 
+/** A body in memory, or a source to send in parts. `read` has the parts that came out of it before. */
+type InspectedBody =
+  | { readonly kind: "complete"; readonly body: Uint8Array }
+  | {
+    readonly kind: "stream";
+    readonly source: ReadableStream<Uint8Array> | ReadableStreamDefaultReader<Uint8Array>;
+    readonly read?: Uint8Array[];
+  };
+
 async function inspectBody(
   body: ReadableStream<Uint8Array>,
   maximum: number,
   signal: AbortSignal,
-): Promise<{ readonly kind: "complete"; readonly body: Uint8Array } |
-           { readonly kind: "stream"; readonly reader: ReadableStreamDefaultReader<Uint8Array>; readonly read: Uint8Array[] }> {
+): Promise<InspectedBody> {
   throwIfAborted(signal);
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
@@ -712,7 +750,7 @@ async function inspectBody(
           ? [...chunks, next.value]
           : [...chunks, partial.subarray(0, partialLength), next.value];
         transferred = true;
-        return { kind: "stream", reader, read };
+        return { kind: "stream", source: reader, read };
       }
       const chunk = next.value;
       length += chunk.byteLength;
@@ -858,11 +896,14 @@ class ReplyPump {
   }
 }
 
-function responseHasBody(method: Method, status: number): boolean {
-  return method !== "HEAD" && !BODYLESS_RESPONSE_STATUSES.has(status);
+/** @internal */
+export function responseToWeb(method: Method, { status, headers, body }: Response): globalThis.Response {
+  const hasBody = method !== "HEAD" && !BODYLESS_RESPONSE_STATUSES.has(status);
+  return new globalThis.Response(hasBody ? toArrayBuffer(body) : null, { status, headers: headersToWeb(headers) });
 }
 
-function copyEndToEndHeaders(headers: Headers): readonly Header[] {
+/** @internal */
+export function copyEndToEndHeaders(headers: Headers): readonly Header[] {
   const coding = headers.get("content-encoding");
   if (coding !== null && coding.split(",").some((name) => name.trim().toLowerCase() !== "identity")) {
     throw new HpkeError("inner_content_encoding", "logical request supports only identity content coding");
@@ -943,7 +984,7 @@ async function readBodyBounded(
     return inspected.body;
   }
   const error = new HpkeError("request_too_large", "buffered Fetch body exceeds the configured limit");
-  cancelReader(inspected.reader, error);
+  if ("releaseLock" in inspected.source) { cancelReader(inspected.source, error); }
   throw error;
 }
 

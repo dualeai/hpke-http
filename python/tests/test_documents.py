@@ -104,6 +104,15 @@ def test_the_typescript_media_types_are_those_of_the_engine() -> None:
     }
 
 
+def test_each_copy_of_a_socket_value_is_that_of_the_engine() -> None:
+    socket = (ROOT / "typescript/src/websocket.ts").read_text()
+    assert re.findall(r'^export const SOCKET_PROTOCOL = "([^"]+)";', socket, re.MULTILINE) == [_native.SOCKET_PROTOCOL]
+    size = re.findall(r"^export const MAX_CLIENT_MESSAGE = ([\d_]+);", socket, re.MULTILINE)
+    assert [int(value) for value in size] == [_native.MAX_CLIENT_MESSAGE]
+    guide = (ROOT / "python/README.md").read_text()
+    assert re.findall(r"--ws-max-size (\d+)", guide) == [str(_native.MAX_CLIENT_MESSAGE)]
+
+
 def test_each_place_of_the_lowest_python_has_the_version_of_requires_python() -> None:
     pyproject = (ROOT / "python/pyproject.toml").read_text()
     lowest = re.findall(r'^requires-python = ">=3\.(\d+)"$', pyproject, re.MULTILINE)

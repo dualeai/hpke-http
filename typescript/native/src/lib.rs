@@ -3,10 +3,11 @@
 #![forbid(unsafe_code)]
 
 mod boundary;
+mod socket;
 
 use boundary::{
     Fault, PartData, consumed_error, key_pairs, limits, parse_headers, read, request_head,
-    serialize_headers, text, unix_seconds,
+    serialize_headers, socket_head, text, unix_seconds,
 };
 use hpke_http::{
     Admitted, Authenticated, Client, Error, Limits, RequestReader, RequestStart, RequestWriter,
@@ -14,6 +15,7 @@ use hpke_http::{
     TrustedRoots, generate_key_pair, public_key_from_private,
 };
 use js_sys::Uint8Array;
+use socket::{WasmAuthenticatedSocket, WasmSocketOpening};
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 
@@ -269,6 +271,29 @@ impl WasmClient {
             writer: Some(writer),
         })
     }
+
+    /// Start a socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation, key time, entropy, or cryptographic error.
+    pub fn connect(
+        &self,
+        authority: String,
+        path: String,
+        headers_json: &str,
+        now_unix_s: f64,
+    ) -> Result<WasmSocketOpening, JsValue> {
+        let head = socket_head(authority, path, headers_json)?;
+        let (opening, bytes) = self
+            .0
+            .connect_at(&head, unix_seconds(now_unix_s)?)
+            .map_err(fail)?;
+        Ok(WasmSocketOpening {
+            bytes,
+            opening: Some(opening),
+        })
+    }
 }
 
 /// The start of one exchange: the first or all bytes to send, the reader of the reply, and the writer
@@ -346,14 +371,14 @@ impl WasmPart {
         self.0.used
     }
 
-    /// 1: the head of an SSE reply. 2: clear bytes. 3: a whole finite reply.
+    /// See `boundary::PartData::kind`.
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn kind(&self) -> u32 {
         self.0.kind
     }
 
-    /// Status, for kinds 1 and 3.
+    /// Status, for kinds 1 and 3. Close code, for kind 9.
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn status(&self) -> u32 {
@@ -367,7 +392,7 @@ impl WasmPart {
         self.0.headers_json.clone()
     }
 
-    /// A copy of the clear bytes, for kinds 2 and 3.
+    /// A copy of the clear bytes, for each kind other than 1.
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn bytes(&self) -> Uint8Array {
@@ -465,6 +490,26 @@ impl WasmServer {
             .map(|authenticated| WasmAuthenticated(Some(authenticated)))
             .map_err(fail)
     }
+
+    /// `authenticate` for a socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal: see `Fault`.
+    pub fn authenticate_socket(
+        &self,
+        start: &mut WasmRequestStart,
+        psk: Option<Vec<u8>>,
+        now_unix_s: f64,
+    ) -> Result<WasmAuthenticatedSocket, JsValue> {
+        let psk = psk.map(Zeroizing::new);
+        let now = unix_seconds(now_unix_s)?;
+        let psk = psk.as_ref().map(|psk| psk.as_slice());
+        self.0
+            .authenticate_socket_at(take(&mut start.start)?, psk, now)
+            .map(|authenticated| WasmAuthenticatedSocket(Some(authenticated)))
+            .map_err(fail)
+    }
 }
 
 /// Reads the start of a request.
@@ -518,6 +563,19 @@ pub struct WasmRequestStart {
 
 #[wasm_bindgen(js_class = RequestStart)]
 impl WasmRequestStart {
+    /// Read the first message of a client socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal: see `Fault`.
+    pub fn from_message(message: &[u8]) -> Result<WasmRequestStart, JsValue> {
+        let start = RequestStart::from_message(message).map_err(fail)?;
+        Ok(Self {
+            used: 0,
+            start: Some(start),
+        })
+    }
+
     /// Number of bytes of the last input that belong to the start.
     #[wasm_bindgen(getter)]
     #[must_use]

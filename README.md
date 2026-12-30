@@ -36,7 +36,7 @@ share. As with HTTPS, message sizes, timing, and IP addresses stay visible: see
 | Language | Client | Server | Key tools |
 | --- | --- | --- | --- |
 | [Python](https://github.com/dualeai/hpke-http/blob/main/python/README.md) | Async HTTPX and aiohttp adapters | ASGI middleware for Starlette and FastAPI | Make, sign, and check keys |
-| [TypeScript](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md) | Fetch function for Node.js and browsers | `Server` API for your own HTTP server | Make server key pairs |
+| [TypeScript](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md) | Fetch function and WebSocket class for Node.js and browsers | `Server` API for your own HTTP server | Make server key pairs |
 | [Rust](https://docs.rs/hpke-http/6/hpke_http/) | `Client` API for your own HTTP client | `Server` API for your own HTTP server | Make, sign, and check keys |
 
 Each package also has the low-level `Client` and `Server` API for your own HTTP stack.
@@ -277,8 +277,9 @@ error types of [Python](https://github.com/dualeai/hpke-http/blob/main/python/RE
 | `untrusted_key` | No root of the client signed the record. Run `python -m hpke_http.keys show FILE --roots root-2026.public.pem` on the installed record and on the [saved body of GET](#change-or-replace-a-key). Both pass: the client has another root. Only the saved body fails: a proxy changes or caches it. Both fail: the server has the wrong record. |
 | `expired_key` | The end date of the record passed: check the client clock, then sign and install a new record. A low-level client from a record also gives it when its lease ends: make a new client from a new GET. |
 | `unsupported_key_record` | The record has another record format or key type. Check that the endpoint runs the same major version. |
-| `network_error` | The POST, its reply, or a WebSocket failed or timed out. The app may have run: read [retry safety](#retry-safety) before a new call. |
+| `network_error` | The POST, its reply, or a WebSocket failed or timed out. A browser gives this code also for each refused outer WebSocket. The app may have run: read [retry safety](#retry-safety) before a new call. |
 | `outer_status` | The outer status is not 200, or not 101 for a WebSocket, so the reply is not encrypted. See [refusals](#refusals-of-the-server). |
+| `socket_refused` | TypeScript only: the app or the server refused the WebSocket. `response` has the whole reply. |
 | `outer_subprotocol` | Another WebSocket server replied. Check the endpoint path and the version of the server. |
 | `outer_closed` | The server closed the WebSocket before its answer. See the [close codes](#refusals-of-the-server). |
 | `outer_content_type` | A proxy or another app answered the POST. Check the endpoint path. |
