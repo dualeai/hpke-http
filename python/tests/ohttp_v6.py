@@ -507,7 +507,7 @@ def _sse_case(key: HybridKey, name: str, date: str, events: list[bytes], frames:
         "events_sha256": [hashlib.sha256(event).hexdigest() for event in events],
     }
     request = encode_request("GET", AUTHORITY, "/v6/events", fields, b"")
-    # With no event, one empty frame: zstd content has one or more frames (RFC 8878, section 3).
+    # With no event, one empty frame: zstd content has one or more frames (RFC 8878, section 3.1).
     end = END if frames else content_chunk(zstd.compress(b"", level=3)) + END
     return case | exchange(key, [request], [*plaintexts, end])
 

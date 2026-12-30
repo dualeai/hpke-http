@@ -51,7 +51,7 @@ Each package also has the low-level `Client` and `Server` API for your own HTTP 
   such as compression. A socket lives at most one hour.
 - App fields: the path cannot hold an encoded slash (`%2F`), or a `.` or `..`
   segment. Header values use only printable ASCII and tab. Trailers, and a
-  `Content-Encoding` of your app, are not supported. See the [field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#logical-http-checks).
+  `Content-Encoding` of your app, are not supported. See the [field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#method-target-and-field-rules).
 - Limits: each side refuses a request, a reply or a field that is too large. See the
   [limit table](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits).
 - Size: HPKE adds about 1.8 KB to a small request, about 90 bytes to a small finite
@@ -407,7 +407,7 @@ The engine does no network I/O: the adapters or your own HTTP code do that.
 Builds with AWS-LC still use RustCrypto for two steps: to expand the server key
 seed, and to hash the key exchange. Tests check the engine with vectors from the
 drafts and RFC 10073, and with a second cryptography library: see the
-[test data](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#failure-and-test-data).
+[test data](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#test-data).
 
 **Review status:** no outside reviewer has checked hpke-http, and it uses no
 FIPS-validated module.

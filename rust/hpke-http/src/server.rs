@@ -19,7 +19,7 @@ use crate::{
     varint,
 };
 
-/// The content of the date refusal (RFC 9458, section 6.5.2), byte for byte.
+/// The content of the date refusal, byte for byte: the two members of the example in RFC 9458, section 6.5.2.
 const DATE_PROBLEM: &[u8] = br#"{"type":"https://iana.org/assignments/http-problem-types#date","title":"date field in request outside of acceptable range"}"#;
 
 /// Why the server does not go on, and what it sends to the client.

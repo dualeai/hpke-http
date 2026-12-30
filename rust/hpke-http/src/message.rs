@@ -1,4 +1,4 @@
-//! Requests, replies, and their fields, with the HTTP rules of PROTOCOL.md, "Logical HTTP checks".
+//! Requests, replies, and their fields, with the HTTP rules of PROTOCOL.md, "Method, target, and field rules".
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 

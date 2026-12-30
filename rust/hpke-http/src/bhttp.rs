@@ -100,7 +100,7 @@ impl<'a> HeadReader<'a> {
 
     /// Append one field section to `out`.
     fn section(&mut self, form: Form, out: &mut Vec<Field<'a>>) -> Result<(), Error> {
-        // RFC 9292, section 3.8: the message can end here.
+        // RFC 9292, sections 3.1 and 3.8: the message can end here.
         if self.last && self.input.is_empty() {
             return Ok(());
         }
@@ -451,7 +451,7 @@ mod tests {
             for cut in 0..rest.at {
                 for last in [false, true] {
                     let result = read_request(&message[..cut], last, Limits::default());
-                    // RFC 9292, section 3.8: the message can end after its control data.
+                    // RFC 9292, sections 3.1 and 3.8: the message can end after its control data.
                     assert_eq!(result.is_ok(), last && cut == control, "{name} {cut}");
                 }
             }

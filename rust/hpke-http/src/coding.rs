@@ -150,7 +150,7 @@ impl Decoder {
         Ok(())
     }
 
-    /// The end of the content: one or more frames, and all of them complete (RFC 8878, section 3).
+    /// The end of the content: one or more frames, and all of them complete (RFC 8878, section 3.1).
     pub(crate) fn finish(&self) -> Result<(), Error> {
         if self.any && !self.in_frame {
             Ok(())
