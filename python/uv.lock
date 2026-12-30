@@ -810,7 +810,6 @@ wheels = [
 
 [[package]]
 name = "hpke-http"
-version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "idna" },
@@ -870,7 +869,7 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'dev'", specifier = "~=0.55" },
     { name = "vulture", marker = "extra == 'dev'", specifier = "~=2.14" },
 ]
-provides-extras = ["dev", "testing", "fastapi", "aiohttp", "httpx"]
+provides-extras = ["aiohttp", "dev", "fastapi", "httpx", "testing"]
 
 [[package]]
 name = "httpcore"

@@ -378,7 +378,6 @@ make test
 rust/hpke-http/      protocol engine, tests, and test vectors
 python/              Python API, PyO3 binding, and HTTP adapters
 typescript/          TypeScript API, Node.js add-on, WASM binding, and Fetch adapter
-cicd/                release tools
 ```
 
 ## Security

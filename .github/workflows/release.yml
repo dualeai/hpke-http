@@ -12,23 +12,19 @@ permissions:
   contents: read
 
 env:
-  RUST_TOOLCHAIN: 1.100.1
   PYTHON_VERSION: "3.11"
   NODE_VERSION: "24"
 
 jobs:
-  node-addon:
-    name: Node add-on
-    uses: ./.github/workflows/node-addon.yml
+  test:
+    name: Test
+    uses: ./.github/workflows/test.yml
 
-  test-and-build-base:
-    name: Test source and build portable artifacts
-    needs: node-addon
+  build-base:
+    name: Build portable artifacts
+    needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    outputs:
-      wheel_args: ${{ steps.wheel_args.outputs.value }}
-      maturin_version: ${{ steps.wheel_args.outputs.maturin_version }}
 
     steps:
       - name: Check out the tagged source
@@ -43,9 +39,6 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
-        with:
-          enable-cache: true
-          cache-dependency-glob: python/uv.lock
 
       - name: Set up Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -56,34 +49,12 @@ jobs:
 
       - name: Set up the pinned Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: rustfmt,clippy
-          target: wasm32-unknown-unknown
-          cache: false
 
-      - name: Restore the Rust build cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: ". -> target"
-
-      - name: Derive and inject the exact tag version
-        id: version
-        run: |
-          version=$(python cicd/prepare-release-version.py "$GITHUB_REF_NAME")
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Write the tag version into the packages
+        run: make set-version
 
       - name: Install pinned build tools and dependencies
         run: make install-ci
-
-      - name: Verify the Rust core and boundary crates
-        run: make test-rust
-
-      - name: Build and verify the Python binding
-        run: make test-python
-
-      - name: Build and verify the TypeScript package
-        run: make test-typescript
 
       - name: Download every tested Node add-on
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -101,28 +72,16 @@ jobs:
 
       - name: Build the crate, Python sdist, and npm tarball once
         run: |
-          version=${{ steps.version.outputs.version }}
-          mkdir -p release/rust release/python release/npm
-
-          make package-rust CARGO_PACKAGE_FLAGS=--allow-dirty
-          cp "target/package/hpke-http-$version.crate" release/rust/
-
-          make package-python-sdist package-typescript ARTIFACT_DIR=release
-
-      - name: Inspect the portable artifacts
-        run: make check-release-portable-artifacts ARTIFACT_DIR=release
+          mkdir -p release/rust
+          make package-rust package-python-sdist package-typescript check-python-package \
+            ARTIFACT_DIR=release CARGO_PACKAGE_FLAGS=--allow-dirty
+          cp "target/package/hpke-http-${GITHUB_REF_NAME#v}.crate" release/rust/
 
       - name: Smoke-test the exact Python source distribution
-        run: make smoke-python-sdist ARTIFACT_DIR=release EXPECTED_VERSION="${{ steps.version.outputs.version }}"
+        run: make smoke-python-sdist ARTIFACT_DIR=release EXPECTED_VERSION="${GITHUB_REF_NAME#v}"
 
       - name: Smoke-test the exact npm tarball
-        run: make smoke-typescript ARTIFACT_DIR=release EXPECTED_VERSION="${{ steps.version.outputs.version }}"
-
-      - name: Set the shared wheel build options
-        id: wheel_args
-        run: |
-          echo "value=$(make --silent print-python-wheel-args PYTHON_WHEEL_OUT=dist)" >> "$GITHUB_OUTPUT"
-          echo "maturin_version=$(make --silent print-maturin-version)" >> "$GITHUB_OUTPUT"
+        run: make smoke-typescript ARTIFACT_DIR=release EXPECTED_VERSION="${GITHUB_REF_NAME#v}"
 
       - name: Upload the tested portable artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -135,7 +94,7 @@ jobs:
 
   build-python-wheels:
     name: Python wheel / ${{ matrix.name }}
-    needs: test-and-build-base
+    needs: build-base
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -147,19 +106,16 @@ jobs:
             target: x86_64-unknown-linux-gnu
             rust-targets: x86_64-unknown-linux-gnu
             manylinux: "2_28"
-            interpreter: python3.11
           - name: linux-aarch64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             rust-targets: aarch64-unknown-linux-gnu
             manylinux: "2_28"
-            interpreter: python3.11
           - name: macos-universal2
             os: macos-15
             target: universal2-apple-darwin
             rust-targets: x86_64-apple-darwin,aarch64-apple-darwin
             manylinux: ""
-            interpreter: python
 
     steps:
       - name: Check out the tagged source
@@ -175,38 +131,32 @@ jobs:
       - name: Set up the pinned Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
           target: ${{ matrix.rust-targets }}
-          cache: false
+          cache-key: wheel-${{ matrix.name }}
 
-      - name: Restore the Rust build cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: ". -> target"
-          key: wheel-${{ matrix.name }}
+      - name: Write the tag version into the packages
+        run: make set-version
 
-      - name: Derive and inject the exact tag version
-        id: version
-        shell: bash
+      - name: Read the wheel build options
+        id: wheel
         run: |
-          version=$(python cicd/prepare-release-version.py "$GITHUB_REF_NAME")
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "args=$(make --silent print-python-wheel-args PYTHON_WHEEL_OUT=dist)" >> "$GITHUB_OUTPUT"
+          echo "maturin=$(make --silent print-maturin-version)" >> "$GITHUB_OUTPUT"
 
       - name: Build the platform wheel
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: build
-          maturin-version: ${{ needs.test-and-build-base.outputs.maturin_version }}
-          rust-toolchain: ${{ env.RUST_TOOLCHAIN }}
+          maturin-version: ${{ steps.wheel.outputs.maturin }}
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
           args: >-
-            ${{ needs.test-and-build-base.outputs.wheel_args }}
-            --interpreter ${{ matrix.interpreter }}
+            ${{ steps.wheel.outputs.args }}
+            --interpreter python${{ env.PYTHON_VERSION }}
 
       - name: Smoke-test the exact platform wheel
         shell: bash
-        run: make smoke-python-platform-wheel EXPECTED_VERSION="${{ steps.version.outputs.version }}"
+        run: make smoke-python-platform-wheel EXPECTED_VERSION="${GITHUB_REF_NAME#v}"
 
       - name: Upload the tested platform wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -219,16 +169,11 @@ jobs:
 
   assemble-candidate:
     name: Assemble the immutable release candidate
-    needs: [test-and-build-base, build-python-wheels]
+    needs: [build-base, build-python-wheels]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
-      - name: Check out the tagged source for release evidence
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          fetch-depth: 0
-
       - name: Download the portable artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -241,68 +186,6 @@ jobs:
           pattern: python-wheel-*-${{ github.sha }}
           path: release/python/
           merge-multiple: true
-
-      - name: Record source, protocol ID, corpus, coordinates, and digests
-        run: |
-          python3 - "${GITHUB_REF_NAME#v}" "$GITHUB_REF_NAME" "$GITHUB_SHA" <<'PY'
-          from __future__ import annotations
-
-          import hashlib
-          import json
-          import pathlib
-          import sys
-
-          version, tag, source_sha = sys.argv[1:]
-          release = pathlib.Path("release")
-          corpus = pathlib.Path("rust/hpke-http/tests/vectors/protocol-v4.json")
-          artifacts = []
-          for path in sorted(release.rglob("*")):
-              if path.is_file():
-                  payload = path.read_bytes()
-                  artifacts.append(
-                      {
-                          "path": path.relative_to(release).as_posix(),
-                          "sha256": hashlib.sha256(payload).hexdigest(),
-                          "size": len(payload),
-                      }
-                  )
-
-          manifest = {
-              "schema": 1,
-              "version": version,
-              "tag": tag,
-              "source_sha": source_sha,
-              "protocol_id": "hpke-http/4",
-              "corpus": {
-                  "path": corpus.as_posix(),
-                  "sha256": hashlib.sha256(corpus.read_bytes()).hexdigest(),
-              },
-              "packages": {
-                  "crates_io": "hpke-http",
-                  "pypi": "hpke_http",
-                  "npm": "@dualeai/hpke-http",
-              },
-              "artifacts": artifacts,
-          }
-          (release / "release-manifest.json").write_text(
-              json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-              encoding="utf-8",
-          )
-
-          checksums = []
-          names = set()
-          for path in sorted(release.rglob("*")):
-              if not path.is_file() or path.name == "SHA256SUMS":
-                  continue
-              if path.name in names:
-                  raise SystemExit(f"duplicate release asset basename: {path.name}")
-              names.add(path.name)
-              checksums.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}")
-          (release / "SHA256SUMS").write_text(
-              "\n".join(checksums) + "\n",
-              encoding="utf-8",
-          )
-          PY
 
       - name: Upload the immutable candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -363,17 +246,9 @@ jobs:
           body: |
             Coordinated Rust, Python, and TypeScript release from `${{ github.sha }}`.
 
-            Protocol `hpke-http/4` encrypts with MLKEM1024-P384, HKDF-SHA384, and
-            AES-256-GCM. Package version 5 cannot talk to version 4, which uses `hpke-http/3`.
-            Applications must configure signed server keys, trusted root keys,
-            PSK identities, bounds, and replay admission. Each packaged README
-            has current examples.
-
             This release becomes public after the three registry publish jobs pass.
           fail_on_unmatched_files: true
           files: |
-            release/SHA256SUMS
-            release/release-manifest.json
             release/rust/*
             release/python/*
             release/npm/*
@@ -400,20 +275,10 @@ jobs:
       - name: Set up the pinned Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          cache: false
+          cache-save-if: false
 
-      - name: Restore the Rust build cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: ". -> target"
-          save-if: false
-
-      - name: Derive and inject the exact tag version
-        id: version
-        run: |
-          version=$(python3 cicd/prepare-release-version.py "$GITHUB_REF_NAME")
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Write the tag version into the packages
+        run: make set-version
 
       - name: Download the tested candidate
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -424,7 +289,7 @@ jobs:
       - name: Detect an already-published identical crate
         id: existing
         run: |
-          version=${{ steps.version.outputs.version }}
+          version=${GITHUB_REF_NAME#v}
           status=$(curl --silent --show-error --location \
             --user-agent "hpke-http-release/$GITHUB_SHA" \
             --output /tmp/hpke-http-metadata.json \
@@ -451,7 +316,7 @@ jobs:
       - name: Prove Cargo will upload the tested crate bytes
         if: steps.existing.outputs.publish == 'true'
         run: |
-          version=${{ steps.version.outputs.version }}
+          version=${GITHUB_REF_NAME#v}
           make package-rust CARGO_PACKAGE_FLAGS=--allow-dirty
           cmp "target/package/hpke-http-$version.crate" release/rust/*.crate
 
@@ -601,6 +466,8 @@ jobs:
 
       - name: Publish the Node add-on packages
         working-directory: typescript
+        # napi gives the add-on packages the version in package.json, so this job writes only the npm
+        # version. The Rust packages are published by their own job.
         run: |
           npm version --no-git-tag-version "${GITHUB_REF_NAME#v}"
           npm ci --ignore-scripts

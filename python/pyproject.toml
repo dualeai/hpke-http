@@ -1,6 +1,6 @@
 [project]
 name = "hpke_http"
-version = "0.1.0"
+dynamic = ["version"]
 description = "HPKE-protected HTTP requests and checked live response records backed by Rust."
 readme = "README.md"
 license = "Apache-2.0"
