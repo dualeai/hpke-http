@@ -351,7 +351,8 @@ async def _await_application(
             # The peer left, for example at the end of an SSE read. This is no fault, and nobody reads a reply.
             return
         await app
-        if not sink.complete:
+        # A cancelled last send can still have reached the host, so the app that handles the cancel ends the call.
+        if not sink.end_attempted:
             raise _ResponseCaptureError("application did not send a final body part")
     except Exception as error:
         if sink.outer_start_attempted:
@@ -381,13 +382,28 @@ class _ResponseSink:
         self._sse_held = 0
         self._lock = asyncio.Lock()
         self._closed = False
+        self._broken = False
+        # False from the start of a seal until its frame reached the host. Only then can a cancel lose a record.
+        self._resumable = False
         self.complete = False
         self.outer_start_attempted = False
+        self.end_attempted = False
 
     async def send(self, message: Message) -> None:
         async with self._lock:
             self._check_open()
-            await self._send(message)
+            if self._broken:
+                raise _ResponseClosedError("protected response is closed")
+            self._resumable = False
+            try:
+                await self._send(message)
+            except asyncio.CancelledError:
+                # A cancel can stop a send after the sealer used a record number, and that record never goes out.
+                # A later record would not open at the client, so this reply cannot continue. It ends without END.
+                # A cancel in the host send also ends it: the host can stop before or after it writes the frame.
+                if not self._resumable:
+                    self._broken = True
+                raise
 
     def _check_open(self) -> None:
         # The app task ends before the close. A task that the app started can still call send.
@@ -440,21 +456,34 @@ class _ResponseSink:
     ) -> None:
         offset = 0
         while offset < len(chunk):
+            # Nothing of this message went to the host yet, and the next seal has not started. After the first block, a
+            # cancel would lose the rest of the message, or join its held part to the next message.
+            self._resumable = offset == 0
             if self._sse_held + len(chunk) - offset <= INLINE_LEN:
                 # Let other tasks run between blocks, as the wait for a worker thread did.
                 await asyncio.sleep(0)
-                used, frame = _seal_next_sse_block(splitter, sealer, chunk, offset)
+                used, frame = self._seal_block(splitter, sealer, chunk, offset)
             else:
-                used, frame = await run_native(_seal_next_sse_block, splitter, sealer, chunk, offset)
+                # A job that has not started when a cancel comes never runs, so the reply can go on.
+                used, frame = await run_native(self._seal_block, splitter, sealer, chunk, offset)
             offset += used
             self._sse_held = 0 if frame is not None else self._sse_held + used
             if frame is not None:
                 await self._send_outer(frame, more_body=True)
         if not more_body:
+            self._resumable = False
             splitter.finish()
             await self._send_outer(await run_native(sealer.finish), more_body=False)
             self.complete = True
             self._ended.set()
+
+    def _seal_block(
+        self, splitter: SseSplitter, sealer: ResponseSealer, chunk: bytes, offset: int
+    ) -> tuple[int, bytes | None]:
+        # This runs in the task or in a worker thread. run_native waits for a worker that started, so the task reads
+        # the flag only after the worker wrote it.
+        self._resumable = False
+        return _seal_next_sse_block(splitter, sealer, chunk, offset)
 
     async def _send_finite_body(self, status: int, chunk: bytes, *, more_body: bool) -> None:
         if len(self._body) + len(chunk) > self._maximum:
@@ -491,10 +520,12 @@ class _ResponseSink:
             self._check_open()
             await self._outer_send({"type": "http.response.start", "status": 200, "headers": headers})
         self._check_open()
+        # After this attempt, the host can hold the last body part even if the send raises. Never send a second one.
+        self.end_attempted = not more_body
         await self._outer_send({"type": "http.response.body", "body": body, "more_body": more_body})
 
     async def abort(self) -> None:
-        if self.outer_start_attempted and not self.complete:
+        if self.outer_start_attempted and not self.end_attempted:
             with suppress(Exception):
                 await self._send_outer(b"", more_body=False)
 

@@ -224,8 +224,12 @@ Rules for your app:
 ### Serve SSE
 
 Return status 200 and `Content-Type: text/event-stream`. End each block with a blank
-line; the middleware drops an incomplete last block. Add the route to `app`, not to
-`protected_app`:
+line; the middleware drops an incomplete last block. If your app cancels a `send`, for
+example with a timeout, before the middleware starts to seal it, the reply goes on
+without that message. A cancel at a later point ends the reply with no end record, so
+the client gets an error and the next `send` raises `OSError`. The one exception is a
+cancel after the server took the last part: the client then has the whole reply. Add
+the route to `app`, not to `protected_app`:
 
 ```python
 from starlette.responses import StreamingResponse

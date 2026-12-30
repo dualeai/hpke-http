@@ -486,6 +486,165 @@ async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
 
 
 @pytest.mark.asyncio
+async def test_a_cancelled_sse_send_ends_the_reply_and_the_next_send_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The app cancels one send during the seal of an SSE block, and goes on. The sealer used a record number that
+    # never goes out, so the next send must fail, and the reply must end without END.
+    gate = WorkerGate()
+    seal = fastapi_middleware._seal_next_sse_block  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(fastapi_middleware, "_seal_next_sse_block", gate.hold_after(seal))
+    log: list[str] = []
+    outer: list[Message] = []
+
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        headers = [(b"content-type", b"text/event-stream")]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        large = b"data: " + b"2" * 3000 + b"\n\n"
+        task = asyncio.ensure_future(send({"type": "http.response.body", "body": large, "more_body": True}))
+        assert await asyncio.to_thread(gate.inside.wait, 5)
+        task.cancel()
+        # The worker call ends after the cancel, as a real seal does. Its frame never goes out.
+        gate.release.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        log.append("send cancelled")
+        try:
+            await send({"type": "http.response.body", "body": b"data: three\n\n", "more_body": False})
+        except OSError as error:
+            log.append(str(error))
+
+    async def outer_send(message: Message) -> None:
+        outer.append(message)
+
+    with _exchange(app) as (middleware, protected):
+        with pytest.raises(RuntimeError, match="protected response ended without END"):
+            await _invoke(middleware, protected.envelope, send=outer_send)
+    assert log == ["send cancelled", "protected response is closed"]
+    assert outer[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
+
+
+def _sse_records(protected: Any, messages: list[Message]) -> list[tuple[str, bytes | None]]:
+    reader = protected.into_opener()
+    records: list[tuple[str, bytes | None]] = []
+    wire = b"".join(cast(bytes, message["body"]) for message in messages[1:])
+    offset = 0
+    while offset < len(wire):
+        used, record = reader.feed(wire[offset:])
+        offset += used
+        if record is not None:
+            records.append((record.kind, record.block))
+    assert reader.finish_eof() is None
+    return records
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_before_the_seal_of_an_sse_block_keeps_the_reply() -> None:
+    # The cancel comes before the seal of the block starts, so no record number is lost and the reply goes on.
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+        task = asyncio.ensure_future(send({"type": "http.response.body", "body": b"data: two\n\n", "more_body": True}))
+        # The send runs up to its first wait, before the seal.
+        await asyncio.sleep(0)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await send({"type": "http.response.body", "body": b"data: three\n\n", "more_body": False})
+
+    with _exchange(app) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope)
+        assert _sse_records(protected, messages)[1:] == [("data", b"data: three\n\n"), ("end", b"")]
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_in_the_host_send_of_the_last_part_sends_no_second_last_part() -> None:
+    # The host takes the last part and then waits, as a host that writes before it drains. The cancel comes in that
+    # wait. The client has END, so the call ends with no error, and nothing follows the last part.
+    took_last = asyncio.Event()
+    outer: list[Message] = []
+
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+        task = asyncio.ensure_future(send({"type": "http.response.body", "body": b"data: two\n\n", "more_body": False}))
+        await took_last.wait()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def outer_send(message: Message) -> None:
+        outer.append(message)
+        if message["type"] == "http.response.body" and not message.get("more_body", False):
+            took_last.set()
+            await asyncio.sleep(10)
+
+    with _exchange(app) as (middleware, protected):
+        await _invoke(middleware, protected.envelope, send=outer_send)
+        assert [message.get("more_body") for message in outer[1:]] == [True, True, False]
+        assert _sse_records(protected, outer)[1:] == [("data", b"data: two\n\n"), ("end", b"")]
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_between_two_blocks_of_one_message_breaks_the_reply() -> None:
+    # One send holds two events. The cancel comes after the first event reached the host and before the second seal.
+    # The rest of the message is lost, so the reply must break: the client must not get a valid END.
+    log: list[str] = []
+    outer: list[Message] = []
+    deadline: list[asyncio.Timeout] = []
+
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+        try:
+            async with asyncio.timeout(None) as timeout:
+                deadline.append(timeout)
+                await send({"type": "http.response.body", "body": b"data: a\n\ndata: b\n\n", "more_body": True})
+        except TimeoutError:
+            log.append("send timed out")
+        try:
+            await send({"type": "http.response.body", "body": b"data: c\n\n", "more_body": False})
+        except OSError as error:
+            log.append(str(error))
+
+    async def outer_send(message: Message) -> None:
+        outer.append(message)
+        # The start, the START record, then the frame of the first event.
+        if len(outer) == 3:
+            deadline[0].reschedule(asyncio.get_running_loop().time())
+
+    with _exchange(app) as (middleware, protected):
+        with pytest.raises(RuntimeError, match="protected response ended without END"):
+            await _invoke(middleware, protected.envelope, send=outer_send)
+    assert log == ["send timed out", "protected response is closed"]
+    assert outer[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
+
+
+@pytest.mark.asyncio
+async def test_an_app_error_after_a_cancel_of_the_last_send_sends_no_second_last_part() -> None:
+    # The host takes the last part and then waits. The cancel comes in that wait, and the app lets the error out. The
+    # middleware must not send a second last part.
+    took_last = asyncio.Event()
+    outer: list[Message] = []
+
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+        async with asyncio.timeout(None) as deadline:
+            task = asyncio.ensure_future(
+                send({"type": "http.response.body", "body": b"data: two\n\n", "more_body": False})
+            )
+            await took_last.wait()
+            deadline.reschedule(asyncio.get_running_loop().time())
+            await task
+
+    async def outer_send(message: Message) -> None:
+        outer.append(message)
+        if message["type"] == "http.response.body" and not message.get("more_body", False):
+            took_last.set()
+            await asyncio.sleep(10)
+
+    with _exchange(app) as (middleware, protected):
+        with pytest.raises(RuntimeError, match="protected response ended without END"):
+            await _invoke(middleware, protected.envelope, send=outer_send)
+    assert [message.get("more_body") for message in outer[1:]] == [True, True, False]
+
+
+@pytest.mark.asyncio
 async def test_a_cancel_closes_the_result_of_a_finished_worker_call(monkeypatch: pytest.MonkeyPatch) -> None:
     # The worker call ended, but its result is not delivered yet when the cancel comes. The result holds key
     # material (an authenticated request), and nobody gets it: it must be closed.
