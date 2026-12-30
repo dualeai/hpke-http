@@ -49,8 +49,8 @@ Each package also has the low-level `Client` and `Server` API for your own HTTP 
 - App fields: the path cannot hold an encoded slash (`%2F`), or a `.` or `..`
   segment. Header values use only printable ASCII and tab. Trailers are not
   supported. See the [field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#logical-http-checks).
-- Default limits: 1 GiB per streamed request; 8 MiB per finite reply or SSE block.
-  One SSE reply stops at 64 GiB. See the [limit table](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits).
+- Limits: each side refuses a request, a reply or a field that is too large. See the
+  [limit table](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits).
 - Size: HPKE adds about 1.8 KB to a small request, and about 120 bytes to a finite
   reply. The signed server key that clients fetch is about 6.4 KB.
 - Credentials and redirects: send app authorization, such as a bearer token, in the

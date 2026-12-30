@@ -61,12 +61,9 @@ client.get("https://api.example.test/items?limit=2")
        with the app method, path, query, headers, and body encrypted inside
 ```
 
-The **app URL** is the URL that your code calls, the same as without HPKE. The
-**endpoint** is the one HTTPS URL that carries all encrypted calls. You choose its
-path. It takes one POST for each app call (the **outer request**) and a GET for the
-server key. Your app gets the original request, and your client gets the original reply.
-
-See [what observers can see](https://github.com/dualeai/hpke-http/blob/main/README.md#what-observers-can-see),
+Your app gets the original request, and your client gets the original reply.
+[App URLs and the endpoint](https://github.com/dualeai/hpke-http/blob/main/README.md#app-urls-and-the-endpoint)
+explains the terms. See also [what observers can see](https://github.com/dualeai/hpke-http/blob/main/README.md#what-observers-can-see)
 and the [protection limits](https://github.com/dualeai/hpke-http/blob/main/README.md#protection-limits)
 that your app must still handle.
 
@@ -371,10 +368,7 @@ no root. It has no end date and no automatic refresh: update it when the key cha
 Give `HPKEEndpoint` either `trusted_roots` or `pinned_key`, not both.
 
 To make a server key pair from code, call `generate_key_pair(key_id)`. For the root,
-use `generate_root_key_pair()` and `sign_key_record()` from `hpke_http.keys`. To make
-a lost public key file again, call `public_key_from_private(private_key, key_id)`
-with the ID of that key. For a key change, make a new pair: a new ID alone does not
-make a new key.
+use `generate_root_key_pair()` and `sign_key_record()` from `hpke_http.keys`.
 
 ## Client behavior
 
@@ -551,42 +545,15 @@ A failed call raises one of these:
 
 | Error | Meaning |
 | --- | --- |
-| `TransportError` | The key GET, the POST, or the app URL is wrong. See its `code` below. `status_code` is set for `discovery_status` and `outer_status`. |
-| `ProtocolError` | A check of the engine failed. See its `code` below. |
+| `TransportError` | The key GET, the POST, or the app URL is wrong. See its `code`. `status_code` is set for `discovery_status` and `outer_status`. |
+| `ProtocolError` | A check of the engine failed. See its `code`. |
 | `StateError` (`state_consumed`) | A kind of `ProtocolError`: the object is closed or used, another call uses it, or the body reader does not fit the reply |
 | `TypeError`, `ValueError` | An argument is not valid |
 | `TimeoutError` | The key GET or your own deadline. See [timeouts](#timeouts). |
 | `CancelledError` | Your own cancel |
 | Each other error | An error of your body source comes out unchanged |
 
-| `code` | Cause and check |
-| --- | --- |
-| `invalid_target` | The app URL is not HTTPS, or is on another origin. Check `target_origin`. |
-| `discovery_network` | The key GET failed or timed out. |
-| `discovery_status` | The key GET returned a status other than 200. Check the endpoint path and the GET route. |
-| `discovery_response` | The key record or its HTTP fields are not valid. Check the media type and outer compression. A field of the app request can also give this code, such as a path with `%2F`. |
-| `discovery_expired` | The lease ended before the POST started. Make a new call; do not send a saved message again. |
-| `untrusted_key` | No root of the client signed the record. Run `python -m hpke_http.keys show FILE --roots root-2026.public.pem` on the installed record and on the [saved body of GET](https://github.com/dualeai/hpke-http/blob/main/README.md#change-or-replace-a-key). Both pass: the client has another root. Only the saved body fails: a proxy changes or caches it. Both fail: the server has the wrong record. |
-| `expired_key` | The end date of the record passed. Check the client clock, then sign and install a new record. A low-level `Client` from a record also raises it when its lease ends: make a new one from a new GET. |
-| `unsupported_key_record` | The record has another record format or key type. Check that the endpoint runs package version 5. |
-| `network_error` | The POST or its reply failed or timed out. The app may have run: read [retry safety](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety) before a new call. |
-| `malformed_envelope` | The reply ended before its last record, or its bytes are not valid. A proxy can cut a long reply: check its time limits. |
-| `authentication_failed` | The reply failed its check: its bytes changed on the way. |
-| `unsupported_method` | The app method is not one of the [supported methods](https://github.com/dualeai/hpke-http/blob/main/README.md#supported-http-behavior). |
-| `outer_status` 400 | The server gives the same 400 for a wrong PSK, key, or message, and for a broken limit, so a caller cannot learn which check failed. It writes no log. Check the PSK and its ID, that the server still accepts the key, and the limits. |
-| `outer_status` 409 | The clock of the client or the server is wrong, or `admit_replay` did not return `True`. |
-| `outer_status` 415 | The POST lost its `Content-Type`, or a proxy added a content coding. |
-| `outer_status` 421 | The host and port of the app URL differ from `expected_authority`, or without it from the `Host` header that reaches the server. Check if a proxy changes `Host`. |
-| `outer_status` 500 | The app sent no valid reply. For example, the reply is over `max_body_len`, has a `Content-Encoding`, or is SSE with a status other than 200. |
-| `outer_status` 503 | A callback, the server clock, or the temporary storage failed, or the middleware is closed. Log errors in your callbacks: the middleware does not. |
-| `outer_content_type` | A proxy or another app answered the POST. Check the endpoint path. |
-| `inner_content_encoding` | The app request or reply has a `Content-Encoding`. Send the body without one. |
-| `outer_content_encoding` | Disable HTTP compression in the proxy. |
-| `invalid_configuration` | Pass the text of a key file, not its path. The two server files must belong together. Check the PSK, its ID, and the limits. With a pinned key, a field of the app request that is not valid also gives this code. |
-| `limit_exceeded` | Set compatible limits on both sides. |
-| `clock_unavailable`, `entropy_unavailable`, `crypto_failure` | The platform or the native module failed. |
-
-The status values are those of the Python middleware; a proxy can return its own.
+The [table of error codes](https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes) gives the cause and the check for each `code`.
 
 ## Security
 

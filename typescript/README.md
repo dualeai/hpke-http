@@ -62,12 +62,9 @@ hpkeFetch("https://api.example.test/items?limit=2")
        with the app method, path, query, headers, and body encrypted inside
 ```
 
-The **app URL** is the URL that your code calls, the same as without HPKE. The
-**endpoint** is the one HTTPS URL that carries all encrypted calls. You choose its
-path. It takes one POST for each app call (the **outer request**) and a GET for the
-server key. The returned `Response` holds the status, headers, and body of your app.
-
-See [what observers can see](https://github.com/dualeai/hpke-http/blob/main/README.md#what-observers-can-see),
+The returned `Response` holds the status, headers, and body of your app.
+[App URLs and the endpoint](https://github.com/dualeai/hpke-http/blob/main/README.md#app-urls-and-the-endpoint)
+explains the terms. See also [what observers can see](https://github.com/dualeai/hpke-http/blob/main/README.md#what-observers-can-see)
 and the [protection limits](https://github.com/dualeai/hpke-http/blob/main/README.md#protection-limits)
 that your app must still handle.
 
@@ -131,9 +128,9 @@ Use `Blob`, `FormData`, or a body stream. The adapter reads the source once.
 
 | Runtime | Body | How the adapter sends it |
 | --- | --- | --- |
-| Browser | Up to `maxBodyLength` (8 MiB by default) | From memory. Works over HTTP/1.1. |
-| Browser | Larger, up to `maxRequestBytes` (1 GiB by default) | As a stream. Needs Fetch stream support and HTTP/2 or HTTP/3: [Chrome refuses request streams over HTTP/1.1](https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests). |
-| Node.js | Up to `maxRequestBytes` (1 GiB by default) | As a stream |
+| Browser | Up to `maxBodyLength` | From memory. Works over HTTP/1.1. |
+| Browser | Larger, up to `maxRequestBytes` | As a stream. Needs Fetch stream support and HTTP/2 or HTTP/3: [Chrome refuses request streams over HTTP/1.1](https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests). |
+| Node.js | Up to `maxRequestBytes` | As a stream |
 
 For a `ReadableStream` body, pass `duplex: "half"`. If your DOM `RequestInit` type
 does not declare that field, extend it:
@@ -204,9 +201,7 @@ server key changes. Give `HpkeEndpoint` either `trustedRoots` or `pinnedKey`, no
 Make the root key and sign key records with the
 [key command](https://github.com/dualeai/hpke-http/blob/main/README.md#make-the-keys)
 of the Python package. For tests and pinned keys, `generateKeyPair(keyId)` returns
-`privateKey` and `publicKey`. To make a lost public key file again, call
-`publicKeyFromPrivate(privateKey, keyId)` with the ID of that key. For a key change,
-make a new pair: a new ID alone does not make a new key.
+`privateKey` and `publicKey`.
 
 ## Fetch behavior
 
