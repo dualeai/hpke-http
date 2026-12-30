@@ -533,8 +533,10 @@ request body that the library holds whole: `Client.protect()` and `read_to_end()
 limits count clear bytes, before compression.
 
 The middleware keeps a checked upload in memory up to 256 KiB. A larger upload goes
-to a temporary file, which holds clear bytes. A large ASGI body chunk can still use
-more memory. The limits of your app for forms, files, and replies still apply.
+to a temporary file, which holds clear bytes. While an upload arrives, the middleware
+also holds up to 256 KiB of its encrypted bytes. A large ASGI body chunk can still use
+more memory. Your app gets the upload in messages of up to 256 KiB. The limits of your
+app for forms, files, and replies still apply.
 
 ## Low-level requests
 

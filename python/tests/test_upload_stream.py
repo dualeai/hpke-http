@@ -17,7 +17,7 @@ from starlette.datastructures import UploadFile
 from starlette.requests import Request as StarletteRequest
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from hpke_http import Client, Limits, Method, RequestHead, Response, ResponseReader, ServerKey
+from hpke_http import Client, Limits, Method, RequestHead, RequestReader, Response, ResponseReader, ServerKey
 from hpke_http.middleware.fastapi import HPKEMiddleware
 from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.testing import LocalKeys, make_local_keys
@@ -193,6 +193,40 @@ async def test_one_asgi_event_carries_many_upload_chunks() -> None:
     events = await _host_reply(app, keys, [_part(first + data + end)])
     assert events[0]["status"] == 200
     assert read_reply(reader, events[1]["body"]) == Response(201, (), b"saved")
+
+
+@pytest.mark.asyncio
+async def test_small_upload_parts_go_to_the_reader_together(monkeypatch: pytest.MonkeyPatch, spools: list[Any]) -> None:
+    keys = make_local_keys()
+    clear = os.urandom(600 * 1024)
+    fed: list[int] = []
+    got: list[bytes] = []
+    feed = RequestReader.feed
+
+    def counted_feed(reader: RequestReader, data: bytes) -> Any:
+        fed.append(len(data))
+        return feed(reader, data)
+
+    monkeypatch.setattr(RequestReader, "feed", counted_feed)
+
+    async def app(_scope: Scope, receive: Receive, send: Send) -> None:
+        while (message := await receive())["more_body"]:
+            got.append(message["body"])
+        await send({"type": "http.response.start", "status": 201, "headers": []})
+        await send({"type": "http.response.body", "body": b"saved", "more_body": False})
+
+    first, data, end, reader = _upload(keys, clear)
+    body = first + data + end
+    starts = range(0, len(body), 1000)
+    events = await _host_reply(
+        app, keys, [_part(body[at : at + 1000], more_body=at + 1000 < len(body)) for at in starts]
+    )
+    assert read_reply(reader, events[1]["body"]) == Response(201, (), b"saved")
+    # More than 600 parts of the host: three jobs for the reader, and three messages for the app.
+    assert len(fed) == 3
+    assert [len(part) for part in got] == [262_144, 262_144, 90_112]
+    assert b"".join(got) == clear
+    assert spools and all(file.closed for file in spools)
 
 
 @pytest.mark.asyncio

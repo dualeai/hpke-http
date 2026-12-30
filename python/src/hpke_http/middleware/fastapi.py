@@ -80,6 +80,9 @@ _PROTECTED_HEADERS = [
 ]
 # A request body up to this size stays in memory.
 _SPOOL_MEMORY_LEN = 256 * 1024
+# The upload bytes that one worker job takes, and the clear bytes that the app gets in one message. A move to a worker
+# thread costs more than the work on a few KiB, and a client can send parts of any size.
+_UPLOAD_LEN = 256 * 1024
 # The clear bytes that one worker job takes. A few body bytes can hold much clear data, and a cancel waits for the job.
 _JOB_LEN = 1024 * 1024
 # What an SSE event costs in a job, next to its bytes.
@@ -390,6 +393,9 @@ class HPKEMiddleware:
                 await self._run_application(
                     inner_scope, admitted.right, receive, send, spooled_body=spool, in_memory=in_memory
                 )
+                if not in_memory:
+                    # The close deletes the file, and in the event loop all other calls would wait for it.
+                    await run_native(spool.close)
         except ProtocolError as error:
             raise _RefusedError(400) from error
         except OSError as error:
@@ -641,11 +647,14 @@ async def _store_request(
     reader: RequestReader, receive: Receive, data: bytes, *, more: bool, spool: tempfile.SpooledTemporaryFile[bytes]
 ) -> None:
     """Check the whole request and store its clear body."""
-    while True:
-        await _store_parts(reader.feed(data), len(data), spool)
-        if not more:
-            break
+    held = bytearray(data)
+    while more:
         data, more = await _receive_body(receive)
+        held += data
+        if len(held) >= _UPLOAD_LEN:
+            await _store_parts(reader.feed(bytes(held)), len(held), spool)
+            held.clear()
+    await _store_parts(reader.feed(bytes(held)), len(held), spool)
     # The reader holds at most one chunk, of 64 KiB.
     await _store_parts(reader.finish(), 0, spool)
 
@@ -741,7 +750,7 @@ def _spooled_receive(spool: tempfile.SpooledTemporaryFile[bytes], ended: asyncio
         # NOTE: For a body in memory, receive() does not suspend. A read from memory is fast, and only a file on disk
         # needs a worker thread. A cancel of the app takes effect at its next await that suspends, not here.
         # Source: https://docs.python.org/3/library/asyncio-task.html#task-cancellation
-        part = spool.read(64 * 1024) if in_memory else await run_native(spool.read, 64 * 1024)
+        part = spool.read(_UPLOAD_LEN) if in_memory else await run_native(spool.read, _UPLOAD_LEN)
         if part:
             return {"type": "http.request", "body": part, "more_body": True}
         delivered = True
