@@ -384,9 +384,15 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
     // lock reads as empty below. Throw a TypeError when request.bodyUsed is true.
     // Source: https://fetch.spec.whatwg.org/#dom-request
     const maxRequestLength = maximumBodyLength(core.limits);
+    // Firefox before 162 takes no stream in a Request: it makes the text "[object ReadableStream]" of it. So its
+    // Request gets an empty body for the checks, and this call reads the stream.
+    // Source: https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests
+    const stream = init?.body instanceof ReadableStream && !("body" in globalThis.Request.prototype)
+      ? init.body
+      : undefined;
     const request = input instanceof globalThis.Request && init === undefined
       ? input
-      : new globalThis.Request(input, init);
+      : new globalThis.Request(input, stream === undefined ? init : { ...init, body: new Uint8Array() });
     const signal = AbortSignal.any([request.signal, stop.signal]);
     const target = core.target(request.url);
     const method = parseMethod(request.method);
@@ -401,7 +407,7 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
     await core.endpoint.getKey(signal);
     const inspected: InspectedBody = request.body !== null && isNodeRuntime()
       ? { kind: "stream", source: request.body }
-      : await inspectBody(request.body, maxRequestLength, signal);
+      : await inspectBody(stream === undefined ? request : new globalThis.Response(stream), maxRequestLength, signal);
     let envelope: RequestEnvelope;
     if (inspected.kind === "complete") {
       const { body } = inspected;
@@ -540,7 +546,7 @@ async function fetchKey(
   const maximum = requireFacts().maxKeyRecordLength;
   let record: InspectedBody;
   try {
-    record = await inspectBody(response.body, maximum, signal);
+    record = await inspectBody(response, maximum, signal);
   } catch (error: unknown) {
     signal.throwIfAborted();
     throw new HpkeError("discovery_network", "key GET body failed", { cause: error });
@@ -672,12 +678,23 @@ function makeStreamEnvelope(
   };
 }
 
+/**
+ * A browser that cannot send a stream does not read `duplex`, or makes a text of the stream and adds a `Content-Type`.
+ * Source: https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests
+ */
 function supportsRequestStreaming(): boolean {
   try {
-    const body = new ReadableStream<Uint8Array>({ start(controller) { controller.close(); } });
-    const options: RequestInit & { duplex: "half" } = { method: "POST", body, duplex: "half" };
-    new globalThis.Request("https://hpke-http.invalid/", options);
-    return true;
+    let duplexRead = false;
+    const options: RequestInit & { duplex: "half" } = {
+      method: "POST",
+      body: new ReadableStream<Uint8Array>(),
+      get duplex(): "half" {
+        duplexRead = true;
+        return "half";
+      },
+    };
+    const request = new globalThis.Request("https://hpke-http.invalid/", options);
+    return duplexRead && !request.headers.has("content-type");
   } catch {
     return false;
   }
@@ -701,11 +718,19 @@ type InspectedBody =
  * reader keeps its lock then, so that no other reader can take the body before the upload.
  */
 async function inspectBody(
-  body: ReadableStream<Uint8Array> | null,
+  message: Body,
   maximum: number,
   signal: AbortSignal,
 ): Promise<InspectedBody> {
   signal.throwIfAborted();
+  const { body } = message;
+  // Firefox before 162 has no `Request.body`: it is `undefined` for each request, also for one with no body.
+  // Source: https://github.com/mdn/browser-compat-data/blob/main/api/Request.json
+  if (body === undefined) {
+    const whole = new Uint8Array(await waitForCaller(message.arrayBuffer(), signal));
+    if (whole.byteLength > maximum) { throw new HpkeError("request_too_large", BODY_TOO_LARGE); }
+    return { kind: "complete", body: whole };
+  }
   let buffer = new Uint8Array();
   if (body === null) { return { kind: "complete", body: buffer }; }
   const reader = body.getReader();

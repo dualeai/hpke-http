@@ -1159,6 +1159,96 @@ test("Fetch limits reject values that an integer conversion could change", async
   }
 });
 
+test("Browser Fetch sends a body when the browser has no Request.body", async () => {
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
+  const hpkeFetch = createHpkeFetch({
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (_input, init) => {
+        const opened = openRequest(server, init.body, PSK);
+        return new Response(opened.right.protect(200, [], opened.body), {
+          headers: { "content-type": RESPONSE_MEDIA_TYPE },
+        });
+      },
+    }),
+    psk: PSK,
+    pskId: PSK_ID,
+    limits: { maxBodyLength: 16 },
+  });
+  const process = Object.getOwnPropertyDescriptor(globalThis, "process");
+  const NodeRequest = globalThis.Request;
+  const body = Object.getOwnPropertyDescriptor(NodeRequest.prototype, "body");
+  const stream = (text) => new Blob([text]).stream();
+  try {
+    Object.defineProperty(globalThis, "process", { ...process, get: () => undefined });
+    delete NodeRequest.prototype.body;
+    // Such a browser makes a text of a stream.
+    globalThis.Request = class extends NodeRequest {
+      constructor(input, init) {
+        super(input, init?.body instanceof ReadableStream ? { ...init, body: String(init.body) } : init);
+      }
+    };
+    for (const content of ["hello", stream("hello")]) {
+      const reply = await hpkeFetch("https://api.example.test/items", { method: "POST", body: content, duplex: "half" });
+      assert.equal(await reply.text(), "hello");
+    }
+    assert.equal(await (await hpkeFetch("https://api.example.test/items")).text(), "");
+    for (const content of ["a".repeat(17), stream("a".repeat(17))]) {
+      await assert.rejects(
+        hpkeFetch("https://api.example.test/items", { method: "POST", body: content, duplex: "half" }),
+        (error) => error instanceof HpkeError && error.code === "request_too_large",
+      );
+    }
+    await assert.rejects(hpkeFetch("https://api.example.test/items", { body: stream("a"), duplex: "half" }), TypeError);
+  } finally {
+    globalThis.Request = NodeRequest;
+    Object.defineProperty(NodeRequest.prototype, "body", body);
+    Object.defineProperty(globalThis, "process", process);
+    hpkeFetch.close();
+    server.close();
+  }
+});
+
+test("Browser Fetch refuses a large body when the browser cannot send a stream", async () => {
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  let posts = 0;
+  const hpkeFetch = createHpkeFetch({
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async () => {
+        posts += 1;
+        throw new TypeError("no stream here");
+      },
+    }),
+    psk: PSK,
+    pskId: PSK_ID,
+    limits: { maxBodyLength: 16 },
+  });
+  const process = Object.getOwnPropertyDescriptor(globalThis, "process");
+  const NodeRequest = globalThis.Request;
+  try {
+    Object.defineProperty(globalThis, "process", { ...process, get: () => undefined });
+    // Safari before 27.3 takes a stream in a Request, does not read `duplex`, and then fails in fetch().
+    globalThis.Request = class extends NodeRequest {
+      constructor(input, { method, headers, signal, body } = {}) {
+        super(input, { method, headers, signal, body, duplex: "half" });
+      }
+    };
+    await assert.rejects(
+      hpkeFetch("https://api.example.test/items", { method: "POST", body: "a".repeat(17) }),
+      (error) => error instanceof HpkeError && error.code === "request_too_large",
+    );
+    assert.equal(posts, 0);
+  } finally {
+    globalThis.Request = NodeRequest;
+    Object.defineProperty(globalThis, "process", process);
+    hpkeFetch.close();
+  }
+});
+
 test("Browser Fetch keeps the lock of a large body until the upload has read it", async () => {
   await initialize();
   const keys = generateKeyPair(KEY_ID);
