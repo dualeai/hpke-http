@@ -21,6 +21,13 @@ A server does these steps:
 Steps 1 to 3 can raise :class:`RefusalError`. It has what you send to the
 client. To refuse a request in a later step, send ``right.protect(status)``.
 
+A socket uses a WebSocket that you open. :meth:`Client.connect` gives its first
+message, and :meth:`SocketOpening.read` reads the answer. The server uses
+:meth:`RequestStart.from_message`, :meth:`Server.authenticate_socket`, and
+:class:`AdmittedSocket`. Then each side has a :class:`SocketReader` and a
+:class:`SocketWriter`. The timers and the close codes are your work: see
+"Socket" in PROTOCOL.md.
+
 Threads can share one ``Client`` or ``Server``. Their ``close()`` stops new
 calls; a call that runs at that time still ends normally. Use each other object
 from one thread at a time: a second call at the same time raises ``StateError``.
@@ -193,12 +200,16 @@ class RefusalError(ProtocolError):
     If not, send ``reply`` as the body of an outer reply with status 200 and
     :data:`hpke_http.RESPONSE_MEDIA_TYPE`; ``status`` is the status inside.
     ``code`` is for the log of the server. Do not send it.
+
+    On a socket, send ``reply`` as a message, if there is one, and close the
+    outer socket with ``close_code``.
     """
 
-    def __init__(self, code: str, message: str, status: int, reply: bytes | None) -> None:
+    def __init__(self, code: str, message: str, status: int, reply: bytes | None, close_code: int) -> None:
         super().__init__(code, message)
         self.status = status
         self.reply = reply
+        self.close_code = close_code
 
 
 def generate_key_pair(key_id: int) -> KeyPair:
@@ -357,6 +368,16 @@ class Client:
         writer, reader, first = _call(self._open().begin, *_export_head(head))
         return RequestWriter(writer), ResponseReader(reader), first
 
+    def connect(self, head: SocketHead) -> tuple[SocketOpening, bytes]:
+        """Start a socket. Return the state that waits for the answer, and the first message to send."""
+        opening, first = _call(
+            self._open().connect,
+            _ascii(head.authority, "authority"),
+            _ascii(head.path, "path"),
+            _export_headers(head.headers),
+        )
+        return SocketOpening(opening), first
+
     @property
     def closed(self) -> bool:
         """Whether the native configuration and its PSK were released."""
@@ -494,6 +515,15 @@ class Server:
         native = start._inner  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         return Authenticated(_call(self._open().authenticate, native, key))
 
+    def authenticate_socket(self, start: RequestStart, psk: bytes | None) -> AuthenticatedSocket:
+        """Check the start of a socket, which comes from :meth:`RequestStart.from_message`.
+
+        The arguments and errors are those of :meth:`authenticate`.
+        """
+        key = None if psk is None else _as_bytes(psk)
+        native = start._inner  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        return AuthenticatedSocket(_call(self._open().authenticate_socket, native, key))
+
     @property
     def key_record(self) -> bytes | None:
         """Return the raw bytes for the body of a key GET, or ``None`` if ``public_key`` is a public key file."""
@@ -526,6 +556,15 @@ class RequestStart:
 
     def __init__(self, inner: _native.RequestStart) -> None:
         self._inner = inner
+
+    @classmethod
+    def from_message(cls, message: bytes) -> Self:
+        """Read the first message of a client socket. It holds the whole start.
+
+        Raises:
+            RefusalError: with status 400 and no ``reply``.
+        """
+        return cls(_call(_native.RequestStart.from_message, _as_bytes(message)))
 
     @property
     def psk_id(self) -> bytes:
@@ -733,6 +772,269 @@ class SseSplitter:
         self._inner.close()
 
 
+@dataclass(frozen=True, slots=True)
+class SocketHead:
+    """The head of a socket request: from the app on the client, and checked on the server.
+
+    ``headers`` can hold ``sec-websocket-protocol``, ``origin`` and other fields.
+    The client library writes the version and allows no extension. On the
+    server, ``headers`` starts with the fields that the client library wrote.
+    """
+
+    authority: str
+    path: str
+    headers: tuple[Header, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SocketPing:
+    """Reply with :meth:`SocketWriter.pong` and the same data."""
+
+    data: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class SocketPong:
+    """The answer to a ping."""
+
+    data: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class SocketTooLong:
+    """A message is longer than ``max_body_len``. End the socket with code 1009.
+
+    The reader gives no message after it, but still gives the
+    :class:`SocketClose` of the peer.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class SocketClose:
+    """The peer ended its direction. ``code`` is ``None`` if its Close has no code."""
+
+    code: int | None
+    reason: str = ""
+
+
+# What a SocketReader gives: a text message, a binary message, or one of the classes.
+SocketEvent = str | bytes | SocketPing | SocketPong | SocketTooLong | SocketClose
+
+
+class SocketFaultError(ProtocolError):
+    """The peer sent a bad message on a socket, and the reader reads no more.
+
+    Send ``close_code`` in a Close, if you did not send one. Then close the
+    outer socket with 4400.
+    """
+
+    def __init__(self, code: str, message: str, close_code: int) -> None:
+        super().__init__(code, message)
+        self.close_code = close_code
+
+
+class SocketOpening:
+    """A client socket that waits for the first message of the server. Send nothing until then."""
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: _native.SocketOpening) -> None:
+        self._inner = inner
+
+    def read(self, message: bytes) -> OpenSocket | Response:
+        """Read the first message of the server. A :class:`Response` refuses the socket.
+
+        After an error, send nothing, and close the outer socket with 4400.
+        """
+        status, headers, body, both = _call(self._inner.read, _as_bytes(message))
+        fields = _import_headers(headers)
+        if both is None:
+            return Response(status, fields, body)
+        reader, writer = both
+        return OpenSocket(fields, SocketReader(reader), SocketWriter(writer))
+
+    def close(self) -> None:
+        """Drop the socket."""
+        self._inner.close()
+
+
+class AuthenticatedSocket:
+    """A socket request with a good start. It gives nothing of the request before :meth:`admit`."""
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: _native.AuthenticatedSocket) -> None:
+        self._inner = inner
+
+    @property
+    def replay_id(self) -> bytes:
+        """The 32-byte key for one reservation in the replay store."""
+        return self._inner.replay_id
+
+    @property
+    def retain_until(self) -> int:
+        """See :attr:`Authenticated.retain_until`."""
+        return self._inner.retain_until
+
+    def admit(self, *, accepted: bool) -> AdmittedSocket:
+        """Give the answer of the replay store. This uses the object up.
+
+        Raises:
+            RefusalError: with a ``reply``.
+        """
+        (authority, path, headers), inner = _call(self._inner.admit, accepted)
+        head = SocketHead(authority.decode("ascii"), path.decode("ascii"), _import_headers(headers))
+        return AdmittedSocket(head, inner)
+
+    def refuse(self, status: int) -> bytes:
+        """Return a protected reply with only a status, for example 503 for a store that fails.
+
+        This uses the object up.
+        """
+        return _call(self._inner.refuse, _whole(status, "status", 16))
+
+    def close(self) -> None:
+        """Drop the socket."""
+        self._inner.close()
+
+
+class AdmittedSocket:
+    """A socket request that the replay store accepted.
+
+    Compare ``head.authority`` with your policy, and ask the app. An answer that
+    is not valid gives an error and keeps the object, so you can give another
+    one.
+    """
+
+    __slots__ = ("_inner", "head")
+
+    def __init__(self, head: SocketHead, inner: _native.AdmittedSocket) -> None:
+        self.head = head
+        self._inner = inner
+
+    def accept(self, headers: Sequence[Header] = ()) -> tuple[SocketReader, SocketWriter, bytes]:
+        """Open the socket. Return its two directions and the first message to send.
+
+        ``sec-websocket-protocol`` can name one subprotocol that the client
+        asked for.
+        """
+        reader, writer, first = _call(self._inner.accept, _export_headers(headers))
+        return SocketReader(reader), SocketWriter(writer), first
+
+    def refuse(self, status: int, headers: Sequence[Header] = (), body: bytes = b"") -> bytes:
+        """Return a reply that refuses the socket. ``status`` is from 300 to 599.
+
+        Send it in one message, and close the outer socket with 1000.
+        """
+        return _call(self._inner.refuse, _whole(status, "status", 16), _export_headers(headers), _as_bytes(body))
+
+    def close(self) -> None:
+        """Drop the socket."""
+        self._inner.close()
+
+
+class SocketReader:
+    """Reads the messages of the peer. After a fault or a :class:`SocketClose` it reads no more."""
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: _native.SocketReader) -> None:
+        self._inner = inner
+
+    def read(self, message: bytes) -> SocketEvent | None:
+        """Read one binary outer message. ``None`` means that a message goes on.
+
+        Raises:
+            SocketFaultError: for a bad message, and for a message after the Close.
+        """
+        event = _call(self._inner.read, _as_bytes(message))
+        if event is None:
+            return None
+        match event:
+            case ("ping", bytes(data), _):
+                return SocketPing(data)
+            case ("pong", bytes(data), _):
+                return SocketPong(data)
+            case ("too_long", _, _):
+                return SocketTooLong()
+            case ("close", str(reason), code):
+                return SocketClose(code, reason)
+            case (_, data, _):
+                return data
+
+    def near_limit(self) -> bool:
+        """Whether the key of the peer is near its limit: see :meth:`SocketWriter.near_limit`."""
+        return _call(self._inner.near_limit)
+
+    def close(self) -> None:
+        """Stop reading."""
+        self._inner.close()
+
+
+class SocketWriter:
+    """Writes the messages of one side. Each call gives one outer message: send them in this order."""
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: _native.SocketWriter) -> None:
+        self._inner = inner
+
+    def send(self, message: str | bytes, at: int = 0) -> tuple[bytes, int | None]:
+        """Write one frame of a message. Return the outer message, and the next ``at`` if the message goes on.
+
+        Call it again with the same message and this number until the number is
+        ``None``. A ping, a pong or the Close can go out between two frames.
+        """
+        if isinstance(message, str):
+            return _call(self._inner.send_text, message, at)
+        return _call(self._inner.send_binary, _as_bytes(message), at)
+
+    def ping(self, data: bytes = b"") -> bytes:
+        """Write a ping with at most 125 bytes."""
+        return _call(self._inner.ping, _as_bytes(data))
+
+    def pong(self, data: bytes) -> bytes:
+        """Reply to a :class:`SocketPing` with its data."""
+        return _call(self._inner.pong, _as_bytes(data))
+
+    def end(self, code: int | None = 1000, reason: str = "") -> bytes:
+        """Write the Close, which is the last message of this side.
+
+        ``reason`` has at most 123 UTF-8 bytes. A code that no side can send
+        gives ``invalid_configuration``, and the writer still works.
+        """
+        return _call(self._inner.end, _close_code(code), reason)
+
+    @staticmethod
+    def check_end(code: int | None, reason: str) -> None:
+        """Raise the error of :meth:`end` for these values, if messages must go out before the Close."""
+        _call(_native.SocketWriter.check_end, _close_code(code), reason)
+
+    def near_limit(self) -> bool:
+        """Whether the key of this side is near its limit of messages or bytes.
+
+        The server then ends the socket with code 1001, and the client opens a
+        new one.
+        """
+        return _call(self._inner.near_limit)
+
+    def close(self) -> None:
+        """Stop with no Close. The peer then reports a cut socket."""
+        self._inner.close()
+
+
+def _close_code(code: int | None) -> int | None:
+    return None if code is None else _whole(code, "code", 16)
+
+
+class OpenSocket(NamedTuple):
+    """An open client socket. ``headers`` can name the subprotocol that the server chose."""
+
+    headers: tuple[Header, ...]
+    reader: SocketReader
+    writer: SocketWriter
+
+
 _T = TypeVar("_T")
 _STATE_ERRORS = frozenset({"continuation already consumed", "object is in use by another call"})
 
@@ -745,6 +1047,8 @@ def _call(function: Callable[..., _T], *args: object) -> _T:
         raise ProtocolError(code, message) from None
     except _native.NativeRefusalError as error:
         raise RefusalError(*error.args) from None
+    except _native.NativeSocketError as error:
+        raise SocketFaultError(*error.args) from None
     except RuntimeError as error:
         # native/src/lib.rs raises these texts for a used or closed object and for a second call at the same time.
         if str(error) in _STATE_ERRORS:
@@ -819,12 +1123,15 @@ def _import_headers(headers: Sequence[tuple[str, str]]) -> tuple[Header, ...]:
 __all__ = [
     "PACKAGE_VERSION",
     "Admitted",
+    "AdmittedSocket",
     "Authenticated",
+    "AuthenticatedSocket",
     "Client",
     "Header",
     "KeyPair",
     "Limits",
     "Method",
+    "OpenSocket",
     "ProtocolError",
     "RefusalError",
     "RequestHead",
@@ -839,6 +1146,16 @@ __all__ = [
     "ResponseWriter",
     "Server",
     "ServerKey",
+    "SocketClose",
+    "SocketEvent",
+    "SocketFaultError",
+    "SocketHead",
+    "SocketOpening",
+    "SocketPing",
+    "SocketPong",
+    "SocketReader",
+    "SocketTooLong",
+    "SocketWriter",
     "SseSplitter",
     "StartReader",
     "StateError",

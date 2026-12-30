@@ -41,6 +41,11 @@ class TransportError(RuntimeError):
         self.status_code = status_code
 
 
+def decode_headers(fields: Iterable[tuple[bytes, bytes]]) -> list[tuple[str, str]]:
+    """Return ASGI fields as text, with lower-case names."""
+    return [(name.decode("ascii").lower(), value.decode("ascii")) for name, value in fields]
+
+
 def filter_request_headers(fields: Iterable[tuple[str, str]]) -> tuple[Header, ...]:
     """Drop transport fields and ``Accept-Encoding``. Keep the order of the other fields."""
     # The HTTP library sets Accept-Encoding, but the engine selects the coding of a reply.

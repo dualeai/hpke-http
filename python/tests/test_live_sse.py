@@ -14,7 +14,7 @@ import trustme
 import uvicorn
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from hpke_http import TransportError
+from hpke_http import TransportError, _native
 from hpke_http.middleware.aiohttp import HPKEClientSession
 from hpke_http.middleware.aiohttp import HPKEEndpoint as AiohttpEndpoint
 from hpke_http.middleware.aiohttp import HPKEStreamResponse as AiohttpStreamResponse
@@ -46,6 +46,8 @@ async def live_host(app: HPKEMiddleware, path: Path) -> AsyncGenerator[tuple[str
         ssl_keyfile=str(key_path),
         lifespan="off",
         log_level="error",
+        ws_max_size=_native.MAX_CLIENT_MESSAGE,
+        ws_per_message_deflate=False,
     )
     server = uvicorn.Server(config)
     task = asyncio.create_task(server.serve())

@@ -173,9 +173,8 @@ From your monitoring, run `show` on the live record, as in
 [change or replace a key](https://github.com/dualeai/hpke-http/blob/main/README.md#change-or-replace-a-key):
 the middleware does not check the signature or the end date of the record.
 
-Two kinds of calls reach your app **without** HPKE: calls to paths other than
-`transport_path`, and WebSocket connections on all paths, even on `transport_path`.
-Your app cannot tell them from protected calls: it gets no PSK ID and no mark of
+Calls and WebSockets on paths other than `transport_path` reach your app **without**
+HPKE. Your app cannot tell them from protected ones: it gets no PSK ID and no mark of
 HPKE. So if your routes must use HPKE, refuse those calls before `protected_app`.
 The PSK authenticates the client; your app still decides which actions to allow.
 
@@ -243,6 +242,47 @@ async def events(request):
 
     return StreamingResponse(parts(), media_type="text/event-stream")
 ```
+
+### Serve a WebSocket
+
+Write a normal WebSocket route in `app`. The client opens a WebSocket on
+`transport_path`, and the middleware gives your route the protected one inside it:
+
+```python
+from starlette.routing import WebSocketRoute
+
+
+async def live(websocket):
+    await websocket.accept()
+    async for text in websocket.iter_text():
+        await websocket.send_text(text)
+
+
+routes = [WebSocketRoute("/live", live)]
+```
+
+Set the message limit of your ASGI server to the largest message of a client, and turn
+its compression off, because encrypted bytes do not get smaller. For uvicorn, which
+needs the `websockets` package:
+
+```sh
+uvicorn service:protected_app --ws-max-size 67485 --ws-per-message-deflate false
+```
+
+- Refuse a socket before `accept()`: `close()` gives the client a 403, and
+  `send_denial_response()` gives it your whole reply.
+- When your route returns, the socket ends with code 1000. When it raises an error, the
+  code is 1011, and the ASGI server logs the error.
+- If the connection is lost, your route gets code 1006. The middleware does not cancel
+  the route.
+- The middleware ends a socket with code 1001 before it is one hour old, so that no key
+  is in use for longer. Your client must then open a new one.
+- `max_body_len` limits each message of the client. A longer one ends the socket with
+  code 1009.
+- The two callbacks run once for each socket, with its outer WebSocket scope.
+- A proxy must pass WebSockets on `transport_path`. Set its idle timeout to more than 20
+  seconds: each side sends a ping after 20 quiet seconds.
+- CORS does not cover WebSockets. Only a client with a PSK can open one.
 
 ### Browser CORS
 
@@ -460,7 +500,8 @@ limits = Limits(max_request_bytes=64 * 1024 * 1024, max_body_len=4 * 1024 * 1024
 ```
 
 `max_request_bytes` is for each request body. `max_body_len` is for finite replies,
-for each SSE event, and for a request body that the library holds whole:
+for each SSE event, for each received WebSocket message, and for a request body that the
+library holds whole:
 `Client.protect()` and `read_to_end()`. The limits count clear bytes, before
 compression.
 

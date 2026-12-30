@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod socket;
+
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hpke_http::{
@@ -17,6 +19,10 @@ use pyo3::{
     pybacked::PyBackedBytes,
     types::{PyBytes, PyModule},
 };
+use socket::{
+    NativeAdmittedSocket, NativeAuthenticatedSocket, NativeSocketOpening, NativeSocketReader,
+    NativeSocketWriter,
+};
 
 create_exception!(
     _native,
@@ -29,7 +35,14 @@ create_exception!(
     _native,
     NativeRefusalError,
     PyException,
-    "The server refuses a request: code, message, status, and the protected reply."
+    "The server refuses a request: code, message, status, the protected reply, and the close code of a socket."
+);
+
+create_exception!(
+    _native,
+    NativeSocketError,
+    PyException,
+    "A bad message on a socket: code, message, and the code for the Close."
 );
 
 type NativeLimits = (usize, usize, usize, usize, u64);
@@ -325,6 +338,20 @@ impl NativeClient {
         };
         Ok((writer, NativeResponseReader::new(reader), first))
     }
+
+    fn connect(
+        &self,
+        py: Python<'_>,
+        authority: Vec<u8>,
+        path: Vec<u8>,
+        headers: NativeHeaders,
+    ) -> PyResult<(NativeSocketOpening, Vec<u8>)> {
+        let head = socket::import_head(authority, path, headers);
+        let (opening, first) = py
+            .detach(|| self.inner.connect(&head))
+            .map_err(native_error)?;
+        Ok((NativeSocketOpening::new(opening), first))
+    }
 }
 
 #[pyclass(name = "RequestWriter", module = "hpke_http._native", frozen)]
@@ -439,6 +466,20 @@ impl NativeServer {
             inner: Shared::new(authenticated),
         })
     }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn authenticate_socket(
+        &self,
+        py: Python<'_>,
+        start: &NativeRequestStart,
+        psk: Option<PyBackedBytes>,
+    ) -> PyResult<NativeAuthenticatedSocket> {
+        start
+            .inner
+            .consume(|start| py.detach(|| self.inner.authenticate_socket(start, psk.as_deref())))?
+            .map(NativeAuthenticatedSocket::new)
+            .map_err(refusal)
+    }
 }
 
 #[pyclass(name = "StartReader", module = "hpke_http._native", frozen)]
@@ -494,6 +535,13 @@ impl NativeRequestStart {
 
 #[pymethods]
 impl NativeRequestStart {
+    #[staticmethod]
+    fn from_message(message: &[u8]) -> PyResult<Self> {
+        RequestStart::from_message(message)
+            .map(Self::new)
+            .map_err(refusal)
+    }
+
     #[getter]
     fn psk_id(&self) -> Vec<u8> {
         self.psk_id.clone()
@@ -790,13 +838,14 @@ fn export_part(part: ResponsePart) -> PyResult<NativePart> {
 }
 
 fn refusal(refusal: Refusal) -> PyErr {
+    let close_code = refusal.close_code();
     let Refusal {
         status,
         error,
         reply,
     } = refusal;
     let reply = reply.map(|reply| Python::attach(|py| PyBytes::new(py, &reply).unbind()));
-    NativeRefusalError::new_err((error.code(), error.to_string(), status, reply))
+    NativeRefusalError::new_err((error.code(), error.to_string(), status, reply, close_code))
 }
 
 fn native_error(error: Error) -> PyErr {
@@ -815,7 +864,19 @@ fn native_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
         "NativeRefusalError",
         module.py().get_type::<NativeRefusalError>(),
     )?;
+    module.add(
+        "NativeSocketError",
+        module.py().get_type::<NativeSocketError>(),
+    )?;
     module.add("VERSION", hpke_http::VERSION)?;
+    module.add("SOCKET_PROTOCOL", hpke_http::SOCKET_PROTOCOL)?;
+    module.add("MAX_CLIENT_MESSAGE", hpke_http::MAX_CLIENT_MESSAGE)?;
+    module.add("MAX_SERVER_MESSAGE", hpke_http::MAX_SERVER_MESSAGE)?;
+    module.add("SOCKET_OPEN_SECS", hpke_http::SOCKET_OPEN_SECS)?;
+    module.add("SOCKET_CLOSE_SECS", hpke_http::SOCKET_CLOSE_SECS)?;
+    module.add("SOCKET_PING_SECS", hpke_http::SOCKET_PING_SECS)?;
+    module.add("SOCKET_PINGS", hpke_http::SOCKET_PINGS)?;
+    module.add("SOCKET_LIFETIME_SECS", hpke_http::SOCKET_LIFETIME_SECS)?;
     module.add("REQUEST_MEDIA_TYPE", hpke_http::REQUEST_MEDIA_TYPE)?;
     module.add("RESPONSE_MEDIA_TYPE", hpke_http::RESPONSE_MEDIA_TYPE)?;
     module.add("KEY_RECORD_MEDIA_TYPE", hpke_http::KEY_RECORD_MEDIA_TYPE)?;
@@ -847,6 +908,11 @@ fn native_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeResponseRight>()?;
     module.add_class::<NativeResponseWriter>()?;
     module.add_class::<NativeSseSplitter>()?;
+    module.add_class::<NativeSocketOpening>()?;
+    module.add_class::<NativeAuthenticatedSocket>()?;
+    module.add_class::<NativeAdmittedSocket>()?;
+    module.add_class::<NativeSocketReader>()?;
+    module.add_class::<NativeSocketWriter>()?;
     Ok(())
 }
 

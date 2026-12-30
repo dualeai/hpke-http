@@ -29,6 +29,7 @@ share. As with HTTPS, message sizes, timing, and IP addresses stay visible: see
   compresses bodies with zstd when that makes them smaller.
 - Read complete replies after all checks pass, or live server-sent events (SSE)
   as they arrive, each part checked.
+- Open protected WebSockets: each message is encrypted and checked too.
 - Use the same Rust engine from Python, TypeScript, and Rust. All three use the
   same message format and run the same checks.
 
@@ -44,8 +45,10 @@ Each package also has the low-level `Client` and `Server` API for your own HTTP 
 
 - Methods: GET, POST, PUT, PATCH, DELETE, HEAD, and OPTIONS.
 - Replies: live SSE, or any other reply (a **finite reply**), which the client
-  checks in full before you read it. WebSockets, CONNECT tunnels, and other live
-  reply formats are not supported.
+  checks in full before you read it. CONNECT tunnels and other live reply formats are
+  not supported.
+- WebSockets: text and binary messages, subprotocols, and close codes, with no extension
+  such as compression. A socket lives at most one hour.
 - App fields: the path cannot hold an encoded slash (`%2F`), or a `.` or `..`
   segment. Header values use only printable ASCII and tab. Trailers, and a
   `Content-Encoding` of your app, are not supported. See the [field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#logical-http-checks).
@@ -182,7 +185,8 @@ These rules are for each server, in any language:
 - **Proxies:** do not cache outer GET and POST replies, keep their content types, and
   disable HTTP compression. For live SSE, disable buffering and set idle timeouts.
   Both sides send `Incremental: ?1`, which asks a proxy not to buffer, but not every
-  proxy obeys it. A proxy cannot check the encrypted path, headers, or body: check them in the app.
+  proxy obeys it. For WebSockets, pass the upgrade, and set an idle timeout of more than
+  20 seconds. A proxy cannot check the encrypted path, headers, or body: check them in the app.
 - **Resources:** limit concurrent uploads, time, and temporary disk use. In the engine,
   an open upload from a client of this library holds about 0.6 MB of memory on the server
   and 1.2 MB on the client. A client with other code can make the server hold about 9 MB.

@@ -58,6 +58,7 @@ dev = [
     "twine~=6.1",                # Package verification before PyPI upload
     "vulture~=2.14",
     "uvicorn~=0.55",           # Local TLS ASGI live-stream tests
+    "websockets~=17.4",         # uvicorn needs it for the socket tests
 ]
 # Test runner for services that use this package. hpke_http.testing needs no extra.
 testing = [

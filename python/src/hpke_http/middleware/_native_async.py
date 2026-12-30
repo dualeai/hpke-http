@@ -6,7 +6,7 @@ import asyncio
 import threading
 from collections.abc import Callable
 from contextvars import copy_context
-from typing import TypeVar, cast
+from typing import Any, TypeVar, cast
 
 _T = TypeVar("_T")
 
@@ -50,12 +50,34 @@ async def run_native(operation: Callable[..., _T], *args: object, **kwargs: obje
         return cast("_T", future.result())
     # Read the error, so that asyncio does not log it: the cancel wins.
     if not future.cancelled() and future.exception() is None:
-        _discard(future.result())
+        discard(future.result())
     raise cancel
 
 
-def _discard(result: object) -> None:
-    """Close a worker result that the cancelled caller never gets. It can hold key material."""
+async def cancel_and_wait(*tasks: asyncio.Future[Any]) -> asyncio.CancelledError | None:
+    """Cancel the tasks and wait until all end, also when this task gets more cancels.
+
+    Return the first cancel of this task during the wait, or None. An anyio cancel scope sends a cancel on each loop
+    turn, so one plain wait would end before the tasks end.
+    Source: https://anyio.readthedocs.io/en/stable/cancellation.html#differences-between-asyncio-and-anyio-cancellation-semantics
+    """
+    for task in tasks:
+        task.cancel()
+    cancel: asyncio.CancelledError | None = None
+    while not all(task.done() for task in tasks):
+        try:
+            await asyncio.wait(tasks)
+        except asyncio.CancelledError as error:
+            cancel = cancel or error
+    for task in tasks:
+        if not task.cancelled():
+            # The call reports its own error. Mark this one as read, so that asyncio does not log it.
+            task.exception()
+    return cancel
+
+
+def discard(result: object) -> None:
+    """Close a worker result that the caller does not use. It can hold key material."""
     items: tuple[object, ...] = cast("tuple[object, ...]", result) if isinstance(result, tuple) else (result,)
     for item in items:
         close = getattr(item, "close", None)

@@ -1,4 +1,4 @@
-"""ASGI middleware for protected requests and live SSE replies. It runs on asyncio only, not on trio."""
+"""ASGI middleware for protected requests, live SSE replies, and sockets. It runs on asyncio only, not on trio."""
 
 from __future__ import annotations
 
@@ -7,17 +7,22 @@ import inspect
 import tempfile
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
+from typing import Protocol, TypeVar
 from urllib.parse import unquote
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from hpke_http import _native
+from hpke_http.middleware._asgi_socket import AppSocket, HostSocket
 from hpke_http.middleware._discovery import (
     KEY_MEDIA_TYPE,
     https_origin,
 )
-from hpke_http.middleware._native_async import INLINE_LEN, run_native
+from hpke_http.middleware._native_async import INLINE_LEN, cancel_and_wait, run_native
+from hpke_http.middleware._socket import OUTER_FAILED, OUTER_OK, OUTER_TIMEOUT
 from hpke_http.protocol import (
     Admitted,
+    AdmittedSocket,
     Limits,
     ProtocolError,
     RefusalError,
@@ -27,6 +32,7 @@ from hpke_http.protocol import (
     ResponseRight,
     ResponseWriter,
     Server,
+    SocketHead,
     SseSplitter,
     StartReader,
     StateError,
@@ -36,6 +42,7 @@ from hpke_http.transport import (
     REQUEST_MEDIA_TYPE,
     RESPONSE_MEDIA_TYPE,
     TransportError,
+    decode_headers,
     filter_request_headers,
     filter_response_headers,
     media_type,
@@ -47,6 +54,21 @@ PSKResolver = Callable[[bytes, Scope], bytes | Awaitable[bytes]]
 ReplayAdmitter = Callable[[bytes, int, Scope], bool | Awaitable[bool]]
 
 _DEFAULT_LIMITS = Limits()
+_AdmittedT_co = TypeVar("_AdmittedT_co", covariant=True)
+
+
+class _Authentic(Protocol[_AdmittedT_co]):
+    """A good start of a request or of a socket."""
+
+    @property
+    def replay_id(self) -> bytes: ...
+    @property
+    def retain_until(self) -> int: ...
+    def admit(self, *, accepted: bool) -> _AdmittedT_co: ...
+    def refuse(self, status: int) -> bytes: ...
+    def close(self) -> None: ...
+
+
 _METHOD_NOT_ALLOWED_STATUS = 405
 _NO_STORE = (b"cache-control", b"no-store")
 _KEY_HEADERS = [(b"content-type", KEY_MEDIA_TYPE.encode()), _NO_STORE]
@@ -128,6 +150,13 @@ class HPKEMiddleware:
     before the app starts. A body above 256 KiB moves to a temporary file, which
     holds clear bytes, and then reaches the app through normal ASGI request events.
 
+    A WebSocket on ``transport_path`` with the subprotocol ``hpke-http-6`` carries
+    a protected socket. The app gets the normal ASGI WebSocket events and can
+    refuse it with a whole reply. ``limits.max_body_len`` is the longest message
+    that a client can send. The app gets code 1006 for a lost socket. When the app
+    ends, the socket ends with code 1000, or with 1011 after an error. The resolver
+    and the admitter get the WebSocket scope.
+
     A refusal before the start of a request opens is a plain status with no body:
     400, 405, 415, 422 or 503. Each later refusal is a protected reply, so the
     client gets it as a reply of the app: 400, 409, 421, 500 or 503.
@@ -181,11 +210,11 @@ class HPKEMiddleware:
         if scope["type"] == "lifespan":
             await self._run_lifespan(scope, receive, send)
             return
-        if scope["type"] != "http":
+        if scope["type"] not in ("http", "websocket") or scope.get("path") != self._transport_path:
             await self.app(scope, receive, send)
             return
-        if scope.get("path") != self._transport_path:
-            await self.app(scope, receive, send)
+        if scope["type"] == "websocket":
+            await self._run_socket(scope, receive, send)
             return
         try:
             if scope.get("query_string"):
@@ -227,7 +256,7 @@ class HPKEMiddleware:
 
     async def _run_request(self, scope: Scope, receive: Receive, send: Send) -> None:
         start, rest, more = await _read_start(receive)
-        admitted = await self._admit(start, scope)
+        admitted = await self._admit(start, scope, self._server.authenticate)
         try:
             await self._run_admitted(admitted, rest, scope, receive, send, more=more)
         except _RefusedError as refusal:
@@ -240,7 +269,74 @@ class HPKEMiddleware:
             admitted.reader.close()
             admitted.right.close()
 
-    async def _admit(self, start: RequestStart, scope: Scope) -> Admitted:
+    async def _run_socket(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (await receive())["type"] != "websocket.connect":
+            return
+        asked = _native.SOCKET_PROTOCOL in scope.get("subprotocols", ())
+        if self.closed or not asked or scope.get("query_string"):
+            status = 503 if self.closed else 400
+            if "websocket.http.response" in (scope.get("extensions") or {}):
+                await _send_reply(send, status, [_NO_STORE], b"", kind="websocket.http.response")
+            else:
+                # The host replies with 403.
+                await send({"type": "websocket.close"})
+            return
+        await send({"type": "websocket.accept", "subprotocol": _native.SOCKET_PROTOCOL})
+        outer = HostSocket(receive, send)
+        try:
+            if (admitted := await self._open_socket(outer, scope)) is not None:
+                await self._run_socket_app(admitted, outer, scope)
+        finally:
+            await outer.release()
+
+    async def _open_socket(self, outer: HostSocket, scope: Scope) -> AdmittedSocket | None:
+        """Read the first message and admit it. If this gives nothing, the outer socket is closed."""
+        try:
+            async with asyncio.timeout(_native.SOCKET_OPEN_SECS):
+                first = await outer.receive()
+        except TimeoutError:
+            await outer.refuse(None, OUTER_TIMEOUT)
+            return None
+        if first is None:
+            return None
+        try:
+            start = RequestStart.from_message(first)
+            admitted = await self._admit(start, scope, self._server.authenticate_socket)
+        except (_RefusedError, RefusalError) as refusal:
+            await outer.refuse(refusal.reply, refusal.close_code)
+            return None
+        if not self._allows(scope, admitted.head.authority):
+            await outer.refuse(admitted.refuse(421), OUTER_OK)
+            return None
+        return admitted
+
+    async def _run_socket_app(self, admitted: AdmittedSocket, outer: HostSocket, scope: Scope) -> None:
+        inner = AppSocket(admitted, outer)
+        app = asyncio.ensure_future(self.app(_inner_scope(scope, admitted.head), inner.receive, inner.send))
+        link = asyncio.create_task(inner.run())
+        cancel_in_flight = False
+        try:
+            # The app gets the end of the socket as an event, and can then do its own work. So nothing cancels it here.
+            await asyncio.wait((app,))
+            inner.finish(failed=app.cancelled() or app.exception() is not None)
+            await link
+            # The host logs an error of the app.
+            await app
+        except asyncio.CancelledError:
+            cancel_in_flight = True
+            raise
+        finally:
+            cancel = await cancel_and_wait(app, link)
+            admitted.close()
+            if cancel is not None and not cancel_in_flight:
+                raise cancel
+
+    async def _admit(
+        self,
+        start: RequestStart,
+        scope: Scope,
+        authenticate: Callable[[RequestStart, bytes | None], _Authentic[_AdmittedT_co]],
+    ) -> _AdmittedT_co:
         """Find the PSK, authenticate the start, and reserve its replay ID."""
         psk: bytes | None
         try:
@@ -251,7 +347,7 @@ class HPKEMiddleware:
             psk = None
         except Exception as error:
             raise _RefusedError(503) from error
-        authenticated = await run_native(self._server.authenticate, start, psk)
+        authenticated = await run_native(authenticate, start, psk)
         try:
             try:
                 answer = self._replay_admitter(authenticated.replay_id, authenticated.retain_until, scope)
@@ -262,14 +358,16 @@ class HPKEMiddleware:
         finally:
             authenticated.close()
 
+    def _allows(self, scope: Scope, authority: str) -> bool:
+        try:
+            return _target_is_allowed(scope, authority, self._expected_authority)
+        except (UnicodeError, ValueError, TransportError):
+            return False
+
     async def _run_admitted(
         self, admitted: Admitted, rest: bytes, scope: Scope, receive: Receive, send: Send, *, more: bool
     ) -> None:
-        try:
-            allowed = _target_is_allowed(scope, admitted.head.authority, self._expected_authority)
-        except (UnicodeError, ValueError, TransportError):
-            allowed = False
-        if not allowed:
+        if not self._allows(scope, admitted.head.authority):
             raise _RefusedError(421)
         inner_scope = _inner_scope(scope, admitted.head)
         try:
@@ -320,7 +418,7 @@ class HPKEMiddleware:
             # Source: https://docs.python.org/3/library/asyncio-task.html#asyncio.wait
             ended.set()
             try:
-                cancel = await _cancel_and_wait(app, watcher)
+                cancel = await cancel_and_wait(app, watcher)
             finally:
                 sink.close()
             # Keep a cancel that came during the wait. A cancel in flight keeps its own message.
@@ -334,7 +432,7 @@ async def _await_application(
     try:
         await asyncio.wait((app, watcher), return_when=asyncio.FIRST_COMPLETED)
         if ended.is_set() and not sink.complete:
-            cancel = await _cancel_and_wait(app)
+            cancel = await cancel_and_wait(app)
             # A cancel of this call during the wait stays a cancel.
             if cancel is not None:
                 raise cancel
@@ -417,7 +515,7 @@ class _ResponseSink:
             raise _ResponseCaptureError("application response trailers are unsupported")
         self._status = int(message["status"])
         try:
-            self._headers = _decode_headers(message.get("headers", []))
+            self._headers = decode_headers(message.get("headers", []))
         except UnicodeError as error:
             raise _ResponseCaptureError("application emitted non-ASCII response headers") from error
         filtered = filter_response_headers(self._headers)
@@ -558,9 +656,14 @@ class _RefusedError(RuntimeError):
         self.status = status
         self.reply = reply
 
+    @property
+    def close_code(self) -> int:
+        """The code that closes an outer socket. With no reply, a fault of the server is the reason."""
+        return OUTER_FAILED if self.reply is None else OUTER_OK
+
 
 def _scope_headers(scope: Scope) -> list[tuple[str, str]]:
-    return _decode_headers(scope.get("headers", []))
+    return decode_headers(scope.get("headers", []))
 
 
 def _check_outer_headers(scope: Scope) -> None:
@@ -572,10 +675,6 @@ def _check_outer_headers(scope: Scope) -> None:
         raise _RefusedError(400) from error
     if media_type(content_type) != REQUEST_MEDIA_TYPE or (content_encoding or "identity").lower() != "identity":
         raise _RefusedError(415)
-
-
-def _decode_headers(fields: Iterable[tuple[bytes, bytes]]) -> list[tuple[str, str]]:
-    return [(name.decode("ascii").lower(), value.decode("ascii")) for name, value in fields]
 
 
 def _single_header(fields: Iterable[tuple[str, str]], name: str) -> str | None:
@@ -594,7 +693,7 @@ def _target_is_allowed(
     return expected is not None and https_origin(f"https://{authority}/") == https_origin(f"https://{expected}/")
 
 
-def _inner_scope(scope: Scope, request: RequestHead) -> Scope:
+def _inner_scope(scope: Scope, request: RequestHead | SocketHead) -> Scope:
     raw_path, separator, query = request.path.partition("?")
     logical_fields = filter_request_headers((field.name, field.value) for field in request.headers)
     fields = [(field.name.encode("ascii"), field.value.encode("ascii")) for field in logical_fields]
@@ -602,14 +701,19 @@ def _inner_scope(scope: Scope, request: RequestHead) -> Scope:
     inner = dict(scope)
     inner.update(
         {
-            "method": request.method.value,
-            "scheme": "https",
             "path": unquote(raw_path, errors="strict"),  # The engine lets only UTF-8 through.
             "raw_path": raw_path.encode("ascii"),
             "query_string": query.encode("ascii") if separator else b"",
             "headers": fields,
         }
     )
+    if isinstance(request, RequestHead):
+        inner.update({"method": request.method.value, "scheme": "https"})
+    else:
+        names = ",".join(field.value for field in logical_fields if field.name == "sec-websocket-protocol")
+        subprotocols = [name for part in names.split(",") if (name := part.strip())]
+        extensions: dict[str, dict[str, object]] = {"websocket.http.response": {}}
+        inner.update({"scheme": "wss", "subprotocols": subprotocols, "extensions": extensions})
     return inner
 
 
@@ -637,38 +741,18 @@ def _spooled_receive(spool: tempfile.SpooledTemporaryFile[bytes], ended: asyncio
     return receive
 
 
-async def _cancel_and_wait(*tasks: asyncio.Future[None]) -> asyncio.CancelledError | None:
-    """Cancel the tasks and wait until all end, also when this task gets more cancels.
-
-    Return the first cancel of this task during the wait, or None. An anyio cancel scope sends a cancel on each loop
-    turn, so one plain wait would end before the tasks end.
-    Source: https://anyio.readthedocs.io/en/stable/cancellation.html#differences-between-asyncio-and-anyio-cancellation-semantics
-    """
-    for task in tasks:
-        task.cancel()
-    cancel: asyncio.CancelledError | None = None
-    while not all(task.done() for task in tasks):
-        try:
-            await asyncio.wait(tasks)
-        except asyncio.CancelledError as error:
-            cancel = cancel or error
-    for task in tasks:
-        if not task.cancelled():
-            # The call reports its own error. Mark this one as read, so that asyncio does not log it.
-            task.exception()
-    return cancel
-
-
 async def _watch_disconnect(outer_receive: Receive, ended: asyncio.Event) -> None:
     while (await outer_receive())["type"] != "http.disconnect":
         pass
     ended.set()
 
 
-async def _send_reply(send: Send, status: int, fields: list[tuple[bytes, bytes]], body: bytes) -> None:
+async def _send_reply(
+    send: Send, status: int, fields: list[tuple[bytes, bytes]], body: bytes, *, kind: str = "http.response"
+) -> None:
     headers = [*fields, (b"content-length", str(len(body)).encode())]
-    await send({"type": "http.response.start", "status": status, "headers": headers})
-    await send({"type": "http.response.body", "body": body, "more_body": False})
+    await send({"type": f"{kind}.start", "status": status, "headers": headers})
+    await send({"type": f"{kind}.body", "body": body, "more_body": False})
 
 
 __all__ = ["HPKEMiddleware", "PSKResolver", "ReplayAdmitter"]
