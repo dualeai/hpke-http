@@ -12,6 +12,7 @@ readme = "../../README.md"
 keywords = ["hpke", "http", "encryption", "rfc9180"]
 categories = ["cryptography", "web-programming"]
 # The test vectors are larger than the code, and only the tests read them.
+exclude = ["/benches", "/tests"]
 
 [dependencies]
 base64ct.workspace = true
