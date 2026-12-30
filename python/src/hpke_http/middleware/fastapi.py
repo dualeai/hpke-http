@@ -48,9 +48,9 @@ from hpke_http.transport import (
     media_type,
 )
 
-# Resolve one public PSK ID without receiving authenticated plaintext.
+# Return the PSK of a public ID. No check proved the ID yet.
 PSKResolver = Callable[[bytes, Scope], bytes | Awaitable[bytes]]
-# Atomically reserve one replay ID until its exclusive Unix deadline.
+# Reserve a replay ID until a Unix second, in one atomic step. Return True only if the store had no entry for it.
 ReplayAdmitter = Callable[[bytes, int, Scope], bool | Awaitable[bool]]
 
 _DEFAULT_LIMITS = Limits()
@@ -108,13 +108,13 @@ def _store_some(parts: Iterator[bytes], spool: tempfile.SpooledTemporaryFile[byt
 
 
 class HPKEMiddleware:
-    """Authenticate protected requests before invoking an ASGI application.
+    """Check protected requests and sockets before the ASGI app gets them.
 
-    ``replay_admitter`` must atomically reserve a replay ID if absent, retain it
-    until the supplied exclusive Unix deadline, and return ``True`` only for
-    that first reservation. An error gives 503, and each other result gives 409.
-    The middleware never releases plaintext before this callback accepts the
-    request.
+    ``replay_admitter`` must reserve a replay ID in one atomic step if the store
+    has no entry for it, and keep it until the given Unix second. It returns
+    ``True`` only for this first reservation. An error gives 503, and each other
+    result gives 409. The app gets nothing of a request before this callback
+    accepts it.
 
     ``psk_resolver`` receives a public ID that no check proved yet. It raises
     ``LookupError`` for an unknown ID. Another exception says that the source
@@ -137,9 +137,9 @@ class HPKEMiddleware:
     delivery time of a POST, and the clock margin before making all workers
     advertise B alone.
 
-    ``expected_authority`` fixes the authenticated authority accepted by this
-    endpoint. Without it, the middleware compares the inner authority with the
-    outer ASGI ``Host`` field.
+    ``expected_authority`` is the one authority that a protected request can
+    name. Without it, the middleware compares the authority inside with the
+    outer ``Host`` field.
 
     The middleware closes its native server after the application handled the ASGI
     ``lifespan.shutdown`` event. With a host or an application that has no
@@ -152,10 +152,11 @@ class HPKEMiddleware:
 
     A WebSocket on ``transport_path`` with the subprotocol ``hpke-http-6`` carries
     a protected socket. The app gets the normal ASGI WebSocket events and can
-    refuse it with a whole reply. ``limits.max_body_len`` is the longest message
-    that a client can send. The app gets code 1006 for a lost socket. When the app
-    ends, the socket ends with code 1000, or with 1011 after an error. The resolver
-    and the admitter get the WebSocket scope.
+    refuse it with a whole reply. A client message over ``limits.max_body_len``
+    ends the socket with code 1009. The middleware ends a socket with code 1001
+    before it is one hour old. The app gets code 1006 for a lost socket. When the
+    app ends, the socket ends with code 1000, or with 1011 after an error. The
+    resolver and the admitter get the WebSocket scope.
 
     A refusal before the start of a request opens is a plain status with no body:
     400, 405, 415, 422 or 503. Each later refusal is a protected reply, so the
@@ -198,12 +199,16 @@ class HPKEMiddleware:
         self._max_response_body_len = limits.max_body_len
 
     def close(self) -> None:
-        """Release the native recipient-key configuration."""
+        """Release the server private keys.
+
+        Each later key GET and protected request gets status 503, and the middleware
+        refuses each later socket.
+        """
         self._server.close()
 
     @property
     def closed(self) -> bool:
-        """Return whether the native recipient-key configuration is closed."""
+        """Return whether the server private keys were released."""
         return self._server.closed
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -641,7 +646,7 @@ async def _receive_body(receive: Receive) -> tuple[bytes, bool]:
 
 
 class _ResponseCaptureError(RuntimeError):
-    """The downstream application violated the bounded ASGI response contract."""
+    """The app gave no whole reply, or one that the middleware cannot protect."""
 
 
 class _ResponseClosedError(OSError):

@@ -282,7 +282,10 @@ class ClientCore(Generic[_EndpointT, _UrlT, _ReplyT]):
         return Client(lease.server_key, self._psk, self._psk_id, limits=self._limits), lease
 
     async def _close_calls(self) -> None:
-        """Drop the PSK and close the open replies. A call that waits for its reply raises ``StateError`` later."""
+        """Drop the PSK, and close the open replies and sockets.
+
+        A call that waits for its reply raises ``StateError`` later.
+        """
         self._closed = True
         self._psk = b""
         for stream in tuple(self._streams):

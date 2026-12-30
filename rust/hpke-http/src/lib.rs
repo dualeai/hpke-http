@@ -1,4 +1,4 @@
-//! Encrypt HTTP requests and check protected replies with HPKE.
+//! Encrypt and check HTTP requests, replies and WebSocket messages with HPKE.
 //!
 //! This crate is the engine and does no network I/O. You supply the HTTPS
 //! transport, the lookup of the pre-shared key (PSK), and a store for replay IDs.
@@ -289,5 +289,5 @@ pub const RESPONSE_MEDIA_TYPE: &str = "message/vnd.dualeai.hpke-http-res";
 pub const KEY_RECORD_MEDIA_TYPE: &str = "application/octet-stream";
 /// Life of a request in seconds (five minutes). The server adds [`CLOCK_SKEW_SECS`] to it.
 pub const REQUEST_LIFETIME_SECS: u64 = 300;
-/// Maximum accepted client/server clock difference (30 seconds).
+/// Largest clock difference between the client and the server, in seconds.
 pub const CLOCK_SKEW_SECS: u64 = 30;

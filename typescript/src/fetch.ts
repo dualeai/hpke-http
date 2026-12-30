@@ -14,13 +14,13 @@ const FETCH_HIDDEN_RESPONSE_HEADERS = new Set(["set-cookie", "set-cookie2"]);
 
 const BODYLESS_RESPONSE_STATUSES = new Set([204, 205, 304]);
 
-/** Fetch-compatible outer transport accepted for dependency injection. */
+/** The type of your own Fetch function for the key GET and the POST. */
 export type FetchTransport = typeof globalThis.fetch;
 
-/** WebSocket class accepted for dependency injection. */
+/** The type of your own class for the outer WebSocket. */
 export type WebSocketTransport = new (url: string, protocols: string) => WebSocket;
 
-/** One checked server key with a service-set lease that starts before GET. */
+/** One checked server key and its lease, which the key record sets. The lease starts before the key GET. */
 export interface HpkeKeyLease {
   /** The checked server key. */
   readonly serverKey: ServerKey;
@@ -89,7 +89,7 @@ interface HpkeEndpointPinnedOptions extends HpkeEndpointTransportOptions {
 export type HpkeEndpointOptions = HpkeEndpointRootOptions | HpkeEndpointPinnedOptions;
 
 /**
- * One HTTPS endpoint, its trusted Fetch function, and its server key.
+ * One HTTPS endpoint, its server key, and the Fetch function and WebSocket class that reach it.
  *
  * Keep one object for each endpoint URL and share it between clients. Close it
  * when no client uses it.
@@ -113,8 +113,8 @@ export class HpkeEndpoint {
    * @throws `HpkeError` with `invalid_target` for a wrong URL, `network_error` if
    * there is no Fetch function, or `invalid_configuration` for a wrong pinned key.
    * A wrong root list, or both or neither of `trustedRoots` and `pinnedKey`,
-   * throws `TypeError`, and a time limit that is not a finite number above 0
-   * throws `RangeError`.
+   * throws `TypeError`. A `getTimeoutMs` that is not above 0 and at most
+   * 2,147,483,647 throws `RangeError`.
    */
   public constructor(endpoint: string, options: HpkeEndpointOptions) {
     this.endpointUrl = parseKeyEndpoint(endpoint);
@@ -149,7 +149,7 @@ export class HpkeEndpoint {
   /** Return a copy of the full HTTPS endpoint URL. */
   public get endpoint(): URL { return new URL(this.endpointUrl.href); }
 
-  /** Return the trusted Fetch function bound to this source. */
+  /** Return the Fetch function for the key GET and the POST. */
   public get transport(): FetchTransport { return this.fetchTransport; }
 
   /**
@@ -199,9 +199,9 @@ export class HpkeEndpoint {
   /**
    * Stop new key lookups, clear the stored key, and abort a pending GET.
    *
-   * New calls of the clients that use this source then reject with
-   * `state_consumed`, for a pinned key too. Calls that started go on. This call
-   * is idempotent. Close clients that use this source separately.
+   * New calls and sockets of its clients then fail with `state_consumed`, for a
+   * pinned key too. Calls and sockets that started go on. A second call has no
+   * effect. Close the clients of this endpoint too.
    */
   public close(): void {
     if (this.closed) { return; }
@@ -229,8 +229,8 @@ export interface HpkeClientConfiguration {
   readonly endpoint: HpkeEndpoint;
 
   /**
-   * Logical HTTPS origin; defaults to the endpoint origin.
-   * No nonroot path, query, fragment, or credentials.
+   * HTTPS origin of the app URLs, with no path, query, fragment, or credentials.
+   * The default is the origin of the endpoint.
    */
   readonly targetOrigin?: string;
 
@@ -240,10 +240,10 @@ export interface HpkeClientConfiguration {
    */
   readonly psk: Uint8Array;
 
-  /** Non-empty public PSK identifier, at most 255 bytes and not equal to `psk`. */
+  /** Public ID of the PSK, with 1 to 255 bytes and not equal to `psk`. */
   readonly pskId: Uint8Array;
 
-  /** Optional message limits. Omitted fields use the shared engine defaults. */
+  /** Optional limits. A field that you leave out has the default of the engine. */
   readonly limits?: Limits;
 }
 
@@ -314,6 +314,7 @@ export class ClientCore {
     throw new HpkeError("discovery_expired", "key lifetime ended before the call started");
   }
 
+  /** Abort each call and each socket, refuse new ones, and clear the PSK. */
   public close(): void {
     if (!this.stop.signal.aborted) {
       this.stop.abort(stateError());
@@ -353,21 +354,20 @@ export interface HpkeFetch {
 }
 
 /**
- * Create an HPKE-aware function backed by the runtime's native Fetch
- * and the shared Rust protocol engine.
+ * Create a function that you call as `fetch`, and that encrypts each call.
  *
- * The returned function uses the URL, method, headers, body, and signal from a
- * Fetch request input. It takes the server key from the endpoint: a shared
- * source gets one key for its lease, and a pin sends no GET. It sends one protected POST with a
- * byte body or a streamed body, based on the runtime and request size. It
- * returns a live `Response` for SSE. The platform's
- * `Headers` implementation may combine repeated authenticated fields;
- * cookie-setting fields are omitted.
- * Use the low-level client when exact response field-list preservation matters.
+ * It takes the URL, method, headers, body, and signal of a Fetch call, and the
+ * server key of the endpoint. Then it sends one protected POST. The runtime and
+ * the size of the body decide if the POST has bytes or a stream. An SSE reply
+ * gives a live `Response`.
  *
- * The adapter owns outer credentials, redirects, cache, referrer, and method.
- * It performs no retry. A retry must call the returned function again so the
- * Rust engine creates a fresh envelope.
+ * The `Headers` of the platform can join repeated fields, and the function hides
+ * the fields that set cookies. To get each field of a reply, use the low-level
+ * `Client`.
+ *
+ * The function sets the credentials, redirect, cache, referrer, and method of the
+ * outer request itself. It never sends a call again. To try again, call it again:
+ * the engine then makes a new message.
  *
  * @throws `HpkeError` with `invalid_target`, or with `invalid_configuration` for
  * an invalid PSK, ID, or limit, or `TypeError` if `endpoint` is not an
@@ -849,6 +849,7 @@ class ReplyPump {
   #parts: Generator<ResponsePart, void, undefined> | undefined;
   #ended = false;
   #closed = false;
+  /** Gets the reason when `close` has one, so that a live body can fail with it. */
   public onAbort: ((reason: unknown) => void) | undefined;
 
   public constructor(body: ReadableStream<Uint8Array>, envelope: RequestEnvelope, signal: AbortSignal) {
@@ -885,6 +886,7 @@ class ReplyPump {
     }
   }
 
+  /** End the reply and its upload. A second call has no effect. */
   public close(reason?: unknown): void {
     if (this.#closed) { return; }
     this.#closed = true;

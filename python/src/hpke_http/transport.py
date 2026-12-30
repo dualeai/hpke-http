@@ -1,4 +1,4 @@
-"""Shared HTTP transport rules for native protocol adapters."""
+"""Rules of the outer HTTP exchange that all adapters share."""
 
 from __future__ import annotations
 
@@ -15,28 +15,29 @@ _CONNECTION_FIELDS = frozenset(_native.CONNECTION_FIELDS)  # The engine refuses 
 
 
 class TransportError(RuntimeError):
-    """The HTTP adapter could not produce a supported logical exchange.
+    """The target, the key GET, or the outer exchange of a protected call failed.
 
-    ``code`` is stable for adapter control flow. ``invalid_target`` and
+    ``code`` is stable and safe for control flow. ``invalid_target`` and
     ``inner_content_encoding`` are faults of the app request or reply.
     ``network_error``, ``outer_status``, ``outer_content_type``, and
     ``outer_content_encoding`` are faults of the protected POST. A socket has
     ``network_error``, ``outer_status`` for a handshake that fails,
     ``outer_subprotocol`` for a server that does not know this protocol, and
-    ``outer_closed`` for a server that closes before its answer.
+    ``outer_closed`` for a server that closes before its answer with a code of
+    this protocol: 1011, or 4400 to 4499.
 
     Key GET failures use ``discovery_network``, ``discovery_status``,
-    ``discovery_response``, or ``discovery_expired``. The last code means a
-    lease ended before the POST started. A key record that no trusted root
-    signed gives ``untrusted_key``. Other record faults are ``expired_key`` and
-    ``unsupported_key_record``. A field of the app request that the engine
-    refuses, such as a path with ``%2F``, gives ``ProtocolError`` with the
-    code ``invalid_configuration`` for each kind of key.
+    ``discovery_response``, or ``discovery_expired``. The last code means that
+    the lease ended before the POST or the socket started.
 
     ``status_code`` is set only for ``outer_status`` and ``discovery_status``,
     and ``close_code`` only for ``outer_closed``.
-    Protocol failures, including request body and response limits, use
-    :class:`hpke_http.ProtocolError` instead.
+
+    Each other fault is a :class:`hpke_http.ProtocolError`: a key record that no
+    trusted root signed (``untrusted_key``), its other faults (``expired_key``
+    and ``unsupported_key_record``), a body over its limit, and a field of the
+    app request that the engine refuses, such as a path with ``%2F``
+    (``invalid_configuration``).
     """
 
     def __init__(
@@ -60,7 +61,7 @@ def filter_request_headers(fields: Iterable[tuple[str, str]]) -> tuple[Header, .
 
 
 def filter_response_headers(fields: Iterable[tuple[str, str]]) -> tuple[Header, ...]:
-    """Drop response transport fields while preserving response metadata."""
+    """Drop transport fields. Keep the order of the other fields."""
     return _filter_headers(fields, _CONNECTION_FIELDS)
 
 

@@ -21,9 +21,9 @@ pub(crate) const ENC_LEN: usize = PQ_LEN + POINT_LEN;
 pub(crate) const PUBLIC_KEY_LEN: usize = ENC_LEN;
 pub(crate) const SEED_LEN: usize = 32;
 pub(crate) const MIN_PSK_LEN: usize = 32;
-/// Records for one key.
+/// Largest number of chunks that one key protects.
 pub(crate) const MAX_RECORDS: u64 = 1 << 32;
-/// Bytes that one key protects (64 GiB). AES-GCM needs such a limit.
+/// Largest number of bytes that one key protects (64 GiB). AES-GCM needs such a limit.
 pub(crate) const MAX_BYTES: u64 = 1 << 36;
 
 const KEM_LABEL: &[u8] = b"MLKEM1024-P384";

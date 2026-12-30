@@ -1,6 +1,6 @@
-"""Optional finite and live SSE HTTP adapters.
+"""Optional adapters for requests, live SSE replies, and WebSockets. HTTPX has no WebSockets.
 
-Import adapters from their dependency-specific modules:
+Import each adapter from the module of its library:
 
 - ``hpke_http.middleware.httpx.HPKEEndpoint`` and ``HPKEAsyncClient``
 - ``hpke_http.middleware.aiohttp.HPKEEndpoint`` and ``HPKEClientSession``

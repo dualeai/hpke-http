@@ -273,7 +273,7 @@ error types of [Python](https://github.com/dualeai/hpke-http/blob/main/python/RE
 | `discovery_network` | The key GET failed. A key GET that takes too long raises `TimeoutError` with no code. In a browser, also missing [CORS headers](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#browser-cors). |
 | `discovery_status` | The key GET returned a status other than 200. Check the endpoint path and the GET route. |
 | `discovery_response` | The key record or its HTTP fields are not valid. Check the media type and outer compression. |
-| `discovery_expired` | The lease ended before the POST started. Make a new call; do not send a saved message again. |
+| `discovery_expired` | The lease ended before the POST or the WebSocket started. Make a new call; do not send a saved message again. |
 | `untrusted_key` | No root of the client signed the record. Run `python -m hpke_http.keys show FILE --roots root-2026.public.pem` on the installed record and on the [saved body of GET](#change-or-replace-a-key). Both pass: the client has another root. Only the saved body fails: a proxy changes or caches it. Both fail: the server has the wrong record. |
 | `expired_key` | The end date of the record passed: check the client clock, then sign and install a new record. A low-level client from a record also gives it when its lease ends: make a new client from a new GET. |
 | `unsupported_key_record` | The record has another record format or key type. Check that the endpoint runs the same major version. |
@@ -458,8 +458,8 @@ make test
 
 ```text
 rust/hpke-http/      protocol engine, tests, and test vectors
-python/              Python API, PyO3 binding, and HTTP adapters
-typescript/          TypeScript API, Node.js add-on, WASM binding, and Fetch adapter
+python/              Python API, PyO3 binding, and HTTP and WebSocket adapters
+typescript/          TypeScript API, Node.js add-on, WASM binding, and Fetch and WebSocket adapters
 ```
 
 ## Security

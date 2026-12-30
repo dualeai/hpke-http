@@ -193,7 +193,7 @@ fn a_failed_random_source_gives_no_key() {
     });
 }
 
-/// The replay ID hashes three parts. Wycheproof has no cases for a plain hash.
+/// `sha256` takes its input in parts. Wycheproof has no cases for a plain hash.
 #[test]
 fn sha256_hashes_each_part_on_both_libraries() {
     let whole = AwsLc::sha256(&[b"label, header, enc"]);

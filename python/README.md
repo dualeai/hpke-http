@@ -528,10 +528,9 @@ limits = Limits(max_request_bytes=64 * 1024 * 1024, max_body_len=4 * 1024 * 1024
 ```
 
 `max_request_bytes` is for each request body. `max_body_len` is for finite replies,
-for each SSE event, for each received WebSocket message, and for a request body that the
-library holds whole:
-`Client.protect()` and `read_to_end()`. The limits count clear bytes, before
-compression.
+for each SSE event that a server writes, for each received WebSocket message, and for a
+request body that the library holds whole: `Client.protect()` and `read_to_end()`. The
+limits count clear bytes, before compression.
 
 The middleware keeps a checked upload in memory up to 256 KiB. A larger upload goes
 to a temporary file, which holds clear bytes. A large ASGI body chunk can still use
@@ -542,6 +541,11 @@ more memory. The limits of your app for forms, files, and replies still apply.
 The clients and the middleware call the low-level API for you. Use it only for your
 own HTTP transport. Call `close()` on each low-level object when you finish. Threads
 can share a `Client` or a `Server`. Use each other object from one thread at a time.
+
+For a WebSocket of your own, start with `Client.connect()` and
+`Server.authenticate_socket()`. The text of the module `hpke_http.protocol` gives the
+steps, and the [socket rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#socket)
+give the timers and the close codes.
 
 ### Send a request
 
@@ -642,13 +646,13 @@ A failed call raises one of these:
 
 | Error | Meaning |
 | --- | --- |
-| `TransportError` | The key GET, the POST, or the app URL is wrong. See its `code`. `status_code` is set for `discovery_status` and `outer_status`, `close_code` for `outer_closed`. |
+| `TransportError` | The key GET, the POST, the outer WebSocket, or the app URL is wrong. See its `code`. `status_code` is set for `discovery_status` and `outer_status`, `close_code` for `outer_closed`. |
 | `ProtocolError` | A check of the engine failed. See its `code`. |
 | `StateError` (`state_consumed`) | A kind of `ProtocolError`: the object is closed or used, another call uses it, or the body reader does not fit the reply |
-| `RefusalError` | A kind of `ProtocolError`, for low-level servers: `status` and `reply` are what you send |
+| `RefusalError` | A kind of `ProtocolError`, for low-level servers: `status` and `reply` are what you send. For a WebSocket, `close_code` is the code of the outer socket. |
 | `HPKEWebSocketRefusedError` | aiohttp: the app or the server refused a WebSocket |
 | `TypeError`, `ValueError` | An argument is not valid |
-| `TimeoutError` | The key GET or your own deadline. See [timeouts](#timeouts). |
+| `TimeoutError` | The key GET, the `open_timeout_s` of a WebSocket, or your own deadline. See [timeouts](#timeouts). |
 | `CancelledError` | Your own cancel |
 | Each other error | An error of your body source comes out unchanged |
 

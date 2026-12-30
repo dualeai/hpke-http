@@ -1,7 +1,7 @@
 import type * as Native from "../_native/index.js";
 import { PACKAGE_VERSION } from "./_package-version.js";
 
-/** npm package version used to reject a mismatched private native module. */
+/** Version of this npm package. The native module must have the same version. */
 export { PACKAGE_VERSION };
 
 /** HTTP methods that the protocol supports. */
@@ -298,6 +298,7 @@ class Handle<T extends { free(): void }> {
     }
   }
 
+  /** Drop the native object. A second call has no effect. */
   public free(): void {
     this.#native?.free();
     this.#native = undefined;
@@ -414,21 +415,21 @@ export function checkTrustedRoots(trustedRoots: readonly string[]): void {
 }
 
 /**
- * Reusable client configuration for one server key and one explicit PSK identity.
+ * A client for one server key and one PSK. Use it for many requests and sockets.
  *
- * With a key from a record, `protect` and `begin` throw `expired_key` after
- * the use time or from the end date. Then get a new record and make a new client.
+ * With a key from a record, `protect`, `begin`, and `connect` throw `expired_key`
+ * after the use time or from the end date. Then get a new record and make a new client.
  */
 export class Client {
   readonly #handle: Handle<Native.Client>;
 
   /**
-   * Validate and copy one client credential configuration.
+   * Check and copy the PSK and its ID.
    *
    * @param serverKey - Key from `ServerKey.fromRecord` or `ServerKey.pinned`.
    * @param psk - Secret with at least 32 random bytes. Use 48.
-   * @param pskId - Public identifier with 1 to 255 bytes, not equal to `psk`.
-   * @param limits - Optional limits applied to every request and response.
+   * @param pskId - Public ID with 1 to 255 bytes, not equal to `psk`.
+   * @param limits - Optional limits of each request, reply, and socket.
    * @throws {@link HpkeError} with `invalid_configuration` for an invalid PSK,
    * ID, or limit. A key, PSK, or ID of the wrong type throws `TypeError`.
    */
@@ -681,14 +682,14 @@ export class StartReader {
   public close(): void { this.#handle.free(); }
 }
 
-/** Reusable server with one advertised key and other accepted keys. */
+/** A server that gives one key to clients and also accepts other keys. Use it for many requests and sockets. */
 export class Server {
   /** The public key record: a copy, so that `close()` does not take it away. */
   readonly #keyRecord: Uint8Array | undefined;
   readonly #handle: Handle<Native.Server>;
 
   /**
-   * Validate and copy one server key configuration.
+   * Check and copy the server keys.
    *
    * All keys are PEM text. The server does not check the signature or the end
    * date of a key record. Check it first with
@@ -696,7 +697,7 @@ export class Server {
    *
    * @param privateKey - Server private key file.
    * @param publicKey - Signed key record of this private key, or its public key file.
-   * @param limits - Optional limits applied to every request and response.
+   * @param limits - Optional limits of each request, reply, and socket.
    * @param acceptedKeys - Other pairs to accept: a private key, then its key record or public key file.
    * @throws {@link HpkeError} with `invalid_configuration` for an invalid file,
    * files that do not belong together, the same key ID twice, or an invalid limit.
@@ -795,7 +796,10 @@ export class Authenticated {
     }));
   }
 
-  /** Return a protected reply with only a status, for example 503 for a store that fails. This uses the object up. */
+  /**
+   * Return a protected reply with only a status from 300 through 599, for example 503 for a store that fails. This
+   * uses the object up.
+   */
   public refuse(status: number): Uint8Array {
     const checked = checkStatus(status);
     return this.#handle.end((native) => native.refuse(checked));
@@ -926,7 +930,7 @@ export interface SocketHead {
   readonly headers?: readonly Header[];
 }
 
-/** The two directions of an open socket. Send each message of `writer` in this order. */
+/** The two directions of an open socket. Send the messages in the order in which `writer` gives them. */
 export interface SocketDirections {
   /** Reads the messages of the peer. */
   readonly reader: SocketReader;
@@ -1036,7 +1040,10 @@ export class AuthenticatedSocket {
     return new AdmittedSocket(this.#handle.end((native) => native.admit(accepted, currentUnixSeconds())));
   }
 
-  /** Return a refusal with only a status, for example 503 for a store that fails. This uses the object up. */
+  /**
+   * Return a protected reply with only a status from 300 through 599, for example 503 for a store that fails. This
+   * uses the object up.
+   */
   public refuse(status: number): Uint8Array {
     const checked = checkStatus(status);
     return this.#handle.end((native) => native.refuse(checked));

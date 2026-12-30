@@ -1,3 +1,4 @@
+# Types of the Rust extension. python/native/src describes each name. The public API is hpke_http.protocol.
 from typing import TypeAlias
 
 class NativeError(Exception): ...

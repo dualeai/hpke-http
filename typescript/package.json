@@ -1,7 +1,7 @@
 {
   "name": "@dualeai/hpke-http",
   "version": "0.1.0",
-  "description": "Encrypted HTTP requests and replies with HPKE for TypeScript, backed by Rust",
+  "description": "Encrypted HTTP requests, replies and WebSockets with HPKE for TypeScript, backed by Rust",
   "license": "Apache-2.0",
   "keywords": [
     "hpke",

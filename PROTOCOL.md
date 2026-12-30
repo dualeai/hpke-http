@@ -254,8 +254,9 @@ Rotation gives the forward secrecy of RFC 9458, section 6.6. Make a new server k
 each 24 hours **[own O9]**, with the [key change steps](README.md#new-server-key). The server
 deletes the private key of an old key when its last lease has ended, plus 330 seconds and a
 clock margin. RFC 9458 has an 8-bit key ID, and its section 6.4 says that replacement keys
-"can be assigned new key identifiers". With 256 IDs, a server uses a key ID again only after it has deleted the old
-private key of that ID **[own O9]**. A client that still holds the old key then gets 422.
+"can be assigned new key identifiers". With 256 IDs, a server uses a key ID again only after
+it has deleted the old private key of that ID **[own O9]**. A client that still holds the old
+key then gets 422.
 
 ### Key files
 
@@ -343,8 +344,8 @@ upload.
 - **SSE:** a reader can release the content of each chunk as soon as the chunk opens. With
   zstd, it decodes the frames as one stream and releases the bytes that each chunk
   completes. The stream as a whole still fails if the final chunk or EOF is missing, or if
-  the last frame is cut. The engine does not
-  check where events start and end; the caller parses them under the
+  the last frame is cut. The engine does not check where events start and end; the caller
+  parses them under the
   [SSE rules](https://html.spec.whatwg.org/multipage/server-sent-events.html).
 - A reply has at most one Content-Type field (RFC 9110, sections 5.3 and 8.3); a reader refuses
   two **[own O9]**. A reply is SSE when its status is 200, the method is not HEAD, it has no

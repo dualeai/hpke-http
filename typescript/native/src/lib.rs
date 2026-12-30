@@ -44,13 +44,13 @@ pub fn facts() -> String {
     boundary::facts()
 }
 
-/// Native limits object shared by client and server constructors.
+/// The limits of one client or server.
 #[wasm_bindgen(js_name = Limits)]
 pub struct WasmLimits(Limits);
 
 #[wasm_bindgen(js_class = Limits)]
 impl WasmLimits {
-    /// Build validated limits. Missing values use the native defaults.
+    /// Check the limits. A missing value uses the default of the engine.
     ///
     /// # Errors
     ///
@@ -198,13 +198,13 @@ impl WasmServerKey {
     }
 }
 
-/// Native protocol client configuration.
+/// The client of the engine, with one server key and one PSK.
 #[wasm_bindgen(js_name = Client)]
 pub struct WasmClient(Client);
 
 #[wasm_bindgen(js_class = Client)]
 impl WasmClient {
-    /// Create a client for one server key and explicit PSK identity.
+    /// Make a client for one server key, one PSK and its ID.
     ///
     /// # Errors
     ///
@@ -364,7 +364,7 @@ pub struct WasmPart(PartData);
 
 #[wasm_bindgen(js_class = Part)]
 impl WasmPart {
-    /// Number of input bytes that the reader used.
+    /// Number of input bytes that the reader used. 0 for a socket, which reads whole messages.
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn used(&self) -> u32 {
@@ -378,7 +378,7 @@ impl WasmPart {
         self.0.kind
     }
 
-    /// Status, for kinds 1 and 3. Close code, for kind 9.
+    /// Status, for kinds 1 and 3. Close code or 0, for kind 9.
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn status(&self) -> u32 {
@@ -392,7 +392,7 @@ impl WasmPart {
         self.0.headers_json.clone()
     }
 
-    /// A copy of the clear bytes, for each kind other than 1.
+    /// A copy of the clear bytes, for each kind other than 1 and 8. For kind 9, the reason as UTF-8.
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn bytes(&self) -> Uint8Array {
@@ -434,13 +434,13 @@ impl WasmResponseReader {
     }
 }
 
-/// Native protocol server configuration.
+/// The server of the engine, with its private keys.
 #[wasm_bindgen(js_name = Server)]
 pub struct WasmServer(Server);
 
 #[wasm_bindgen(js_class = Server)]
 impl WasmServer {
-    /// Create a server with one advertised key and other accepted keys.
+    /// Make a server that gives one key to clients and also accepts other keys.
     ///
     /// Each accepted key takes two texts: a private key, then its public key.
     ///

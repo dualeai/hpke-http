@@ -179,9 +179,11 @@ pub(crate) struct PartData {
     /// 1: the head of an SSE reply. 2: clear bytes. 3: a whole finite reply. Of a socket, 4: text. 5: binary.
     /// 6: ping. 7: pong. 8: a message is too long. 9: Close.
     pub(crate) kind: u32,
-    /// The code of a Close, or 0 for none.
+    /// The HTTP status of the kinds 1 and 3. The code of a Close, or 0 for none.
     pub(crate) status: u32,
+    /// The fields of the kinds 1 and 3.
     pub(crate) headers_json: String,
+    /// Clear bytes, or the reason of a Close. Empty for the kinds 1 and 8.
     pub(crate) bytes: Vec<u8>,
 }
 

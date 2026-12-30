@@ -1,7 +1,7 @@
 [project]
 name = "hpke_http"
 dynamic = ["version"]
-description = "HPKE-protected HTTP requests and checked live response records backed by Rust."
+description = "Encrypted HTTP requests, replies and WebSockets with HPKE for Python, backed by Rust"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

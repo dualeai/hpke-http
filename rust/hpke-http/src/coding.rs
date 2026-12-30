@@ -8,7 +8,7 @@ use crate::Error;
 
 /// The default level of zstd.
 const LEVEL: CompressionLevel = 3;
-/// A smaller finite body is not compressed.
+/// A smaller finite body is not compressed, and neither is an upload with a smaller `content-length`.
 pub(crate) const MIN_BODY: usize = 64;
 /// Largest window of a frame that a reader accepts: 8 MiB (RFC 9659, section 3).
 const MAX_WINDOW: u64 = 1 << 23;

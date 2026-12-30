@@ -33,8 +33,9 @@ calls; a call that runs at that time still ends normally. Use each other object
 from one thread at a time: a second call at the same time raises ``StateError``.
 Any thread can call ``close()`` of these other objects at any time. A call that
 runs at that time then raises ``StateError``, gives no output, and releases the
-native state when it ends. Each error of the engine closes the object, except
-for an invalid reply, which keeps its :class:`ResponseRight`.
+native state when it ends. An error of the engine closes the object, with two
+exceptions: an answer that is not valid keeps its :class:`ResponseRight` or
+:class:`AdmittedSocket`, and a wrong argument keeps its :class:`SocketWriter`.
 """
 
 from __future__ import annotations
@@ -115,8 +116,8 @@ class Limits:
     """Limits of one client or server, in bytes. The defaults come from the engine.
 
     ``max_body_len`` is for a finite reply, one SSE event that the server
-    writes, and a request body that the library holds whole:
-    ``Client.protect`` and ``read_to_end``.
+    writes, one message that a socket receives, and a request body that the
+    library holds whole: ``Client.protect`` and ``read_to_end``.
     ``max_target_len`` is for the authority and the path together. A client or
     a server refuses a value above the hard maximum of the engine: see the
     limit table in PROTOCOL.md.
@@ -309,7 +310,7 @@ class ServerKey:
 
 
 class Client:
-    """Reusable client configuration for one server key and PSK identity.
+    """A client for one server key and one PSK. Use it for many requests and sockets.
 
     ``server_key`` comes from :meth:`ServerKey.from_record` or
     :meth:`ServerKey.pinned`. A key from a record gives ``expired_key`` after
@@ -462,7 +463,7 @@ class ResponseReader:
 
 
 class Server:
-    """Reusable server with one advertised key and other accepted keys.
+    """A server that gives one key to clients and also accepts other keys.
 
     All keys are PEM text. ``public_key`` is the signed key record of the
     private key, or its public key file. It gives the key ID. Each
@@ -636,7 +637,7 @@ class Authenticated:
         return Admitted(head, RequestReader(reader), ResponseRight(right))
 
     def refuse(self, status: int) -> bytes:
-        """Return a protected reply with only a status, for example 503 for a store that fails.
+        """Return a protected reply with only a status from 300 to 599, for example 503 for a store that fails.
 
         This uses the object up.
         """
@@ -887,7 +888,7 @@ class AuthenticatedSocket:
         return AdmittedSocket(head, inner)
 
     def refuse(self, status: int) -> bytes:
-        """Return a protected reply with only a status, for example 503 for a store that fails.
+        """Return a protected reply with only a status from 300 to 599, for example 503 for a store that fails.
 
         This uses the object up.
         """

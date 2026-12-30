@@ -293,7 +293,8 @@ class HPKEEndpoint(EndpointCore):
         """Stop new calls and close the outer session.
 
         A call that has not sent its POST raises ``StateError``. A call that waits for its
-        reply, and an open live reply, raise ``TransportError`` with ``network_error``.
+        reply, and an open live reply, raise ``TransportError`` with ``network_error``. An
+        open socket is lost, with code 1006 on both sides.
         """
         await self._shutdown()
 
@@ -305,7 +306,7 @@ class HPKEEndpoint(EndpointCore):
 
 
 class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManager]):
-    """Protect aiohttp requests with one PSK through one endpoint.
+    """Protect aiohttp requests and WebSockets with one PSK through one endpoint.
 
     The ``HPKEEndpoint`` gives the server key and owns the outer session: set
     its connector and session options on it. Request URLs must have the origin
@@ -345,10 +346,10 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
         return self._closed
 
     async def close(self) -> None:
-        """Stop new calls, close the open replies, and drop the PSK. The endpoint stays open.
+        """Stop new calls, close the open replies and sockets, and drop the PSK. The endpoint stays open.
 
         A call that waits for its reply raises ``StateError`` when the reply comes. The app may
-        have run that request.
+        have run that request. An open socket ends with no Close, so both sides get code 1006.
         """
         await self._close_calls()
 

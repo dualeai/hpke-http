@@ -68,7 +68,7 @@ fn optional<T>(value: Option<T>) -> Either<T, Undefined> {
     value.map_or(Either::B(()), Either::A)
 }
 
-/// Borrow the content of an object that has no one-use stage.
+/// Borrow the content of an object. It has none after `free` and after its last call.
 #[allow(clippy::ref_option)]
 fn live<T>(value: &Option<T>) -> Result<&T> {
     Ok(value.as_ref().ok_or_else(consumed_error)?)

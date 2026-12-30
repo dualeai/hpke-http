@@ -31,6 +31,9 @@ pub struct Refusal {
     pub error: Error,
     /// The body of an outer reply with status 200 and [`crate::RESPONSE_MEDIA_TYPE`]. `None`: send a plain
     /// reply with `status` and no body.
+    ///
+    /// For a socket, this is one message: send it, if there is one, and close the outer socket with
+    /// [`Self::close_code`].
     pub reply: Option<Vec<u8>>,
 }
 

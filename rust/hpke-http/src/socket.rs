@@ -34,7 +34,7 @@ pub const SOCKET_CLOSE_SECS: u64 = 10;
 pub const SOCKET_PING_SECS: u64 = 20;
 /// This many pings with no outer message after them end the socket.
 pub const SOCKET_PINGS: u32 = 3;
-/// Longest life of a socket. The server ends it with Close 1001.
+/// Longest life of a socket. The server sends Close 1001 before, so that the socket ends in this time.
 pub const SOCKET_LIFETIME_SECS: u64 = 3600;
 
 const PROTOCOL: Field<'static> = (b":protocol", b"websocket");
@@ -384,7 +384,8 @@ impl AdmittedSocket {
     ///
     /// # Errors
     ///
-    /// The errors of [`Self::accept`].
+    /// Returns [`Error::InvalidConfiguration`] for another status or a bad field, and
+    /// [`Error::LimitExceeded`] for a long head or body, with the socket, as [`Self::accept`] does.
     pub fn refuse(
         mut self,
         status: u16,
@@ -432,7 +433,7 @@ impl SocketWriter {
     /// # Errors
     ///
     /// Returns [`Error::InvalidConfiguration`] for a closed writer, and for another `at` than the last call
-    /// gave. Then the writer still works.
+    /// gave. A wrong `at` does not close the writer. Each other error does.
     pub fn send(
         &mut self,
         message: SocketMessage<'_>,

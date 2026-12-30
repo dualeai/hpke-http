@@ -17,7 +17,8 @@ pub enum Error {
     /// reached its limit of chunks or bytes.
     #[error("limit exceeded")]
     LimitExceeded,
-    /// A protected body or a key record is cut, has bytes after its end, or has an invalid field.
+    /// A protected body, a socket message or a key record is cut, has bytes after its end, or
+    /// has an invalid field.
     #[error("malformed envelope")]
     MalformedEnvelope,
     /// The request names another cryptographic suite.
@@ -32,10 +33,11 @@ pub enum Error {
     /// The PSK given to the server has fewer than 32 bytes or equals its public ID.
     #[error("invalid credential")]
     InvalidCredential,
-    /// A tag did not match: wrong PSK, wrong key, or changed bytes.
+    /// A tag did not match: wrong PSK, wrong key, or changed bytes. A server also gives this
+    /// error if it has no PSK for the PSK ID.
     #[error("authentication failed")]
     AuthenticationFailed,
-    /// The replay-admission provider rejected this authenticated request.
+    /// The replay store did not accept this request.
     #[error("request replay rejected")]
     ReplayRejected,
     /// The time of the request is too old or too far in the future, or the replay
@@ -57,7 +59,7 @@ pub enum Error {
     /// The key record has a version or a key type that this implementation does not support.
     #[error("unsupported key record")]
     UnsupportedKeyRecord,
-    /// A cryptographic primitive rejected otherwise bounded input.
+    /// The crypto library or zstd failed.
     #[error("cryptographic operation failed")]
     CryptoFailure,
 }

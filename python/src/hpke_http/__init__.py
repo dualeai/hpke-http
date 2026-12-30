@@ -1,4 +1,4 @@
-"""Bounded HPKE-protected HTTP transactions backed by the Rust engine."""
+"""Encrypt and check HTTP requests, replies and WebSocket messages with HPKE. The Rust engine does the work."""
 
 from hpke_http.protocol import (
     PACKAGE_VERSION,

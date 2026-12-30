@@ -208,6 +208,8 @@ the platform:
   `socket_refused`, and `error.response` is a `Response` with its reply.
 - `send` takes text, an `ArrayBuffer`, or a view, but no `Blob`.
 - `bufferedAmount` counts the encrypted bytes.
+- The constructor and `close` throw an `HpkeError` for a wrong URL, subprotocol, code, or
+  reason.
 - A lost socket gives an `error` event, and then a `close` event with the code 1006.
 
 `maxBodyLength` limits each received message. The class answers and sends pings itself, but
@@ -334,8 +336,7 @@ const limits = { maxRequestBytes: 64 * 1024 * 1024, maxBodyLength: 4 * 1024 * 10
 
 `maxRequestBytes` limits each request body. `maxBodyLength` limits finite replies,
 each SSE event that a server writes, each received WebSocket message, and a request body
-that the library holds whole:
-`Client.protect()` and `readToEnd()`. It also sets the
+that the library holds whole: `Client.protect()` and `readToEnd()`. It also sets the
 [browser upload choice](#upload-a-file-or-body-stream).
 
 ## Low-level client
@@ -483,11 +484,11 @@ off, and check the outer path. All messages are binary. `outer` is the outer soc
 `runApp` gets the messages:
 
 ```ts
-function onFirstMessage(message: Uint8Array): void {
+async function onFirstMessage(message: Uint8Array): Promise<void> {
   try {
     const start = RequestStart.fromMessage(message);
-    const authenticated = server.authenticateSocket(start, findPsk(start.pskId));
-    const accepted = replayStore.reserveIfAbsent(authenticated.replayId, authenticated.retainUntil);
+    const authenticated = server.authenticateSocket(start, await findPsk(start.pskId));
+    const accepted = await replayStore.reserveIfAbsent(authenticated.replayId, authenticated.retainUntil);
     const socket = authenticated.admit({ accepted });
     if (!targetIsAllowed(socket.head)) {
       outer.send(socket.refuse(421));
@@ -506,12 +507,12 @@ function onFirstMessage(message: Uint8Array): void {
 
 - **Receive:** `reader.read(message)` gives a `SocketEvent`, or `undefined` while a message
   goes on. Reply to `ping` with `writer.pong(bytes)`, to `too-long` with `writer.end(1009)`,
-  and to `close` with `writer.end(code)`.
+  and to `close` with `writer.end(code)`. Send one Close only: after your own, do not reply.
 - **Send:** `writer.send(message)` gives a list of outer messages. Send them in this order.
 - **End:** send `writer.end(code, reason)`. Close the outer socket with 1000 when both sides
   sent a Close.
-- **Fault:** if `reader.read` throws, send `writer.end(error.closeCode)`, and close the outer
-  socket with 4400.
+- **Fault:** if `reader.read` throws, send `writer.end(error.closeCode)` if you sent no Close,
+  and close the outer socket with 4400.
 - **Timers:** you own the time limits, the pings, and the one-hour limit of the
   [socket rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#socket). Also end
   a socket with the code 1001 when `reader.nearLimit` or `writer.nearLimit` is `true`.

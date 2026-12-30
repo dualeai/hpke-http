@@ -1,6 +1,6 @@
 [package]
 name = "hpke-http"
-description = "Encrypted HTTP requests and replies with HPKE: the engine of the Python and TypeScript packages"
+description = "Encrypted HTTP requests, replies and WebSockets with HPKE: the engine of the Python and TypeScript packages"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

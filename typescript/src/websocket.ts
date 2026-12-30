@@ -6,7 +6,7 @@ import type { SocketEvent, SocketHead, SocketOpening, SocketReader, SocketWriter
 /** Subprotocol of the outer WebSocket. */
 export const SOCKET_PROTOCOL = "hpke-http-6";
 
-/** Largest outer message of a client in bytes. Give it to the WebSocket server in front of {@link Server}. */
+/** Largest outer message of a client in bytes. Set it as the message limit of the WebSocket server that you use. */
 export const MAX_CLIENT_MESSAGE = 67_485;
 
 // Outer close codes: PROTOCOL.md, "Socket".
@@ -27,7 +27,8 @@ const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 export interface HpkeWebSocketConfiguration extends HpkeClientConfiguration {
   /**
    * Time limit in milliseconds from the end of the key GET to the answer of the app, above 0 and at most
-   * 2,147,483,647. The default is 30,000. After it, the socket fails with a `DOMException` named `TimeoutError`.
+   * 2,147,483,647. The default is 30,000. After it, the socket gets an `error` event with a `DOMException` named
+   * `TimeoutError`.
    */
   readonly openTimeoutMs?: number;
 }
@@ -48,7 +49,8 @@ export interface HpkeWebSocketOptions {
 export interface HpkeWebSocketConstructor {
   /**
    * @throws `HpkeError` with `invalid_target` for a wrong URL, `invalid_configuration` for a wrong subprotocol,
-   * `inner_content_encoding`, or `state_consumed` after `close()`.
+   * `inner_content_encoding`, `initialization_failed` before `initialize()`, or `state_consumed` after `close()`. A
+   * wrong field in `headers` throws the `TypeError` of `Headers`.
    */
   new (url: string | URL, options?: string | readonly string[] | HpkeWebSocketOptions): WebSocket;
   readonly prototype: WebSocket;
@@ -64,9 +66,17 @@ export interface HpkeWebSocketConstructor {
   close(): void;
 }
 
-/** The `error` event of a protected socket. A `close` event with the code 1006 comes after it. */
+/**
+ * The `error` event of a protected socket. A `close` event with the code 1006 comes after it.
+ *
+ * After a received message over `maxBodyLength` (`limit_exceeded`), the socket still waits for the Close of the server.
+ * Then the `close` event has the code of the server.
+ */
 export class HpkeErrorEvent extends Event {
-  /** An `HpkeError`, or a `DOMException` named `TimeoutError` or `AbortError`. */
+  /**
+   * An `HpkeError`, a `DOMException` named `TimeoutError` or `AbortError`, or what the class of the outer WebSocket
+   * threw.
+   */
   public readonly error: unknown;
 
   public constructor(error: unknown) {
@@ -86,6 +96,7 @@ export class HpkeErrorEvent extends Event {
  *   code `socket_refused`, and `response` has the whole reply.
  * - `send` takes text, `ArrayBuffer`, and views, but no `Blob`.
  * - `bufferedAmount` counts the encrypted bytes.
+ * - The constructor and `close` throw an `HpkeError` for a wrong URL, subprotocol, code, or reason.
  *
  * The class answers and sends pings itself. It does not connect again. A server ends a socket with the code 1001
  * before it is one hour old.
@@ -112,6 +123,7 @@ export function createHpkeWebSocket(configuration: HpkeWebSocketConfiguration): 
 
 type Handler<E extends Event> = ((this: WebSocket, event: E) => unknown) | null;
 
+/** One protected socket. A member with no comment is as in the platform's `WebSocket`. */
 class ProtectedWebSocket extends EventTarget implements Omit<WebSocket, "addEventListener" | "removeEventListener"> {
   public static readonly CONNECTING = 0;
   public static readonly OPEN = 1;
@@ -185,6 +197,7 @@ class ProtectedWebSocket extends EventTarget implements Omit<WebSocket, "addEven
   /** The subprotocol that the app chose, or "". */
   public get protocol(): string { return this.#protocol; }
 
+  /** The encrypted bytes that wait in the outer WebSocket. */
   public get bufferedAmount(): number { return this.#outer?.bufferedAmount ?? 0; }
 
   /**
@@ -201,8 +214,9 @@ class ProtectedWebSocket extends EventTarget implements Omit<WebSocket, "addEven
   }
 
   /**
-   * Send a Close after the messages of `send`. The `close` event comes after the Close of the server, or after 10
-   * seconds. Before the `open` event, this drops the socket.
+   * Send a Close after the messages of `send`. The `close` event comes after the Close of the server. With none in 10
+   * seconds, an `error` event comes, and then a `close` event with the code 1006. Before the `open` event, this drops
+   * the socket, with the same two events.
    *
    * @throws `HpkeError` with `invalid_configuration` for a code that no side can send, and for a reason of more than
    * 123 bytes.
