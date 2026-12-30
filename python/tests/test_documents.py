@@ -11,16 +11,16 @@ from pathlib import Path
 import pytest
 
 from hpke_http import Limits, Server, _native
+from hpke_http.middleware._client import DEFAULT_GET_TIMEOUT_S
+from hpke_http.middleware.aiohttp import DEFAULT_OPEN_TIMEOUT_S
 from hpke_http.testing import make_local_keys
 
 ROOT = Path(__file__).parents[2]
 REPOSITORY = "https://github.com/dualeai/hpke-http/blob/main/"
 UNITS = {"KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30}
-SOURCES = [
-    path
-    for pattern in ("*.md", "python/README.md", "typescript/README.md", "rust/*/src/**/*.rs", "typescript/src/*.ts")
-    for path in ROOT.glob(pattern)
-]
+GUIDES = ("*.md", "python/README.md", "typescript/README.md")
+CODE = ("rust/*/src/**/*.rs", "typescript/src/*.ts", "python/src/**/*.py")
+SOURCES = [path for pattern in GUIDES + CODE for path in ROOT.glob(pattern)]
 
 
 def _anchors(path: Path) -> set[str]:
@@ -31,8 +31,10 @@ def _anchors(path: Path) -> set[str]:
 @pytest.mark.parametrize("source", SOURCES, ids=lambda path: str(path.relative_to(ROOT)))
 def test_each_link_to_a_document_has_its_target(source: Path) -> None:
     text = source.read_text(encoding="utf-8")
-    # Markdown links, and the URL links of TSDoc and rustdoc comments.
-    links = re.findall(r"\]\(([^)\s]+)\)", text) + re.findall(r"\{@link (https?://[^\s|}]+)", text)
+    # Each URL of the repository, and the Markdown links. A call after an index looks like one in Python.
+    links = re.findall(re.escape(REPOSITORY) + r"[\w./#-]*[\w-]", text)
+    if source.suffix != ".py":
+        links += re.findall(r"\]\(([^)\s]+)\)", text)
     for link in links:
         if link.startswith("http") and not link.startswith(REPOSITORY):
             continue
@@ -111,6 +113,64 @@ def test_each_copy_of_a_socket_value_is_that_of_the_engine() -> None:
     assert [int(value) for value in size] == [_native.MAX_CLIENT_MESSAGE]
     guide = (ROOT / "python/README.md").read_text()
     assert re.findall(r"--ws-max-size (\d+)", guide) == [str(_native.MAX_CLIENT_MESSAGE)]
+
+
+def _constant(path: str, name: str) -> int:
+    values = re.findall(rf"\b{name}(?:: \w+ =| \?\?) ([\d_]+)", (ROOT / path).read_text())
+    assert len(values) == 1, name
+    return int(values[0])
+
+
+def test_each_number_in_the_text_is_that_of_the_code() -> None:
+    """The numbers that an operator, or a person who writes another implementation, uses."""
+    skew = _constant("rust/hpke-http/src/lib.rs", "CLOCK_SKEW_SECS")
+    late = skew + _constant("rust/hpke-http/src/lib.rs", "REQUEST_LIFETIME_SECS")
+    psk = _constant("rust/hpke-http/src/hpke.rs", "MIN_PSK_LEN")
+    psk_id = _constant("rust/hpke-http/src/limits.rs", "HARD_MAX_ID_LEN")
+    start, end = _native.SOCKET_OPEN_SECS, _native.SOCKET_CLOSE_SECS
+    ping, pings = _native.SOCKET_PING_SECS, {3: ("third", "three")}[_native.SOCKET_PINGS]
+    record = _native.MAX_KEY_RECORD_LEN
+    get, wait = int(DEFAULT_GET_TIMEOUT_S), int(DEFAULT_OPEN_TIMEOUT_S)
+    assert _constant("typescript/src/fetch.ts", "getTimeoutMs") == get * 1000
+    assert _constant("typescript/src/websocket.ts", "openTimeoutMs") == wait * 1000
+    assert _native.SOCKET_LIFETIME_SECS == 60 * 60
+    phrases = {
+        "README.md": (
+            f"more than {skew} seconds fast or {late} seconds slow",
+            f"at least {psk} bytes of entropy",
+            f"1 to {psk_id} bytes",
+            f"did not come within {start} seconds",
+            f"idle timeout of more than {ping} seconds",
+            "lives at most one hour",
+        ),
+        "PROTOCOL.md": (
+            f"`t > now + {skew}`, or `now >= t + {late}`",
+            f"until `t + {late}` plus",
+            f"at or after `t + {late}`",
+            f"plus {late} seconds and a clock margin",
+            f"at least {psk} bytes of **entropy**",
+            f"vec, 1..{psk_id} bytes",
+            f"| {psk_id} bytes | {psk_id} bytes |",
+            f"| {start} seconds **[own O9]** | The outer opening |",
+            f"| {end} seconds **[own O9]** | The final chunk that a side sent |",
+            f"| {ping} seconds **[own O9]** | The last outer message",
+            f"{ping} seconds after the {pings[0]} Ping",
+            f"a Ping after each {ping} s and a close after {pings[1]}",
+            f"{_native.MAX_CLIENT_MESSAGE:,} bytes at the server",
+            f"{_native.MAX_SERVER_MESSAGE:,} bytes at the client",
+            f"The complete record is 6326..{record} bytes.",
+            f"a body of at most {record} bytes",
+        ),
+        "python/README.md": (
+            f"more than {ping} seconds: each side sends a ping after {ping} quiet seconds",
+            f"| {get} seconds |",
+            f"| {wait} seconds, from",
+        ),
+        "typescript/README.md": (f"| {get} seconds", f"| {wait} seconds, from"),
+    }
+    for name, sentences in phrases.items():
+        text = " ".join((ROOT / name).read_text().split())
+        assert [sentence for sentence in sentences if sentence not in text] == [], name
 
 
 def test_each_place_of_the_lowest_python_has_the_version_of_requires_python() -> None:
