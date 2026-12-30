@@ -230,11 +230,7 @@ class HPKEMiddleware:
             try:
                 authenticated = await run_native(preparsed.authenticate, psk)
             except ProtocolError as error:
-                if error.code == "clock_unavailable":
-                    raise _HTTPBoundaryError(503, b"trusted clock unavailable") from error
-                if error.code == "invalid_request_time":
-                    raise _HTTPBoundaryError(409, b"protected request time rejected") from error
-                raise _HTTPBoundaryError(400, b"invalid protected request") from error
+                raise _authentication_failure(error) from error
         finally:
             preparsed.close()
         try:
@@ -247,7 +243,11 @@ class HPKEMiddleware:
                 raise _HTTPBoundaryError(503, b"replay admission unavailable") from error
             if accepted is not True:
                 raise _HTTPBoundaryError(409, b"protected request replay rejected")
-            opened = authenticated.admit(accepted=True)
+            try:
+                opened = authenticated.admit(accepted=True)
+            except ProtocolError as error:
+                # A slow replay store can let the replay deadline pass. The engine then refuses the request time.
+                raise _authentication_failure(error) from error
         finally:
             authenticated.close()
         try:
@@ -591,6 +591,14 @@ class _HTTPBoundaryError(RuntimeError):
         super().__init__(body.decode("ascii"))
         self.status = status
         self.body = body
+
+
+def _authentication_failure(error: ProtocolError) -> _HTTPBoundaryError:
+    if error.code == "clock_unavailable":
+        return _HTTPBoundaryError(503, b"trusted clock unavailable")
+    if error.code == "invalid_request_time":
+        return _HTTPBoundaryError(409, b"protected request time rejected")
+    return _HTTPBoundaryError(400, b"invalid protected request")
 
 
 def _scope_headers(scope: Scope) -> list[tuple[str, str]]:

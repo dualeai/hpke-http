@@ -1028,6 +1028,33 @@ async def test_asgi_middleware_maps_authentication_failures(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("code", "expected_status", "expected_body"),
+    [
+        ("invalid_request_time", 409, b"protected request time rejected"),
+        ("clock_unavailable", 503, b"trusted clock unavailable"),
+    ],
+)
+async def test_a_slow_replay_store_gives_the_time_status_and_not_500(
+    monkeypatch: pytest.MonkeyPatch, code: str, expected_status: int, expected_body: bytes
+) -> None:
+    # The engine checks the replay deadline again in admit. A slow store lets the deadline pass.
+    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+        pytest.fail("application must not receive a request after its replay deadline")
+
+    def late_admit(_stage: AuthenticatedStreamRequest, *, accepted: bool) -> NoReturn:
+        assert accepted is True
+        raise ProtocolError(code, "injected late admission")
+
+    monkeypatch.setattr(AuthenticatedStreamRequest, "admit", late_admit)
+
+    with _exchange(app) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope)
+        assert messages[0]["status"] == expected_status
+        assert messages[1]["body"] == expected_body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("failure", "expected_status", "expected_body"),
     [
         ("duplicate_host", 421, b"authenticated target does not match this endpoint"),
