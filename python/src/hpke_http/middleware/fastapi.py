@@ -113,10 +113,10 @@ class HPKEMiddleware:
     endpoint. Without it, the middleware compares the inner authority with the
     outer ASGI ``Host`` field.
 
-    The middleware closes its native server after the application's ASGI
-    lifespan ends. With a host that does not send lifespan events, construct
-    this wrapper directly so the application can retain it and call
-    :meth:`close` during host shutdown. Rust checks each DATA tag before it
+    The middleware closes its native server after the application handled the ASGI
+    ``lifespan.shutdown`` event. With a host or an application that has no
+    lifespan support, construct this wrapper directly so the application can
+    retain it and call :meth:`close` during host shutdown. Rust checks each DATA tag before it
     decodes raw or zstd bytes. This is not HTTP representation coding.
 
     A protected request is checked through END and outer EOF before the app
@@ -170,10 +170,7 @@ class HPKEMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
-            try:
-                await self.app(scope, receive, send)
-            finally:
-                self.close()
+            await self._run_lifespan(scope, receive, send)
             return
         if scope["type"] != "http":
             await self.app(scope, receive, send)
@@ -197,6 +194,24 @@ class HPKEMiddleware:
         except _HTTPBoundaryError as failure:
             await _send_reply(send, failure.status, "text/plain; charset=utf-8", failure.body)
             return
+
+    async def _run_lifespan(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # An app with no lifespan support raises or returns here, and the host continues to send requests.
+        # So only a shutdown event ends the middleware.
+        # Source: https://asgi.readthedocs.io/en/latest/specs/lifespan.html#scope
+        stopping = False
+
+        async def watched_receive() -> Message:
+            nonlocal stopping
+            message = await receive()
+            stopping = stopping or message["type"] == "lifespan.shutdown"
+            return message
+
+        try:
+            await self.app(scope, watched_receive, send)
+        finally:
+            if stopping:
+                self.close()
 
     async def _run_request(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:

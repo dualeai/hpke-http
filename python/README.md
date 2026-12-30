@@ -213,7 +213,8 @@ Rules for your app:
 - Compression: use no HTTP compression in the app or around the middleware. The
   middleware answers 500 to an app reply with a `Content-Encoding` other than
   identity, and the clients refuse an outer reply with one.
-- Shutdown: if your server sends no lifespan events, call `protected_app.close()`.
+- Shutdown: if your server or your app does not use lifespan events, call
+  `protected_app.close()`.
 - Cancel: if the ASGI server cancels the outer request, the middleware cancels the
   task of your app and waits until it ends.
 - App tasks: a task that your app starts must not use `send` or `receive` after the

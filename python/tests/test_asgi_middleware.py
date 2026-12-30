@@ -973,6 +973,34 @@ async def test_asgi_lifespan_closes_native_server() -> None:
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["raise", "return", "raise_at_startup"])
+async def test_an_app_with_no_lifespan_support_keeps_the_middleware_open(ending: str) -> None:
+    # ASGI: when the app raises for the lifespan scope, "the server must continue".
+    # Source: https://asgi.readthedocs.io/en/latest/specs/lifespan.html#scope
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            await send({"type": "http.response.start", "status": 204, "headers": []})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+        if ending == "raise_at_startup":
+            assert (await receive())["type"] == "lifespan.startup"
+        if ending != "return":
+            raise ValueError("no lifespan support")
+
+    async def receive() -> Message:
+        return {"type": "lifespan.startup"}
+
+    async def send(_message: Message) -> None:
+        raise AssertionError("the app sends no lifespan message")
+
+    with _exchange(app) as (middleware, protected):
+        with contextlib.nullcontext() if ending == "return" else pytest.raises(ValueError, match="no lifespan support"):
+            await middleware({"type": "lifespan"}, receive, send)
+        messages = await _invoke(middleware, protected.envelope)
+        assert protected.open_response(cast(bytes, messages[1]["body"])).status == 204
+
+
 async def _invoke(
     middleware: HPKEMiddleware,
     envelope: bytes,
