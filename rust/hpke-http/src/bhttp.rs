@@ -222,6 +222,8 @@ pub(crate) fn write_response<'a>(
 /// Append one content chunk. No content gives no chunk: a zero ends the content.
 pub(crate) fn write_content(out: &mut Vec<u8>, content: &[u8]) {
     if !content.is_empty() {
+        // The length has at most 8 bytes. With room for `END`, the end does not copy the whole message.
+        out.reserve(8 + content.len() + END.len());
         varint::write_vec(out, content);
     }
 }

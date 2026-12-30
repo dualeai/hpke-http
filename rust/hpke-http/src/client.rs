@@ -104,7 +104,7 @@ impl Client {
         }
         let coded = length.is_none_or(|length| length >= MIN_BODY as u64);
         let text = self.head(head, coded, now_unix_s)?;
-        let coding = coded.then(UploadWriter::new).transpose()?;
+        let coding = coded.then(|| UploadWriter::new(length)).transpose()?;
         let (sealer, secret, first) = self.seal(&HTTP, &text, false)?;
         let reader = ResponseReader::new(secret, head.method, self.limits);
         let upload = Upload {

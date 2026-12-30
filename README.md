@@ -189,9 +189,10 @@ These rules are for each server, in any language:
   20 seconds. A proxy cannot check the encrypted path, headers, or body: check them in the app.
 - **Resources:** limit concurrent uploads, time, and temporary disk use. In the engine,
   an open upload from a client of this library holds about 0.6 MB of memory on the server
-  and 1.2 MB on the client. A client with other code can make the server hold about 9 MB.
-  An open SSE reply with small events holds about 1 KB on the server and 60 KB on the
-  client. See the [upload storage of the Python middleware](https://github.com/dualeai/hpke-http/blob/main/python/README.md#limits-and-upload-storage).
+  and 1.2 MB on the client, or less than 0.1 MB for a small body with a `content-length`.
+  A client with other code can make the server hold about 9 MB. An open SSE reply with
+  small events holds about 1 KB on the server and 60 KB on the client. See the
+  [upload storage of the Python middleware](https://github.com/dualeai/hpke-http/blob/main/python/README.md#limits-and-upload-storage).
 
 ### Retry safety
 

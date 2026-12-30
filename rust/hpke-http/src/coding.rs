@@ -47,7 +47,9 @@ pub(crate) fn compress_event(clear: &[u8]) -> Result<Vec<u8>, Error> {
 pub(crate) struct UploadWriter(CCtx<'static>);
 
 impl UploadWriter {
-    pub(crate) fn new() -> Result<Self, Error> {
+    /// `length`: the size of all clear bytes, if it is known. Then zstd takes no more memory than they need,
+    /// and the reader neither. The caller must write exactly this many bytes.
+    pub(crate) fn new(length: Option<u64>) -> Result<Self, Error> {
         let mut context = CCtx::create();
         for parameter in [
             CParameter::CompressionLevel(LEVEL),
@@ -57,6 +59,9 @@ impl UploadWriter {
                 .set_parameter(parameter)
                 .map_err(|_| Error::CryptoFailure)?;
         }
+        context
+            .set_pledged_src_size(length)
+            .map_err(|_| Error::CryptoFailure)?;
         Ok(Self(context))
     }
 
@@ -201,8 +206,8 @@ mod tests {
             let clear = text(size);
             let mut frames = vec![compress_event(&clear).unwrap()];
             frames.extend(compress_body(&clear));
-            for part in [1, 7, 100_000] {
-                let (mut writer, mut upload) = (UploadWriter::new().unwrap(), Vec::new());
+            for (part, length) in [(1, None), (7, Some(size as u64)), (100_000, None)] {
+                let (mut writer, mut upload) = (UploadWriter::new(length).unwrap(), Vec::new());
                 for clear in clear.chunks(part.max(500)) {
                     writer.write(clear, false, &mut upload).unwrap();
                 }
@@ -231,19 +236,21 @@ mod tests {
 
     #[test]
     fn a_reader_can_decode_each_flushed_part_of_an_upload() {
-        let mut writer = UploadWriter::new().unwrap();
-        let mut decoder = Decoder::new().unwrap();
-        for clear in [&b"first"[..], b"second", b"third"] {
-            let (mut coded, mut out) = (Vec::new(), Vec::new());
-            writer.write(clear, false, &mut coded).unwrap();
-            decoder.read(&mut &coded[..], &mut out, 1000).unwrap();
-            assert_eq!(out, clear);
+        for length in [None, Some(16)] {
+            let mut writer = UploadWriter::new(length).unwrap();
+            let mut decoder = Decoder::new().unwrap();
+            for clear in [&b"first"[..], b"second", b"third"] {
+                let (mut coded, mut out) = (Vec::new(), Vec::new());
+                writer.write(clear, false, &mut coded).unwrap();
+                decoder.read(&mut &coded[..], &mut out, 1000).unwrap();
+                assert_eq!(out, clear);
+            }
+            assert!(decoder.finish().is_err());
+            let mut end = Vec::new();
+            writer.write(b"", true, &mut end).unwrap();
+            decoder.read(&mut &end[..], &mut Vec::new(), 1000).unwrap();
+            assert_eq!(decoder.finish(), Ok(()));
         }
-        assert!(decoder.finish().is_err());
-        let mut end = Vec::new();
-        writer.write(b"", true, &mut end).unwrap();
-        decoder.read(&mut &end[..], &mut Vec::new(), 1000).unwrap();
-        assert_eq!(decoder.finish(), Ok(()));
     }
 
     #[test]

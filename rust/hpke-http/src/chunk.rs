@@ -155,6 +155,8 @@ impl ChunkSealer {
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         let start = out.len();
+        // One allocation for all chunks. The number in front of a chunk has at most 4 bytes.
+        out.reserve(text.len() + (text.len() / MAX_PLAINTEXT + 1) * (4 + TAG_LEN));
         loop {
             let (now, later) = text.split_at(text.len().min(MAX_PLAINTEXT));
             let last = last && later.is_empty();
