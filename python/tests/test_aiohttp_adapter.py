@@ -29,6 +29,7 @@ from hpke_http import (
     StateError,
     TransportError,
 )
+from hpke_http.middleware import aiohttp as aiohttp_adapter
 from hpke_http.middleware.aiohttp import HPKEClientSession, HPKEEndpoint, HPKEResponse
 from hpke_http.middleware.fastapi import HPKEMiddleware
 from hpke_http.protocol import RequestWriter
@@ -468,3 +469,17 @@ async def test_a_refused_request_leaves_the_form_and_its_file_untouched(tmp_path
     finally:
         await session.close()
         await endpoint.close()
+
+
+async def test_the_small_parts_of_a_form_go_out_together() -> None:
+    # aiohttp writes each boundary, header and value of a form alone. A file part of 16 KiB or more ends a joined part.
+    form = aiohttp.FormData()
+    for number in range(20):
+        form.add_field(f"field{number}", str(number))
+    form.add_field("file", b"x" * 40_000, filename="a.bin")
+    form.add_field("last", "value")
+    payload = form()
+    chunks = aiohttp_adapter._request_chunks(payload)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    parts = [part async for part in chunks]
+    assert len(parts) == 2
+    assert b"".join(parts) == await payload.as_bytes()

@@ -43,6 +43,7 @@ from hpke_http.middleware._client import (
 )
 from hpke_http.middleware._discovery import start
 from hpke_http.middleware._exchange import CheckedStream
+from hpke_http.middleware._native_async import INLINE_LEN
 from hpke_http.middleware._socket import OUTER_OK, SocketCore
 from hpke_http.protocol import (
     DEFAULT_LIMITS,
@@ -503,7 +504,7 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
             fields["content-type"] = default_content_type
         payload: aiohttp.payload.Payload | None = None
         # Before the form: a call that fails here must not use up the form or close the files of the caller.
-        self._head(method, str(target), target.raw_authority, target.raw_path_qs, fields.items())
+        head = self._head(method, str(target), target.raw_authority, target.raw_path_qs, fields.items())
         client, lease = await self._make_client()
         try:
             if isinstance(data, aiohttp.FormData):
@@ -513,7 +514,7 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
                     if "content-type" in fields and fields["content-type"] != payload_content_type:
                         raise ValueError("content-type does not match the form boundary")
                     fields["content-type"] = payload_content_type
-            head = self._head(method, str(target), target.raw_authority, target.raw_path_qs, fields.items())
+                    head = self._head(method, str(target), target.raw_authority, target.raw_path_qs, fields.items())
             source: bytes | AsyncIterable[bytes] | aiohttp.payload.Payload = (
                 payload if payload is not None else cast(AsyncIterable[bytes], data) if source_backed else body
             )
@@ -594,12 +595,21 @@ async def _request_chunks(
         # An aiohttp payload can only write to a writer. This queue turns its writes into an iterator.
         queue: asyncio.Queue[bytes | None] = asyncio.Queue()
         free = asyncio.Semaphore(1)
+        held: list[bytes] = []
+        size = 0
 
         class Writer:
             async def write(self, part: bytes) -> None:
+                # A form has many parts of a few bytes, and each part of an upload has a cost of its own. So join them.
                 # The payload can use its buffer again after this call.
-                await free.acquire()
-                queue.put_nowait(_as_bytes(part))
+                nonlocal size
+                held.append(_as_bytes(part))
+                size += len(held[-1])
+                if size >= INLINE_LEN:
+                    await free.acquire()
+                    queue.put_nowait(b"".join(held))
+                    held.clear()
+                    size = 0
 
         producer = asyncio.create_task(source.write(cast(Any, Writer())))
         producer.add_done_callback(lambda _: queue.put_nowait(None))
@@ -608,6 +618,8 @@ async def _request_chunks(
                 free.release()
                 yield part
             await producer
+            if held:
+                yield b"".join(held)
         finally:
             producer.cancel()
             await asyncio.gather(producer, return_exceptions=True)
