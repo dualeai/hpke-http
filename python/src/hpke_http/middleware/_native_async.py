@@ -41,7 +41,7 @@ async def run_native(operation: Callable[..., _T], *args: object, **kwargs: obje
     while not future.done():
         try:
             await asyncio.wait((future,))
-        except asyncio.CancelledError as error:  # noqa: PERF203 - a cancel can repeat while the worker runs
+        except asyncio.CancelledError as error:
             cancel = cancel or error
             if claim.acquire(blocking=False):
                 future.cancel()

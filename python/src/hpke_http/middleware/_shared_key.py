@@ -86,9 +86,7 @@ class SharedKey:
         try:
             try:
                 server_key = await asyncio.wait_for(self._fetch(), self._get_timeout_s)
-            # On Python 3.10 wait_for raises asyncio.TimeoutError. From 3.11 it is the built-in TimeoutError.
-            # Source: https://docs.python.org/3/library/asyncio-exceptions.html#asyncio.TimeoutError
-            except asyncio.TimeoutError as error:
+            except TimeoutError as error:
                 raise TransportError("discovery_network", "key GET timed out") from error
             if self._closed:
                 raise StateError("shared key source is closed")

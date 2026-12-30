@@ -6,10 +6,9 @@ from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import ExitStack
 from functools import partial
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
-from typing import Any
+from typing import Any, Self
 
 import httpx
-from typing_extensions import Self
 
 from hpke_http.middleware._discovery import (
     KEY_MEDIA_TYPE,

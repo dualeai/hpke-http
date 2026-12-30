@@ -16,7 +16,7 @@ permissions:
 
 env:
   RUST_TOOLCHAIN: 1.100.1
-  PYTHON_VERSION: "3.10"
+  PYTHON_VERSION: "3.11"
   NODE_VERSION: "24"
 
 jobs:

@@ -22,7 +22,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn, cast
 
@@ -153,7 +153,7 @@ def _write(files: list[tuple[str, str, int]]) -> None:
 
 def _date_text(unix_s: int) -> str:
     try:
-        return datetime.fromtimestamp(unix_s, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        return datetime.fromtimestamp(unix_s, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     except (OverflowError, OSError, ValueError):
         return f"Unix second {unix_s}"
 
@@ -247,7 +247,7 @@ def _date_argument(value: str) -> int:
     try:
         if not _DATE.fullmatch(value):
             raise ValueError
-        return int(datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+        return int(datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC).timestamp())
     except ValueError:
         raise argparse.ArgumentTypeError("write the date as YYYY-MM-DD, for example 2030-01-31 (UTC)") from None
 

@@ -45,7 +45,7 @@ version 5 cannot talk to version 4.
 
 ### Runtime support
 
-The package supports CPython 3.10 through 3.14 on Linux and macOS, not Windows or
+The package supports CPython 3.11 through 3.14 on Linux and macOS, not Windows or
 PyPy. Wheels cover Linux x86-64 and AArch64 with glibc 2.28 or newer
 (`manylinux_2_28`), and macOS universal2. Other Linux and macOS targets build from
 source, with Rust 1.100 or newer and a C compiler.
@@ -419,10 +419,6 @@ For your own transport, `get_key()` returns a `hpke_http.middleware.KeyLease` wi
   no read timeout, and with aiohttp no total timeout.
 - Whole call: use your own deadline, such as `asyncio.wait_for()`.
 
-On Python 3.10 with HTTPX, a deadline or cancel that comes while HTTPX opens the
-connection can get lost, because of a fault in anyio. The call then waits for the
-reply, or raises `ValueError`. Python 3.11 and later do not have this fault.
-
 ### Cleanup and retries
 
 Use `async with` to close clients, key sources, and live replies. For manual cleanup:
@@ -541,7 +537,7 @@ A failed call raises one of these:
 | `ProtocolError` | A check of the engine failed. See its `code` below. |
 | `StateError` (`state_consumed`) | A kind of `ProtocolError`: the object is closed or used, another call uses it, or the body reader does not fit the reply |
 | `TypeError`, `ValueError` | An argument is not valid |
-| `TimeoutError`, `CancelledError` | Your own deadline or cancel. On Python 3.10, catch `asyncio.TimeoutError`. See [timeouts](#timeouts). |
+| `TimeoutError`, `CancelledError` | Your own deadline or cancel. See [timeouts](#timeouts). |
 
 | `code` | Cause and check |
 | --- | --- |

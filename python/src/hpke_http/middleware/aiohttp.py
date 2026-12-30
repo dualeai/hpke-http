@@ -17,12 +17,11 @@ from collections.abc import (
 from contextlib import ExitStack
 from functools import partial
 from http import HTTPStatus
-from typing import Any, cast
+from typing import Any, Self, cast
 from urllib.parse import urlencode
 
 import aiohttp
 from multidict import CIMultiDict, CIMultiDictProxy
-from typing_extensions import Self
 from yarl import URL
 
 from hpke_http.middleware._discovery import (
@@ -239,10 +238,7 @@ class DiscoveredEndpoint:
                 raise_for_status=False,
                 timeout=self._http.timeout,
             )
-        # On Python 3.10 an aiohttp total timeout raises asyncio.TimeoutError.
-        # From 3.11 it is the built-in TimeoutError.
-        # Source: https://docs.aiohttp.org/en/stable/client_reference.html#aiohttp.ServerTimeoutError
-        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+        except (aiohttp.ClientError, TimeoutError) as error:
             raise TransportError("discovery_network", "key GET failed") from error
         try:
             validate_key_response(
@@ -251,7 +247,7 @@ class DiscoveredEndpoint:
                 response.headers.getall("content-encoding", ()),
             )
             return await read_key_record(response.content.iter_chunked(64 * 1024), self._trusted_roots)
-        except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+        except (aiohttp.ClientError, TimeoutError) as error:
             raise TransportError("discovery_network", "key GET failed") from error
         finally:
             response.close()
@@ -489,7 +485,7 @@ class HPKEClientSession:
         headers: Mapping[str, str] | Iterable[tuple[str, str]] | None,
         data: object,
         json: object,
-        timeout: aiohttp.ClientTimeout | None,
+        timeout: aiohttp.ClientTimeout | None,  # noqa: ASYNC109
     ) -> HPKEResponse:
         stream = await self._open_stream(
             method, url, params=params, headers=headers, data=data, json=json, timeout=timeout, live=False
@@ -517,7 +513,7 @@ class HPKEClientSession:
         headers: Mapping[str, str] | Iterable[tuple[str, str]] | None,
         data: object,
         json: object,
-        timeout: aiohttp.ClientTimeout | None,
+        timeout: aiohttp.ClientTimeout | None,  # noqa: ASYNC109
         live: bool,
     ) -> HPKEStreamResponse:
         if self.closed:
@@ -606,10 +602,7 @@ class HPKEClientSession:
                     raise_for_status=False,
                     timeout=chosen_timeout,
                 )
-            # On Python 3.10 an aiohttp total timeout raises asyncio.TimeoutError.
-            # From 3.11 it is the built-in TimeoutError.
-            # Source: https://docs.aiohttp.org/en/stable/client_reference.html#aiohttp.ServerTimeoutError
-            except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+            except (aiohttp.ClientError, TimeoutError) as error:
                 # aiohttp wraps request-body errors in a connection error.
                 cause = error.__cause__
                 if isinstance(cause, (TransportError, ProtocolError)):

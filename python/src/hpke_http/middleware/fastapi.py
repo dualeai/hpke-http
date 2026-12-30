@@ -640,7 +640,7 @@ async def _cancel_and_wait(*tasks: asyncio.Future[None]) -> asyncio.CancelledErr
     while not all(task.done() for task in tasks):
         try:
             await asyncio.wait(tasks)
-        except asyncio.CancelledError as error:  # noqa: PERF203 - a cancel can repeat while the tasks end
+        except asyncio.CancelledError as error:
             cancel = cancel or error
     for task in tasks:
         if not task.cancelled():

@@ -5,7 +5,7 @@ description = "HPKE-protected HTTP requests and checked live response records ba
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     {name = "Duale AI"},
 ]
@@ -28,7 +28,6 @@ classifiers = [
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -41,7 +40,6 @@ classifiers = [
 ]
 dependencies = [
     "idna~=3.10",
-    "typing_extensions~=4.12",
 ]
 
 [project.optional-dependencies]
@@ -58,7 +56,7 @@ dev = [
     "trustme~=1.2",              # Ephemeral TLS certificates for real aiohttp transport tests
     "twine~=6.1",                # Package verification before PyPI upload
     "vulture~=2.14",
-    "uvicorn==0.53.0",           # Local TLS ASGI live-stream tests
+    "uvicorn~=0.55",           # Local TLS ASGI live-stream tests
 ]
 # Test runner for services that use this package. hpke_http.testing needs no extra.
 testing = [
@@ -68,7 +66,7 @@ testing = [
 # FastAPI middleware (optional for server-side)
 fastapi = [
     "python-multipart~=0.0.32",
-    "starlette~=0.50",
+    "starlette>=0.50,<2",
 ]
 # aiohttp client (optional for client-side)
 aiohttp = [
@@ -126,7 +124,7 @@ parallel = true
 
 [tool.pyright]
 typeCheckingMode = "strict"
-pythonVersion = "3.10"
+pythonVersion = "3.11"
 venv = ".venv"
 venvPath = "."
 exclude = [".venv"]

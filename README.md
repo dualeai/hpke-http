@@ -75,7 +75,7 @@ talk to version 4.
 | Package | Supported runtime |
 | --- | --- |
 | Rust | Rust 1.100 or newer, and a C compiler. On `wasm32`, there is no `signing` module. In a browser, the clock does not work: use the calls that end with `_at`, and give the time. The [build notes](https://docs.rs/hpke-http/5/hpke_http/#c-code-and-aws-lc) give the tools for `wasm32`, and tell why a client must not use the `fips` feature of `aws-lc-rs`. |
-| Python | CPython 3.10–3.14 on Linux and macOS; see [platform and wheel support](https://github.com/dualeai/hpke-http/blob/main/python/README.md#runtime-support) |
+| Python | CPython 3.11–3.14 on Linux and macOS; see [platform and wheel support](https://github.com/dualeai/hpke-http/blob/main/python/README.md#runtime-support) |
 | TypeScript | Node.js 24 and 26 on Linux and macOS, and browsers; see [browser requirements and entry points](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#runtime-support) |
 
 ## App URLs and the endpoint

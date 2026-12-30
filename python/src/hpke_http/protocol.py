@@ -17,11 +17,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from importlib.metadata import version
-from typing import Literal, TypeVar, cast
-
-from typing_extensions import Self
+from typing import Literal, Self, TypeVar, cast
 
 from hpke_http import _native
 
@@ -54,7 +52,7 @@ def validate_build_info(engine_version: str, engine_protocol: str, engine_abi: i
 validate_build_info(*_native.native_build_info())
 
 
-class Method(str, Enum):
+class Method(StrEnum):
     """HTTP methods supported by the protocol."""
 
     GET = "GET"

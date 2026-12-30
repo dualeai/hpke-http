@@ -116,8 +116,7 @@ async def test_source_close_stops_one_shared_get() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_key_get_timeout_is_a_transport_error_on_each_python() -> None:
-    # On Python 3.10, wait_for raises asyncio.TimeoutError, which is not the built-in TimeoutError there.
+async def test_a_key_get_timeout_is_a_transport_error() -> None:
     async def fetch() -> ServerKey:
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
@@ -126,4 +125,4 @@ async def test_a_key_get_timeout_is_a_transport_error_on_each_python() -> None:
     with pytest.raises(TransportError) as captured:
         await source.get()
     assert captured.value.code == "discovery_network"
-    assert isinstance(captured.value.__cause__, asyncio.TimeoutError)
+    assert isinstance(captured.value.__cause__, TimeoutError)

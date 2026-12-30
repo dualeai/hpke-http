@@ -528,8 +528,7 @@ async def test_aiohttp_request_end_closes_the_sealer_during_a_worker_push(
 
 @pytest.mark.parametrize("where", ["head", "body"])
 @pytest.mark.asyncio
-async def test_an_aiohttp_key_get_timeout_is_a_transport_error_on_each_python(where: str) -> None:
-    # On Python 3.10 an aiohttp timeout raises asyncio.TimeoutError, which is not the built-in TimeoutError there.
+async def test_an_aiohttp_key_get_timeout_is_a_transport_error(where: str) -> None:
     release = asyncio.Event()
 
     async def handler(request: web.Request) -> web.StreamResponse:
@@ -551,7 +550,7 @@ async def test_an_aiohttp_key_get_timeout_is_a_transport_error_on_each_python(wh
             assert captured.value.code == "discovery_network"
             # The aiohttp sites give this text; the outer key-GET deadline of SharedKey gives "key GET timed out".
             assert str(captured.value) == "key GET failed"
-            assert isinstance(captured.value.__cause__, asyncio.TimeoutError)
+            assert isinstance(captured.value.__cause__, TimeoutError)
         finally:
             release.set()
             await source.close()
