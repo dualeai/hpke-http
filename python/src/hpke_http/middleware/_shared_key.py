@@ -14,7 +14,7 @@ from hpke_http.transport import TransportError
 
 @dataclass(frozen=True, slots=True)
 class KeyLease:
-    """One checked server key. Its signed record sets the lease.
+    """One server key. Its signed record sets the lease; a pinned key has no record, so its lease does not end.
 
     The source starts the lease before GET. Call ``valid()`` when you use
     the key, since the lease can end after this object is returned.
@@ -29,41 +29,35 @@ class KeyLease:
         """Return whether the key is usable now. After the lease or the end date, the result stays ``False``."""
         if self._expired:
             return False
-        use_for_s = self.server_key.use_for_s or 0
+        use_for_s, expires_at = self.server_key.use_for_s, self.server_key.expires_at
+        if use_for_s is None or expires_at is None:
+            return True
         wall = time.time()
         if (
             time.monotonic() - self._started_monotonic >= use_for_s
             or wall - self._started_wall >= use_for_s
-            or wall >= (self.server_key.expires_at or 0)
+            or wall >= expires_at
         ):
             object.__setattr__(self, "_expired", True)
             return False
         return True
 
 
-@dataclass(frozen=True, slots=True)
-class FixedLease(KeyLease):
-    """The lease of a pinned key. It has no record, so it does not end."""
-
-    def valid(self) -> bool:
-        """Return ``True``: a pinned key has no lease time and no end date."""
-        return True
-
-
 class SharedKey:
-    """Keep one checked key and share one GET among callers on one event loop."""
+    """Keep one checked key and share one GET among callers on one event loop. ``pinned`` needs no GET."""
 
     def __init__(
         self,
         fetch: Callable[[], Awaitable[ServerKey]],
         *,
         get_timeout_s: float,
+        pinned: ServerKey | None = None,
     ) -> None:
         if not math.isfinite(get_timeout_s) or get_timeout_s <= 0:
             raise ValueError("key GET timeout must be positive and finite")
         self._fetch = fetch
         self._get_timeout_s = get_timeout_s
-        self._key: KeyLease | None = None
+        self._key = None if pinned is None else KeyLease(pinned, 0.0, 0.0)
         self._task: asyncio.Task[KeyLease] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
@@ -131,4 +125,4 @@ class SharedKey:
             self._task = None
 
 
-__all__ = ["FixedLease", "KeyLease", "SharedKey"]
+__all__ = ["KeyLease", "SharedKey"]

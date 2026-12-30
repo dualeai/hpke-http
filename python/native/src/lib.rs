@@ -64,7 +64,7 @@ type NativeKeyFile = (
 /// `Ready`: no call runs and the state is here. `Busy`: one call moved the state out and works on it
 /// without the lock. `Closed`: closed, used up, or failed; the state is gone.
 enum Slot<T> {
-    Ready(Box<T>),
+    Ready(T),
     Busy,
     Closed,
 }
@@ -93,23 +93,18 @@ struct Shared<T> {
 }
 
 /// Closes the object if a call unwinds. The owned state then drops by unwind.
-struct OnUnwind<'a, T> {
-    owner: &'a Shared<T>,
-    armed: bool,
-}
+struct OnUnwind<'a, T>(&'a Shared<T>);
 
 impl<T> Drop for OnUnwind<'_, T> {
     fn drop(&mut self) {
-        if self.armed {
-            self.owner.close();
-        }
+        self.0.close();
     }
 }
 
 impl<T> Shared<T> {
     fn new(state: T) -> Self {
         Self {
-            slot: Mutex::new(Slot::Ready(Box::new(state))),
+            slot: Mutex::new(Slot::Ready(state)),
         }
     }
 
@@ -118,7 +113,7 @@ impl<T> Shared<T> {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn begin(&self) -> Result<Box<T>, Refused> {
+    fn begin(&self) -> Result<T, Refused> {
         let mut slot = self.lock();
         match std::mem::replace(&mut *slot, Slot::Busy) {
             Slot::Ready(state) => Ok(state),
@@ -132,7 +127,7 @@ impl<T> Shared<T> {
 
     /// `Some` keeps the object usable, `None` closes it. `Err`: `close` came during the call; the
     /// state then drops here, after the lock is released.
-    fn end(&self, state: Option<Box<T>>) -> Result<(), Refused> {
+    fn end(&self, state: Option<T>) -> Result<(), Refused> {
         let mut slot = self.lock();
         if matches!(*slot, Slot::Busy) {
             *slot = state.map_or(Slot::Closed, Slot::Ready);
@@ -148,13 +143,10 @@ impl<T> Shared<T> {
     /// call, drop the output and report the object as closed: no bytes go out after `close`.
     fn run<R>(&self, work: impl FnOnce(T) -> (R, Option<T>)) -> Result<R, Refused> {
         let state = self.begin()?;
-        let mut unwind = OnUnwind {
-            owner: self,
-            armed: true,
-        };
-        let (output, state) = work(*state);
-        unwind.armed = false;
-        self.end(state.map(Box::new)).map(|()| output)
+        let unwind = OnUnwind(self);
+        let (output, state) = work(state);
+        std::mem::forget(unwind);
+        self.end(state).map(|()| output)
     }
 
     /// A call that works on the state. An error closes the object.
@@ -172,6 +164,15 @@ impl<T> Shared<T> {
     /// A call that uses the state up.
     fn consume<R>(&self, work: impl FnOnce(T) -> R) -> Result<R, Refused> {
         self.run(|state| (work(state), None))
+    }
+
+    /// A call that uses the state up, but keeps it if the engine gives it back with an error.
+    fn use_up<R>(&self, work: impl FnOnce(T) -> Result<R, (Error, T)>) -> PyResult<R> {
+        self.run(|state| match work(state) {
+            Ok(output) => (Ok(output), None),
+            Err((error, state)) => (Err(error), Some(state)),
+        })?
+        .map_err(native_error)
     }
 
     fn close(&self) {
@@ -655,22 +656,6 @@ struct NativeResponseRight {
     inner: Shared<ResponseRight>,
 }
 
-impl NativeResponseRight {
-    /// Use the right up, but keep it if the engine gives it back with an error.
-    fn use_up<R: Send>(
-        &self,
-        py: Python<'_>,
-        work: impl FnOnce(ResponseRight) -> Result<R, (Error, ResponseRight)> + Send,
-    ) -> PyResult<R> {
-        self.inner
-            .run(|right| match py.detach(|| work(right)) {
-                Ok(output) => (Ok(output), None),
-                Err((error, right)) => (Err(error), Some(right)),
-            })?
-            .map_err(native_error)
-    }
-}
-
 #[pymethods]
 impl NativeResponseRight {
     #[allow(clippy::needless_pass_by_value)]
@@ -682,7 +667,8 @@ impl NativeResponseRight {
         body: PyBackedBytes,
     ) -> PyResult<Vec<u8>> {
         let headers = import_headers(headers);
-        self.use_up(py, |right| right.protect(status, &headers, &body))
+        self.inner
+            .use_up(|right| py.detach(|| right.protect(status, &headers, &body)))
     }
 
     fn begin(
@@ -692,7 +678,9 @@ impl NativeResponseRight {
         headers: NativeHeaders,
     ) -> PyResult<(NativeResponseWriter, Vec<u8>)> {
         let headers = import_headers(headers);
-        let (writer, first) = self.use_up(py, |right| right.begin(status, &headers))?;
+        let (writer, first) = self
+            .inner
+            .use_up(|right| py.detach(|| right.begin(status, &headers)))?;
         let writer = NativeResponseWriter {
             inner: Shared::new(writer),
         };

@@ -1,7 +1,8 @@
 //! The content coding zstd (RFC 8878), as PROTOCOL.md, "The HTTP message inside", uses it.
 
 use zstd_safe::{
-    CCtx, CParameter, CompressionLevel, DCtx, InBuffer, OutBuffer, zstd_sys::ZSTD_EndDirective,
+    CCtx, CParameter, CompressionLevel, DCtx, DParameter, InBuffer, OutBuffer,
+    zstd_sys::ZSTD_EndDirective,
 };
 
 use crate::Error;
@@ -11,12 +12,13 @@ const LEVEL: CompressionLevel = 3;
 /// A smaller finite body is not compressed, and neither is an upload with a smaller `content-length`.
 pub(crate) const MIN_BODY: usize = 64;
 /// Largest window of a frame that a reader accepts: 8 MiB (RFC 9659, section 3).
-const MAX_WINDOW: u64 = 1 << 23;
+const MAX_WINDOW_LOG: u32 = 23;
 /// Window of an upload, 128 KiB: a reader keeps this much memory for each open upload.
 const UPLOAD_WINDOW_LOG: u32 = 17;
 /// Smallest output of the reader. It doubles until the caller's limit.
 const MIN_OUTPUT: usize = 4 * 1024;
-const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+/// First byte of a frame. zstd also reads skippable frames, which start with another byte.
+const FIRST_BYTE: u8 = 0x28;
 
 /// One frame of `clear`, which has at most `max` bytes. The frame gives its content size. It has no
 /// checksum, because the AEAD tag protects it.
@@ -88,12 +90,10 @@ impl UploadWriter {
 
 /// Decodes one or more frames as one stream, cut at any place.
 ///
-/// This code reads each frame header itself, and gives it to zstd alone. If zstd gets a whole frame in
-/// one call, it does not check the window, so the result would depend on the cut.
+/// zstd gets the first byte of each frame alone. If it gets a whole frame with a content size in one call,
+/// it does not check the window, so the result would depend on the cut.
 pub(crate) struct Decoder {
     context: DCtx<'static>,
-    /// The first bytes of a frame header.
-    header: Vec<u8>,
     in_frame: bool,
     /// zstd filled the last output, so it can hold more.
     more: bool,
@@ -102,14 +102,17 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
-    pub(crate) fn new() -> Self {
-        Self {
-            context: DCtx::create(),
-            header: Vec::new(),
+    pub(crate) fn new() -> Result<Self, Error> {
+        let mut context = DCtx::create();
+        context
+            .set_parameter(DParameter::WindowLogMax(MAX_WINDOW_LOG))
+            .map_err(|_| Error::CryptoFailure)?;
+        Ok(Self {
+            context,
             in_frame: false,
             more: false,
             any: false,
-        }
+        })
     }
 
     /// Append clear bytes to `out`, until all bytes of `input` are used and decoded, or `out` has `max`
@@ -121,43 +124,30 @@ impl Decoder {
         max: usize,
     ) -> Result<(), Error> {
         while out.len() < max && (self.more || !input.is_empty()) {
-            if self.in_frame {
-                if out.len() == out.capacity() {
-                    out.reserve_exact(out.len().max(MIN_OUTPUT).min(max - out.len()));
-                }
-                self.decode(input, out)?;
-            } else if let Some((byte, later)) = input.split_first() {
-                self.header.push(*byte);
-                *input = later;
-                if check_header(&self.header)? {
-                    self.in_frame = true;
-                    let header = std::mem::take(&mut self.header);
-                    // At least one block comes after a header, so this gives no clear bytes.
-                    self.decode(&mut &header[..], &mut Vec::with_capacity(1))?;
-                }
+            if !self.in_frame && input[0] != FIRST_BYTE {
+                return Err(Error::MalformedEnvelope);
             }
+            let size = if self.in_frame { input.len() } else { 1 };
+            if out.len() == out.capacity() {
+                out.reserve_exact(out.len().max(MIN_OUTPUT).min(max - out.len()));
+            }
+            let mut source = InBuffer::around(&input[..size]);
+            let at = out.len();
+            let left = self
+                .context
+                .decompress_stream(&mut OutBuffer::around_pos(out, at), &mut source)
+                .map_err(|_| Error::MalformedEnvelope)?;
+            *input = &input[source.pos..];
+            self.in_frame = left != 0;
+            self.any |= left == 0;
+            self.more = self.in_frame && out.len() == out.capacity();
         }
-        Ok(())
-    }
-
-    /// One call of zstd, into the free capacity of `out`.
-    fn decode(&mut self, input: &mut &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
-        let mut source = InBuffer::around(input);
-        let at = out.len();
-        let left = self
-            .context
-            .decompress_stream(&mut OutBuffer::around_pos(out, at), &mut source)
-            .map_err(|_| Error::MalformedEnvelope)?;
-        *input = &input[source.pos..];
-        self.in_frame = left != 0;
-        self.any |= left == 0;
-        self.more = self.in_frame && out.len() == out.capacity();
         Ok(())
     }
 
     /// The end of the content: one or more frames, and all of them complete (RFC 8878, section 3).
     pub(crate) fn finish(&self) -> Result<(), Error> {
-        if self.any && !self.in_frame && self.header.is_empty() {
+        if self.any && !self.in_frame {
             Ok(())
         } else {
             Err(Error::MalformedEnvelope)
@@ -165,54 +155,17 @@ impl Decoder {
     }
 }
 
-/// Check the first bytes of a frame header (RFC 8878, section 3.1.1.1). Gives `true` if it is complete.
-fn check_header(header: &[u8]) -> Result<bool, Error> {
-    // A skippable frame has another magic number.
-    if !header.iter().zip(MAGIC).all(|(byte, magic)| *byte == magic) {
-        return Err(Error::MalformedEnvelope);
-    }
-    let Some(&descriptor) = header.get(4) else {
-        return Ok(false);
-    };
-    let single_segment = descriptor & 0x20 != 0;
-    let dictionary = 5 + usize::from(!single_segment);
-    let size = dictionary + [0, 1, 2, 4][usize::from(descriptor & 3)];
-    let end = size
-        + match descriptor >> 6 {
-            0 => usize::from(single_segment),
-            1 => 2,
-            2 => 4,
-            _ => 8,
-        };
-    if header.len() < end {
-        return Ok(false);
-    }
-    let window = if single_segment {
-        // The window is the content size. Its 2-byte form starts at 256, which changes nothing here.
-        let mut bytes = [0; 8];
-        bytes[..end - size].copy_from_slice(&header[size..end]);
-        u64::from_le_bytes(bytes)
-    } else {
-        let base = 1_u64 << (10 + (header[5] >> 3));
-        base + base / 8 * u64::from(header[5] & 7)
-    };
-    if window > MAX_WINDOW || header[dictionary..size].iter().any(|byte| *byte != 0) {
-        return Err(Error::MalformedEnvelope);
-    }
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::{
-        Decoder, MAGIC, MIN_BODY, UploadWriter, check_header, compress_body, compress_event,
-    };
+    use super::{Decoder, MIN_BODY, UploadWriter, compress_body, compress_event};
     use crate::Error;
+
+    const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
     /// Decode `coded`, which comes in parts of `size` bytes. Each output has at most `max` bytes.
     fn decode(coded: &[u8], size: usize, max: usize) -> Result<Vec<u8>, Error> {
-        let (mut decoder, mut clear) = (Decoder::new(), Vec::new());
+        let (mut decoder, mut clear) = (Decoder::new()?, Vec::new());
         for mut part in coded.chunks(size) {
             loop {
                 let mut out = Vec::new();
@@ -278,7 +231,8 @@ mod tests {
 
     #[test]
     fn a_reader_can_decode_each_flushed_part_of_an_upload() {
-        let (mut writer, mut decoder) = (UploadWriter::new().unwrap(), Decoder::new());
+        let mut writer = UploadWriter::new().unwrap();
+        let mut decoder = Decoder::new().unwrap();
         for clear in [&b"first"[..], b"second", b"third"] {
             let (mut coded, mut out) = (Vec::new(), Vec::new());
             writer.write(clear, false, &mut coded).unwrap();
@@ -297,7 +251,7 @@ mod tests {
         // 64 MiB of one byte in some KiB.
         let coded = compress_event(&vec![0; 64 << 20]).unwrap();
         assert!(coded.len() < 10_000);
-        let mut decoder = Decoder::new();
+        let mut decoder = Decoder::new().unwrap();
         let (mut input, mut total) = (&coded[..], 0);
         loop {
             let mut out = Vec::new();
@@ -324,7 +278,7 @@ mod tests {
         }
     }
 
-    /// The result must not depend on the cut: zstd does not check the window of a frame that it gets whole.
+    /// The result must not depend on the cut: see [`Decoder`].
     #[test]
     fn checks_each_frame_header() {
         let mib = |count: u32| (count << 20).to_le_bytes();
@@ -333,6 +287,17 @@ mod tests {
             ("window of 8 MiB", empty_frame(0, &[0x68]), true),
             ("window of 9 MiB", empty_frame(0, &[0x69]), false),
             ("window of 16 MiB", empty_frame(0, &[0x70]), false),
+            // With a content size of 0 in 4 bytes. Only these two can go through the one-call path of zstd.
+            (
+                "8 MiB and a content size",
+                empty_frame(0x80, &[0x68, 0, 0, 0, 0]),
+                true,
+            ),
+            (
+                "9 MiB and a content size",
+                empty_frame(0x80, &[0x69, 0, 0, 0, 0]),
+                false,
+            ),
             ("one segment", empty_frame(0x20, &[0]), true),
             ("dictionary 0", empty_frame(1, &[0x68, 0]), true),
             ("dictionary 1", empty_frame(1, &[0x68, 1]), false),
@@ -351,12 +316,14 @@ mod tests {
                 assert_eq!(result.is_ok(), valid, "{name} in parts of {part}");
             }
         }
-        // zstd would say no to this frame for its content. The header alone is good.
+        // A segment of 8 MiB needs 8 MiB of content, so this is only the header.
         let header = [&MAGIC[..], &[0xa0], &mib(8)].concat();
-        assert_eq!(check_header(&header), Ok(true));
-        for cut in 0..header.len() {
-            assert_eq!(check_header(&header[..cut]), Ok(false));
-        }
+        let mut decoder = Decoder::new().unwrap();
+        assert_eq!(
+            decoder.read(&mut &header[..], &mut Vec::new(), 1000),
+            Ok(())
+        );
+        assert!(decoder.finish().is_err());
     }
 
     #[test]

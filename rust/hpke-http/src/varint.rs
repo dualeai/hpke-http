@@ -27,7 +27,7 @@ pub(crate) fn read(input: &[u8]) -> Option<(u64, usize)> {
 }
 
 /// Size of the shortest form.
-pub(crate) const fn length(value: u64) -> usize {
+const fn length(value: u64) -> usize {
     match value {
         0..=0x3f => 1,
         0x40..=0x3fff => 2,

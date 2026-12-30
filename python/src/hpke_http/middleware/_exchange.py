@@ -6,12 +6,11 @@ import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import aclosing
 from dataclasses import dataclass
-from typing import Generic, Protocol, TypeVar, cast
+from typing import cast
 
 from hpke_http.middleware._native_async import INLINE_LEN, run_native
 from hpke_http.middleware._shared_key import KeyLease
 from hpke_http.protocol import (
-    ProtocolError,
     RequestWriter,
     Response,
     ResponseHead,
@@ -69,29 +68,6 @@ async def write_request(
         writer.close()
 
 
-class _Closable(Protocol):
-    async def aclose(self) -> None: ...
-
-
-_StreamT = TypeVar("_StreamT", bound=_Closable)
-
-
-class StreamContext(Generic[_StreamT]):
-    """Open a reply in ``async with`` and close it after the block."""
-
-    def __init__(self, open_stream: Callable[[], Awaitable[_StreamT]]) -> None:
-        self._open_stream = open_stream
-        self._stream: _StreamT | None = None
-
-    async def __aenter__(self) -> _StreamT:
-        self._stream = await self._open_stream()
-        return self._stream
-
-    async def __aexit__(self, *_exc_info: object) -> None:
-        if self._stream is not None:
-            await self._stream.aclose()
-
-
 class CheckedStream:
     """Own a raw HTTP body and the native reader of its reply."""
 
@@ -131,16 +107,16 @@ class CheckedStream:
             if self._ended:
                 return None
             try:
-                self._parts = self._reader.feed(bytes(await anext(self._chunks)))
+                chunk = await anext(self._chunks)
             except StopAsyncIteration:
                 self._parts = self._reader.finish()
                 self._ended = True
-            except (ProtocolError, TransportError):
-                raise
             except Exception as error:
                 if self._closed:
                     raise StateError("response stream is closed") from error
                 raise TransportError("network_error", "protected HTTP response failed") from error
+            else:
+                self._parts = self._reader.feed(bytes(chunk))
 
     def _claim(self) -> None:
         if self._claimed:

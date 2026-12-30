@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json as json_module
-from collections.abc import Callable, Coroutine, Iterable
-from contextlib import suppress
-from typing import Any, Self
+from collections.abc import Callable, Coroutine, Generator, Iterable
+from contextlib import AbstractAsyncContextManager, suppress
+from types import TracebackType
+from typing import Any, Generic, Self, TypeVar
 
 import aiohttp
 from multidict import CIMultiDict, CIMultiDictProxy
@@ -30,6 +31,7 @@ _OUTER_CLOSE_S = 1.0
 # The outer close codes that a server sends before its answer: PROTOCOL.md, "Socket".
 _FAILED = 1011
 _FAULTS = range(4400, 4500)
+_OpenedT = TypeVar("_OpenedT", bound=AbstractAsyncContextManager[Any])
 
 
 class OuterWebSocket:
@@ -277,40 +279,38 @@ class HPKEWebSocket:
         await self.close()
 
 
-class SocketContextManager:
-    """Awaitable, and a context manager that closes the socket after the block."""
+class AwaitableContext(Generic[_OpenedT]):
+    """A reply or a socket that ``await`` gives, and that ``async with`` also closes, as in aiohttp."""
 
-    def __init__(self, coroutine: Coroutine[Any, Any, HPKEWebSocket]) -> None:
+    def __init__(self, coroutine: Coroutine[Any, Any, _OpenedT]) -> None:
         self._coroutine = coroutine
-        self._socket: HPKEWebSocket | None = None
 
-    def __await__(self) -> Any:
+    def __await__(self) -> Generator[Any, None, _OpenedT]:
         return self._coroutine.__await__()
 
-    async def __aenter__(self) -> HPKEWebSocket:
-        self._socket = await self._coroutine
-        return self._socket
+    async def __aenter__(self) -> _OpenedT:
+        self._opened = await self._coroutine
+        return self._opened
 
-    async def __aexit__(self, *_exc_info: object) -> None:
-        if self._socket is not None:
-            await self._socket.close()
+    async def __aexit__(
+        self, kind: type[BaseException] | None, error: BaseException | None, trace: TracebackType | None
+    ) -> None:
+        await self._opened.__aexit__(kind, error, trace)
 
 
 _CLOSED = aiohttp.WSMessage(aiohttp.WSMsgType.CLOSED, None, None)
 
 
 def _fields(headers: Iterable[Header]) -> CIMultiDictProxy[str]:
-    fields = CIMultiDict[str]()
-    for field in filter_response_headers((field.name, field.value) for field in headers):
-        fields.add(field.name, field.value)
-    return CIMultiDictProxy(fields)
+    checked = filter_response_headers((field.name, field.value) for field in headers)
+    return CIMultiDictProxy(CIMultiDict[str]((field.name, field.value) for field in checked))
 
 
 __all__ = [
+    "AwaitableContext",
     "HPKEWebSocket",
     "HPKEWebSocketRefusedError",
     "OuterWebSocket",
-    "SocketContextManager",
     "connect_outer",
     "open_socket",
 ]

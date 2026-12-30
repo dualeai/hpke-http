@@ -144,21 +144,6 @@ pub(crate) struct NativeAdmittedSocket {
     inner: Shared<AdmittedSocket>,
 }
 
-impl NativeAdmittedSocket {
-    /// Use the socket up, but keep it if the engine gives it back with an error.
-    fn use_up<R>(
-        &self,
-        work: impl FnOnce(AdmittedSocket) -> Result<R, (Error, AdmittedSocket)>,
-    ) -> PyResult<R> {
-        self.inner
-            .run(|socket| match work(socket) {
-                Ok(output) => (Ok(output), None),
-                Err((error, socket)) => (Err(error), Some(socket)),
-            })?
-            .map_err(native_error)
-    }
-}
-
 #[pymethods]
 impl NativeAdmittedSocket {
     fn accept(
@@ -166,7 +151,7 @@ impl NativeAdmittedSocket {
         headers: NativeHeaders,
     ) -> PyResult<(NativeSocketReader, NativeSocketWriter, Vec<u8>)> {
         let headers = import_headers(headers);
-        let (reader, writer, first) = self.use_up(|socket| socket.accept(&headers))?;
+        let (reader, writer, first) = self.inner.use_up(|socket| socket.accept(&headers))?;
         Ok((
             NativeSocketReader::new(reader),
             NativeSocketWriter::new(writer),
@@ -182,7 +167,8 @@ impl NativeAdmittedSocket {
         body: PyBackedBytes,
     ) -> PyResult<Vec<u8>> {
         let headers = import_headers(headers);
-        self.use_up(|socket| socket.refuse(status, &headers, &body))
+        self.inner
+            .use_up(|socket| socket.refuse(status, &headers, &body))
     }
 
     fn close(&self) {

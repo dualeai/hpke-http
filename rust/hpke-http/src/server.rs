@@ -377,7 +377,7 @@ fn read_head(
     };
     let limit = Some(limits.max_request_bytes);
     let reader = RequestReader {
-        body: MessageReader::new(opener, Content::new(chunk0, rest, zstd, length, limit)),
+        body: MessageReader::new(opener, Content::new(chunk0, rest, zstd, length, limit)?),
         max_body_len: limits.max_body_len,
     };
     Ok((head, reader, issued))

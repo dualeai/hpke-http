@@ -43,12 +43,12 @@ impl Content {
         zstd: bool,
         length: Option<u64>,
         limit: Option<u64>,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let limit = limit.unwrap_or(u64::MAX);
         let max_coded = limit.saturating_mul(2).saturating_add(MAX_OVERHEAD);
-        Self {
+        Ok(Self {
             body: Body::new(rest.form),
-            decoder: zstd.then(Decoder::new),
+            decoder: zstd.then(Decoder::new).transpose()?,
             length,
             coded: 0,
             max_coded,
@@ -56,7 +56,7 @@ impl Content {
             clear_left: limit,
             chunk,
             at: rest.at,
-        }
+        })
     }
 
     /// Give the next chunk. First call [`Self::read`] until it gives `None`.
@@ -232,7 +232,7 @@ mod tests {
         limit: Option<u64>,
     ) -> Result<Vec<u8>, Error> {
         let later = chunks.split_off(1);
-        let mut content = Content::new(chunks.remove(0), rest, zstd, length, limit);
+        let mut content = Content::new(chunks.remove(0), rest, zstd, length, limit)?;
         let mut clear = Vec::new();
         let mut later = later.into_iter();
         loop {
@@ -369,7 +369,7 @@ mod tests {
         // The content-length alone is too large: no content is necessary to see it.
         for (limit, zstd) in [(10, false), (2 * 10 + MAX_OVERHEAD, true)] {
             for (length, valid) in [(limit, true), (limit + 1, false), (u64::MAX, false)] {
-                let mut content = Content::new(vec![], REST, zstd, Some(length), Some(10));
+                let mut content = Content::new(vec![], REST, zstd, Some(length), Some(10)).unwrap();
                 assert_eq!(content.read().is_ok(), valid);
             }
         }
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn a_chunk_that_is_not_read_is_an_error() {
-        let mut content = Content::new(message(b"abc"), REST, false, None, None);
+        let mut content = Content::new(message(b"abc"), REST, false, None, None).unwrap();
         assert!(content.next_chunk(Vec::new()).is_err());
         assert!(content.finish().is_err());
         assert_eq!(content.read(), Ok(Some(b"abc".to_vec())));

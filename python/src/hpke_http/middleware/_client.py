@@ -19,7 +19,7 @@ from hpke_http.middleware._discovery import (
     validate_trusted_roots,
 )
 from hpke_http.middleware._exchange import CheckedStream, UploadError, write_request
-from hpke_http.middleware._shared_key import FixedLease, KeyLease, SharedKey
+from hpke_http.middleware._shared_key import KeyLease, SharedKey
 from hpke_http.protocol import (
     Client,
     Header,
@@ -39,7 +39,6 @@ from hpke_http.transport import (
     validate_outer_response,
 )
 
-DEFAULT_LIMITS = Limits()
 DEFAULT_GET_TIMEOUT_S = 10.0
 _PLAIN_FIELDS = {"accept-encoding": "identity", "cache-control": "no-store"}
 KEY_GET_FIELDS = {"accept": KEY_MEDIA_TYPE, **_PLAIN_FIELDS}
@@ -84,14 +83,9 @@ class EndpointCore(ABC):
         self._url = validate_endpoint(endpoint)
         if (trusted_roots is None) == (pinned_key is None):
             raise TypeError("give one of trusted_roots and pinned_key")
-        self._trusted_roots: tuple[str, ...] = ()
-        self._pinned: FixedLease | None = None
-        if pinned_key is not None:
-            self._pinned = FixedLease(ServerKey.pinned(pinned_key), 0.0, 0.0)
-        elif trusted_roots is not None:
-            self._trusted_roots = validate_trusted_roots(trusted_roots)
-        # Also for a pinned key: it checks the timeout and the event loop, and holds the closed state.
-        self._key = SharedKey(self._fetch_key, get_timeout_s=get_timeout_s)
+        self._trusted_roots = () if trusted_roots is None else validate_trusted_roots(trusted_roots)
+        pinned = None if pinned_key is None else ServerKey.pinned(pinned_key)
+        self._key = SharedKey(self._fetch_key, get_timeout_s=get_timeout_s, pinned=pinned)
 
     @property
     def endpoint(self) -> str:
@@ -128,11 +122,7 @@ class EndpointCore(ABC):
         ``StateError``, also in a caller that waits for the GET. A GET that takes
         longer than ``get_timeout_s`` raises ``TimeoutError``.
         """
-        if self._pinned is None:
-            return await self._key.get()
-        self._key.check_loop()
-        self.check_open()
-        return self._pinned
+        return await self._key.get()
 
     def check_open(self) -> None:
         """Raise ``StateError`` after a close."""
@@ -171,14 +161,13 @@ class CheckedReply:
         """Return the finite body. All its checks passed."""
         return await self._driver.read()
 
-    async def iter_sse(self) -> AsyncIterator[bytes]:
+    def iter_sse(self) -> AsyncIterator[bytes]:
         """Yield each whole checked event.
 
         Only a loop to its end checks the end of the reply. A later event can fail
         after earlier events were yielded.
         """
-        async for event in self._driver.iter_sse():
-            yield event
+        return self._driver.iter_sse()
 
     async def aclose(self) -> None:
         """Release the outer reply and its native reader."""
@@ -214,8 +203,7 @@ class ClientCore(Generic[_EndpointT, _UrlT, _ReplyT]):
 
     def _check(self, method: str, url: str) -> Method:
         """Check one app request before its body is built, before a key GET, and before a read of its body."""
-        if self._closed:
-            raise StateError("client is closed")
+        self._check_open()
         if not same_origin(url, self._target_origin):
             raise TransportError("invalid_target", "logical target has the wrong HTTPS origin")
         try:
@@ -277,8 +265,7 @@ class ClientCore(Generic[_EndpointT, _UrlT, _ReplyT]):
         """Make the client of one call, with the key of the current lease."""
         lease = await self._source.get_key()
         # The close erases the PSK, and it can come during the key GET.
-        if self._closed:
-            raise StateError("client is closed")
+        self._check_open()
         return Client(lease.server_key, self._psk, self._psk_id, limits=self._limits), lease
 
     async def _close_calls(self) -> None:

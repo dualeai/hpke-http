@@ -199,8 +199,8 @@ pub fn describe(file: &[u8]) -> Result<KeyFile, Error> {
         }
         KeyFileKind::ServerPrivate => (keys::load_private(text)?.1, None),
         KeyFileKind::ServerPublic => {
-            keys::server_public_bytes(text)?;
             let config = KeyConfig::from_file(&block.bytes)?;
+            crate::ServerKey::from_config(&config)?;
             (config.key.to_vec(), Some(config.key_id))
         }
         KeyFileKind::KeyRecord => return describe_record(&block.bytes),

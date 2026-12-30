@@ -460,8 +460,7 @@ async def test_a_cancelled_sse_send_ends_the_reply_and_the_next_send_fails(monke
     # The app cancels one send during the seal of an event, and goes on. The writer sealed a chunk that never
     # goes out, so the next send must fail, and the reply must have no last chunk.
     gate = WorkerGate()
-    seal = fastapi_middleware._seal_next_event  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-    monkeypatch.setattr(fastapi_middleware, "_seal_next_event", gate.hold_after(seal))
+    monkeypatch.setattr(ResponseWriter, "seal_event", gate.hold_after(ResponseWriter.seal_event))
     log: list[str] = []
     outer: list[Message] = []
 

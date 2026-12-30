@@ -224,6 +224,49 @@ async def test_aiohttp_pinned_form_and_async_data_use_one_post() -> None:
 
 
 @pytest.mark.asyncio
+async def test_each_buffered_body_has_its_bytes_and_its_content_type() -> None:
+    keys = make_local_keys(KEY_ID)
+    server = Server(keys.server_private_key, keys.key_record)
+    seen: list[tuple[bytes, list[str]]] = []
+
+    async def transport(request: web.Request) -> web.Response:
+        opened = open_request(server, await request.read(), PSK)
+        types = [field.value for field in opened.head.headers if field.name == "content-type"]
+        seen.append((opened.body, types))
+        return web.Response(
+            body=opened.right.protect(200, (), b"ok"),
+            headers={"content-type": RESPONSE_MEDIA_TYPE},
+        )
+
+    url = "https://api.example.test/items"
+    try:
+        async with (
+            _https_endpoint(transport) as (endpoint, connector),
+            HPKEEndpoint(str(endpoint), pinned_key=keys.server_public_key, connector=connector) as keys_at,
+            HPKEClientSession(keys_at, PSK, PSK_ID, target_origin="https://api.example.test") as session,
+        ):
+            for data in (None, b"raw", bytearray(b"raw"), "\u00e9", {"a": "1 2", "b": ["x", "y"]}):
+                await session.post(url, data=data)
+            await session.post(url, json={"a": 1})
+            await session.post(url, data="text", headers={"Content-Type": "text/csv"})
+            with pytest.raises(TypeError, match="data must be"):
+                await session.post(url, data=5)
+            with pytest.raises(ValueError, match="mutually exclusive"):
+                await session.post(url, data=b"raw", json=1)
+    finally:
+        server.close()
+    assert seen == [
+        (b"", []),
+        (b"raw", []),
+        (b"raw", []),
+        (b"\xc3\xa9", ["text/plain; charset=utf-8"]),
+        (b"a=1+2&b=x&b=y", ["application/x-www-form-urlencoded"]),
+        (b'{"a":1}', ["application/json"]),
+        (b"text", ["text/csv"]),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_form_chunk_that_is_not_bytes_stops_the_upload() -> None:
     keys = make_local_keys(KEY_ID)
 
@@ -270,6 +313,29 @@ async def test_buffered_aiohttp_response_accessors() -> None:
         assert entered is response
     response.release()
     response.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content_type", "expected"),
+    [
+        ("text/plain", "\u00e9"),
+        ("text/plain; charset=latin-1", "\u00c3\u00a9"),
+        ('text/plain; Charset="latin-1"', "\u00c3\u00a9"),
+        # The charset is in the value of another parameter.
+        ('text/plain; note="a;charset=latin-1"', "\u00e9"),
+    ],
+)
+async def test_text_uses_the_declared_charset(content_type: str, expected: str) -> None:
+    response = HPKEResponse(
+        status=200,
+        headers=(("content-type", content_type),),
+        body=b"\xc3\xa9",
+        url=URL("https://api.example.test/text"),
+        method="GET",
+    )
+    assert await response.text() == expected
+    assert await response.text(encoding="utf-8") == "\u00e9"
 
 
 @pytest.mark.asyncio

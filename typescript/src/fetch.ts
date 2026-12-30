@@ -42,11 +42,14 @@ class KeyLease implements HpkeKeyLease {
 
   /** Two clocks, so that a clock change cannot make the lease longer. An ended lease stays ended. */
   public valid(): boolean {
-    const useForMs = (this.serverKey.useForSeconds ?? 0) * 1000;
+    const { useForSeconds, expiresAt } = this.serverKey;
+    // A pinned key has no record, so its lease does not end.
+    if (useForSeconds === undefined || expiresAt === undefined) { return true; }
+    const useForMs = useForSeconds * 1000;
     const wall = Date.now();
     this.#expired ||= performance.now() - this.#startedMonotonic >= useForMs
       || wall - this.#startedWall >= useForMs
-      || wall >= (this.serverKey.expiresAt ?? 0) * 1000;
+      || wall >= expiresAt * 1000;
     return !this.#expired;
   }
 }
@@ -96,13 +99,12 @@ export type HpkeEndpointOptions = HpkeEndpointRootOptions | HpkeEndpointPinnedOp
  */
 export class HpkeEndpoint {
   private readonly endpointUrl: URL;
-  private readonly fetchTransport: FetchTransport;
+  /** Fetch function for the key GET and the POST. */
+  public readonly transport: FetchTransport;
   /** Class of the outer WebSocket. */
   public readonly webSocket: WebSocketTransport;
   private readonly getTimeoutMs: number;
   private readonly trustedRoots: readonly string[];
-  /** The lease of a pinned server key, or `undefined` for a key that the endpoint gives. */
-  private readonly pinned: HpkeKeyLease | undefined;
   private key: KeyLease | undefined;
   private pending: Promise<KeyLease> | undefined;
   private controller: AbortController | undefined;
@@ -129,13 +131,12 @@ export class HpkeEndpoint {
         throw new TypeError("trustedRoots must be a list of root public keys as PEM text");
       }
       this.trustedRoots = [...(roots as string[])];
-      this.pinned = undefined;
     } else {
       this.trustedRoots = [];
-      this.pinned = { serverKey: ServerKey.pinned(pinnedKey), valid: () => true };
+      this.key = new KeyLease(ServerKey.pinned(pinnedKey), 0, 0);
     }
-    this.fetchTransport = options.fetch ?? globalThis.fetch;
-    if (typeof this.fetchTransport !== "function") {
+    this.transport = options.fetch ?? globalThis.fetch;
+    if (typeof this.transport !== "function") {
       throw new HpkeError("network_error", "native Fetch is unavailable; provide options.fetch");
     }
     this.webSocket = options.webSocket ?? globalThis.WebSocket;
@@ -148,9 +149,6 @@ export class HpkeEndpoint {
 
   /** Return a copy of the full HTTPS endpoint URL. */
   public get endpoint(): URL { return new URL(this.endpointUrl.href); }
-
-  /** Return the Fetch function for the key GET and the POST. */
-  public get transport(): FetchTransport { return this.fetchTransport; }
 
   /**
    * Get a lease and share a needed GET with other callers.
@@ -165,8 +163,7 @@ export class HpkeEndpoint {
    */
   public async getKey(signal: AbortSignal): Promise<HpkeKeyLease> {
     if (this.closed) { throw stateError(); }
-    throwIfAborted(signal);
-    if (this.pinned !== undefined) { return this.pinned; }
+    signal.throwIfAborted();
     if (this.key !== undefined && this.key.valid()) { return this.key; }
     if (this.pending === undefined) {
       checkTrustedRoots(this.trustedRoots);
@@ -175,7 +172,7 @@ export class HpkeEndpoint {
       const startedMonotonic = performance.now();
       const startedWall = Date.now();
       const timeout = setTimeout(() => controller.abort(new DOMException("key GET timed out", "TimeoutError")), this.getTimeoutMs);
-      const pending = fetchKey(this.fetchTransport, this.endpointUrl, this.trustedRoots, controller.signal).then((serverKey): KeyLease => {
+      this.pending = fetchKey(this.transport, this.endpointUrl, this.trustedRoots, controller.signal).then((serverKey): KeyLease => {
         if (this.closed) { throw stateError(); }
         const key = new KeyLease(serverKey, startedMonotonic, startedWall);
         if (!key.valid()) {
@@ -185,13 +182,10 @@ export class HpkeEndpoint {
         return key;
       }).finally(() => {
         clearTimeout(timeout);
-        if (this.pending === pending) {
-          this.pending = undefined;
-          this.controller = undefined;
-        }
+        this.pending = undefined;
+        this.controller = undefined;
       });
-      this.pending = pending;
-      void pending.catch(() => undefined);
+      void this.pending.catch(() => undefined);
     }
     return await waitForCaller(this.pending, signal);
   }
@@ -211,15 +205,13 @@ export class HpkeEndpoint {
   }
 }
 
+/** Wait for `pending`, but not longer than the caller. */
 function waitForCaller<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
-  throwIfAborted(signal);
   return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => { signal.removeEventListener("abort", onAbort); reject(abortReason(signal)); };
+    const onAbort = (): void => reject(signal.reason);
+    if (signal.aborted) { onAbort(); }
     signal.addEventListener("abort", onAbort, { once: true });
-    void pending.then(
-      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
-      (error: unknown) => { signal.removeEventListener("abort", onAbort); reject(error); },
-    );
+    void pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
   });
 }
 
@@ -299,7 +291,7 @@ export class ClientCore {
   ): Promise<{ readonly started: T; readonly lease: HpkeKeyLease }> {
     for (let tries = 0; tries < 2; tries += 1) {
       const lease = await this.endpoint.getKey(signal);
-      throwIfAborted(signal);
+      signal.throwIfAborted();
       const client = new Client(lease.serverKey, this.#psk, this.#pskId, this.limits);
       try {
         const started = seal(client);
@@ -406,15 +398,9 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
     };
     // Without a key, the call must not read the body.
     await core.endpoint.getKey(signal);
-    const canStream = supportsRequestStreaming();
-    let inspected: InspectedBody;
-    if (request.body === null) {
-      inspected = { kind: "complete", body: new Uint8Array() };
-    } else if (isNodeRuntime() && canStream) {
-      inspected = { kind: "stream", source: request.body };
-    } else {
-      inspected = await inspectBody(request.body, maxRequestLength, signal);
-    }
+    const inspected: InspectedBody = request.body !== null && isNodeRuntime()
+      ? { kind: "stream", source: request.body }
+      : await inspectBody(request.body, maxRequestLength, signal);
     let envelope: RequestEnvelope;
     if (inspected.kind === "complete") {
       const { body } = inspected;
@@ -423,7 +409,7 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
     } else {
       const { source, read } = inspected;
       try {
-        if (!canStream) { throw new HpkeError("request_too_large", "body exceeds the byte POST limit"); }
+        if (!supportsRequestStreaming()) { throw new HpkeError("request_too_large", "body exceeds the byte POST limit"); }
         const { started, lease } = await core.start((client) => client.begin(head), ({ writer, reader }) => {
           writer.close();
           reader.close();
@@ -524,7 +510,7 @@ async function fetchKey(
   trustedRoots: readonly string[],
   signal: AbortSignal,
 ): Promise<ServerKey> {
-  throwIfAborted(signal);
+  signal.throwIfAborted();
   let response: globalThis.Response;
   try {
     response = await transport(endpoint, {
@@ -537,7 +523,7 @@ async function fetchKey(
       signal,
     });
   } catch (error: unknown) {
-    if (signal.aborted) { throw abortReason(signal); }
+    signal.throwIfAborted();
     throw new HpkeError("discovery_network", "key GET failed", { cause: error });
   }
   if (response.status !== 200) {
@@ -551,18 +537,18 @@ async function fetchKey(
     refuse(response.body, new HpkeError("discovery_response", "key endpoint returned invalid key bytes"));
   }
   const maximum = requireFacts().maxKeyRecordLength;
-  let record: Uint8Array;
+  let record: InspectedBody;
   try {
-    record = await readBodyBounded(response.body, maximum, signal);
+    record = await inspectBody(response.body, maximum, signal);
   } catch (error: unknown) {
-    if (signal.aborted) { throw abortReason(signal); }
-    if (error instanceof HpkeError && error.code === "request_too_large") {
-      throw new HpkeError("discovery_response", `key record exceeds ${String(maximum)} bytes`);
-    }
+    signal.throwIfAborted();
     throw new HpkeError("discovery_network", "key GET body failed", { cause: error });
   }
+  if (record.kind === "stream") {
+    refuse(record.source, new HpkeError("discovery_response", `key record exceeds ${String(maximum)} bytes`));
+  }
   try {
-    return ServerKey.fromRecord(record, trustedRoots);
+    return ServerKey.fromRecord(record.body, trustedRoots);
   } catch (error: unknown) {
     if (error instanceof HpkeError && error.code === "malformed_envelope") {
       throw new HpkeError("discovery_response", "key endpoint returned an invalid key record");
@@ -627,7 +613,7 @@ function makeStreamEnvelope(
     // This has no effect after the end of the body.
     controllerRef?.error(reason ?? stateError());
   };
-  const onAbort = (): void => stop(abortReason(signal));
+  const onAbort = (): void => stop(signal.reason);
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       controllerRef = controller;
@@ -650,7 +636,7 @@ function makeStreamEnvelope(
             continue;
           }
           const next = await reader.read();
-          throwIfAborted(signal);
+          signal.throwIfAborted();
           if (stopped) { throw stateError(); }
           if (next.done) {
             controller.enqueue(writer.finish());
@@ -709,79 +695,43 @@ type InspectedBody =
     readonly read?: Uint8Array[];
   };
 
+/**
+ * Read a body into one buffer. After more than `maximum` bytes, give its reader and the parts that came out of it. The
+ * reader keeps its lock then, so that no other reader can take the body before the upload.
+ */
 async function inspectBody(
-  body: ReadableStream<Uint8Array>,
+  body: ReadableStream<Uint8Array> | null,
   maximum: number,
   signal: AbortSignal,
 ): Promise<InspectedBody> {
-  throwIfAborted(signal);
+  signal.throwIfAborted();
+  let buffer = new Uint8Array();
+  if (body === null) { return { kind: "complete", body: buffer }; }
   const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let partial: Uint8Array | undefined;
-  let partialLength = 0;
-  let nextChunkSize = 1024;
   let length = 0;
-  // A large body keeps its lock, so that no other reader can take it before the upload.
-  let transferred = false;
-  let rejectAbort: ((reason?: unknown) => void) | undefined;
-  const aborted = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
-  const onAbort = (): void => rejectAbort?.(abortReason(signal));
-  signal.addEventListener("abort", onAbort, { once: true });
   try {
     while (true) {
-      const next = await Promise.race([reader.read(), aborted]);
-      if (next.done) {
-        // A browser gives a text or byte body as one part, and its copy is already the whole body.
-        const whole = partial === undefined && chunks.length === 1 ? chunks[0] : undefined;
-        if (whole !== undefined) { return { kind: "complete", body: whole }; }
-        const bytes = new Uint8Array(length);
-        let offset = 0;
-        for (const chunk of chunks) {
-          bytes.set(chunk, offset);
-          offset += chunk.byteLength;
-        }
-        if (partial !== undefined) {
-          bytes.set(partial.subarray(0, partialLength), offset);
-        }
-        return { kind: "complete", body: bytes };
+      const next = await waitForCaller(reader.read(), signal);
+      if (next.done) { break; }
+      const part = next.value;
+      const total = length + part.byteLength;
+      if (total > maximum) {
+        return { kind: "stream", source: reader, read: [buffer.subarray(0, length), part] };
       }
-      if (next.value.byteLength > maximum - length) {
-        const read = partial === undefined
-          ? [...chunks, next.value]
-          : [...chunks, partial.subarray(0, partialLength), next.value];
-        transferred = true;
-        return { kind: "stream", source: reader, read };
+      if (total > buffer.byteLength) {
+        const larger = new Uint8Array(Math.min(maximum, Math.max(total, 2 * buffer.byteLength)));
+        larger.set(buffer);
+        buffer = larger;
       }
-      const chunk = next.value;
-      length += chunk.byteLength;
-      let offset = 0;
-      while (offset < chunk.byteLength) {
-        if (partial === undefined && chunk.byteLength - offset >= MAX_BUFFER_CHUNK) {
-          chunks.push(Uint8Array.from(chunk.subarray(offset)));
-          break;
-        }
-        if (partial === undefined) {
-          partial = new Uint8Array(nextChunkSize);
-          nextChunkSize = Math.min(nextChunkSize * 2, MAX_BUFFER_CHUNK);
-        }
-        const count = Math.min(partial.byteLength - partialLength, chunk.byteLength - offset);
-        partial.set(chunk.subarray(offset, offset + count), partialLength);
-        partialLength += count;
-        offset += count;
-        if (partialLength === partial.byteLength) {
-          chunks.push(partial);
-          partial = undefined;
-          partialLength = 0;
-        }
-      }
+      buffer.set(part, length);
+      length = total;
     }
   } catch (error: unknown) {
-    requestCancel(reader, error);
+    cancelReader(reader, error);
     throw error;
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-    if (!transferred) { reader.releaseLock(); }
   }
+  reader.releaseLock();
+  return { kind: "complete", body: buffer.subarray(0, length) };
 }
 
 async function sendEnvelope(
@@ -790,7 +740,7 @@ async function sendEnvelope(
   envelope: Uint8Array | ReadableStream<Uint8Array>,
   signal: AbortSignal,
 ): Promise<globalThis.Response> {
-  throwIfAborted(signal);
+  signal.throwIfAborted();
   try {
     const options: RequestInit & { duplex?: "half" } = {
       method: "POST",
@@ -801,7 +751,7 @@ async function sendEnvelope(
         // Asks a proxy to pass each part on at once. Source: https://www.rfc-editor.org/rfc/rfc10036.html
         incremental: "?1",
       },
-      body: envelope instanceof ReadableStream ? envelope : toArrayBuffer(envelope),
+      body: envelope as BodyInit,
       cache: "no-store",
       credentials: "omit",
       redirect: "error",
@@ -811,12 +761,8 @@ async function sendEnvelope(
     if (envelope instanceof ReadableStream) { options.duplex = "half"; }
     return await transport(endpoint, options);
   } catch (error: unknown) {
-    if (signal.aborted) {
-      throw abortReason(signal);
-    }
-    throw new HpkeError("network_error", "protected Fetch request failed", {
-      cause: error,
-    });
+    signal.throwIfAborted();
+    throw new HpkeError("network_error", "protected Fetch request failed", { cause: error });
   }
 }
 
@@ -860,15 +806,12 @@ class ReplyPump {
     if (signal.aborted) { this.#abort(); }
   }
 
-  readonly #abort = (): void => {
-    const reason = abortReason(this.#signal);
-    this.close(reason);
-  };
+  readonly #abort = (): void => this.close(this.#signal.reason);
 
   /** Give the next checked part, or `undefined` after the checked end of the reply. */
   public async next(): Promise<ResponsePart | undefined> {
     while (true) {
-      throwIfAborted(this.#signal);
+      this.#signal.throwIfAborted();
       if (this.#closed) { throw stateError(); }
       const part = this.#parts?.next();
       if (part?.done === false) { return part.value; }
@@ -877,7 +820,7 @@ class ReplyPump {
       try {
         result = await this.#reader.read();
       } catch (error: unknown) {
-        throwIfAborted(this.#signal);
+        this.#signal.throwIfAborted();
         throw this.#envelope.failure()
           ?? new HpkeError("network_error", "protected Fetch response body failed", { cause: error });
       }
@@ -901,7 +844,7 @@ class ReplyPump {
 /** @internal */
 export function responseToWeb(method: Method, { status, headers, body }: Response): globalThis.Response {
   const hasBody = method !== "HEAD" && !BODYLESS_RESPONSE_STATUSES.has(status);
-  return new globalThis.Response(hasBody ? toArrayBuffer(body) : null, { status, headers: headersToWeb(headers) });
+  return new globalThis.Response(hasBody ? body as BodyInit : null, { status, headers: headersToWeb(headers) });
 }
 
 /** @internal */
@@ -972,31 +915,13 @@ function parseHttpsUrl(input: string | URL): URL {
   return url;
 }
 
-async function readBodyBounded(
-  body: ReadableStream<Uint8Array> | null,
-  maximum: number,
-  signal: AbortSignal,
-): Promise<Uint8Array> {
-  throwIfAborted(signal);
-  if (body === null) {
-    return new Uint8Array();
-  }
-  const inspected = await inspectBody(body, maximum, signal);
-  if (inspected.kind === "complete") {
-    return inspected.body;
-  }
-  const error = new HpkeError("request_too_large", "buffered Fetch body exceeds the configured limit");
-  if ("releaseLock" in inspected.source) { cancelReader(inspected.source, error); }
-  throw error;
-}
-
 /** Cancel the body of a reader that this module holds, then give the lock back. */
 function cancelReader(reader: ReadableStreamDefaultReader<Uint8Array>, reason: unknown): void {
   requestCancel(reader, reason);
   reader.releaseLock();
 }
 
-function refuse(body: ReadableStream<Uint8Array> | null, error: HpkeError): never {
+function refuse(body: ReadableStream<Uint8Array> | ReadableStreamDefaultReader<Uint8Array> | null, error: HpkeError): never {
   requestCancel(body, error);
   throw error;
 }
@@ -1009,21 +934,4 @@ function requestCancel(
     // A custom stream can leave its cancel promise pending; cleanup must not wait.
     void body.cancel(reason).catch(() => undefined);
   }
-}
-
-function throwIfAborted(signal: AbortSignal): void {
-  if (signal.aborted) {
-    throw abortReason(signal);
-  }
-}
-
-function abortReason(signal: AbortSignal): unknown {
-  return signal.reason ?? new DOMException("The operation was aborted", "AbortError");
-}
-
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  if (bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
-    return bytes.buffer;
-  }
-  return Uint8Array.from(bytes).buffer;
 }

@@ -21,6 +21,7 @@ from hpke_http.middleware._discovery import (
 from hpke_http.middleware._native_async import INLINE_LEN, cancel_and_wait, run_native
 from hpke_http.middleware._socket import OUTER_FAILED, OUTER_OK, OUTER_TIMEOUT
 from hpke_http.protocol import (
+    DEFAULT_LIMITS,
     Admitted,
     AdmittedSocket,
     Limits,
@@ -53,7 +54,6 @@ PSKResolver = Callable[[bytes, Scope], bytes | Awaitable[bytes]]
 # Reserve a replay ID until a Unix second, in one atomic step. Return True only if the store had no entry for it.
 ReplayAdmitter = Callable[[bytes, int, Scope], bool | Awaitable[bool]]
 
-_DEFAULT_LIMITS = Limits()
 _AdmittedT_co = TypeVar("_AdmittedT_co", covariant=True)
 
 
@@ -82,13 +82,6 @@ _PROTECTED_HEADERS = [
 _SPOOL_MEMORY_LEN = 256 * 1024
 # The clear bytes that one worker job stores. A few body bytes can hold much clear data, and a cancel waits for the job.
 _STORE_LEN = 1024 * 1024
-
-
-def _seal_next_event(
-    splitter: SseSplitter, writer: ResponseWriter, chunk: bytes, offset: int
-) -> tuple[int, bytes | None]:
-    used, event = splitter.feed(chunk, offset, 64 * 1024)
-    return used, None if event is None else writer.seal_event(event)
 
 
 async def _store_parts(parts: Iterator[bytes], spool: tempfile.SpooledTemporaryFile[bytes]) -> None:
@@ -179,7 +172,7 @@ class HPKEMiddleware:
         *,
         transport_path: str,
         accepted_keys: Sequence[tuple[str, str]] = (),
-        limits: Limits = _DEFAULT_LIMITS,
+        limits: Limits = DEFAULT_LIMITS,
         expected_authority: str | None = None,
     ) -> None:
         if not transport_path.startswith("/") or "?" in transport_path or "#" in transport_path:
@@ -365,7 +358,10 @@ class HPKEMiddleware:
 
     def _allows(self, scope: Scope, authority: str) -> bool:
         try:
-            return _target_is_allowed(scope, authority, self._expected_authority)
+            expected = self._expected_authority or _single_header(_scope_headers(scope), "host")
+            return expected is not None and https_origin(f"https://{authority}/") == https_origin(
+                f"https://{expected}/"
+            )
         except (UnicodeError, ValueError, TransportError):
             return False
 
@@ -565,7 +561,8 @@ class _ResponseSink:
         # This runs in the task or in a worker thread. run_native waits for a worker that started, so the task reads
         # the flag only after the worker wrote it.
         self._resumable = False
-        return _seal_next_event(splitter, writer, chunk, offset)
+        used, event = splitter.feed(chunk, offset, 64 * 1024)
+        return used, None if event is None else writer.seal_event(event)
 
     async def _send_finite_body(self, status: int, chunk: bytes, *, more_body: bool) -> None:
         if len(self._body) + len(chunk) > self._maximum:
@@ -689,17 +686,8 @@ def _single_header(fields: Iterable[tuple[str, str]], name: str) -> str | None:
     return values[0] if values else None
 
 
-def _target_is_allowed(
-    scope: Scope,
-    authority: str,
-    expected_authority: str | None,
-) -> bool:
-    expected = expected_authority or _single_header(_scope_headers(scope), "host")
-    return expected is not None and https_origin(f"https://{authority}/") == https_origin(f"https://{expected}/")
-
-
 def _inner_scope(scope: Scope, request: RequestHead | SocketHead) -> Scope:
-    raw_path, separator, query = request.path.partition("?")
+    raw_path, _, query = request.path.partition("?")
     logical_fields = filter_request_headers((field.name, field.value) for field in request.headers)
     fields = [(field.name.encode("ascii"), field.value.encode("ascii")) for field in logical_fields]
     fields.append((b"host", request.authority.encode("ascii")))
@@ -708,7 +696,7 @@ def _inner_scope(scope: Scope, request: RequestHead | SocketHead) -> Scope:
         {
             "path": unquote(raw_path, errors="strict"),  # The engine lets only UTF-8 through.
             "raw_path": raw_path.encode("ascii"),
-            "query_string": query.encode("ascii") if separator else b"",
+            "query_string": query.encode("ascii"),
             "headers": fields,
         }
     )

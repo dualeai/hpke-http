@@ -8,11 +8,13 @@ from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
     AsyncIterator,
+    Coroutine,
     Iterable,
     Mapping,
     Sequence,
 )
-from functools import partial
+from contextlib import aclosing, asynccontextmanager
+from email.message import Message
 from http import HTTPStatus
 from typing import Any, Self, cast
 from urllib.parse import urlencode
@@ -23,15 +25,14 @@ from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
 from hpke_http.middleware._aiohttp_socket import (
+    AwaitableContext,
     HPKEWebSocket,
     HPKEWebSocketRefusedError,
-    SocketContextManager,
     connect_outer,
     open_socket,
 )
 from hpke_http.middleware._client import (
     DEFAULT_GET_TIMEOUT_S,
-    DEFAULT_LIMITS,
     POST_FIELDS,
     CheckedReply,
     ClientCore,
@@ -41,9 +42,10 @@ from hpke_http.middleware._client import (
     reject_options,
 )
 from hpke_http.middleware._discovery import start
-from hpke_http.middleware._exchange import CheckedStream, StreamContext
+from hpke_http.middleware._exchange import CheckedStream
 from hpke_http.middleware._socket import OUTER_OK, SocketCore
 from hpke_http.protocol import (
+    DEFAULT_LIMITS,
     Header,
     Limits,
     OpenSocket,
@@ -107,11 +109,8 @@ class HPKEResponse:
         url: URL,
         method: str,
     ) -> None:
-        fields = CIMultiDict[str]()
-        for name, value in headers:
-            fields.add(name, value)
         self.status = status
-        self.headers = CIMultiDictProxy(fields)
+        self.headers = CIMultiDictProxy(CIMultiDict[str](headers))
         self._body = body
         self.url = url
         self.method = method
@@ -138,7 +137,7 @@ class HPKEResponse:
 
     async def text(self, encoding: str | None = None, errors: str = "strict") -> str:
         """Decode the buffered body with an explicit or declared character set."""
-        selected = encoding or _charset(self.headers.get("content-type")) or "utf-8"
+        selected = encoding or _charset(self.headers.get("content-type", "")) or "utf-8"
         return self._body.decode(selected, errors)
 
     async def json(
@@ -186,20 +185,6 @@ class HPKEResponse:
 
     async def __aexit__(self, *_exc_info: object) -> None:
         self.release()
-
-
-class _RequestContextManager:
-    def __init__(self, coroutine: Any) -> None:
-        self._coroutine = coroutine
-
-    def __await__(self) -> Any:
-        return self._coroutine.__await__()
-
-    async def __aenter__(self) -> HPKEResponse:
-        return await self._coroutine
-
-    async def __aexit__(self, *_exc_info: object) -> None:
-        """Do nothing; the outer reply is already closed."""
 
 
 class HPKEEndpoint(EndpointCore):
@@ -305,7 +290,7 @@ class HPKEEndpoint(EndpointCore):
         await self.close()
 
 
-class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManager]):
+class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPKEResponse]]):
     """Protect aiohttp requests and WebSockets with one PSK through one endpoint.
 
     The ``HPKEEndpoint`` gives the server key and owns the outer session: set
@@ -353,7 +338,8 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
         """
         await self._close_calls()
 
-    def stream(
+    @asynccontextmanager
+    async def stream(
         self,
         method: str,
         url: str | URL,
@@ -362,27 +348,19 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
         headers: Mapping[str, str] | Iterable[tuple[str, str]] | None = None,
         data: object = None,
         json: object = None,
-        timeout: aiohttp.ClientTimeout | None = None,
-    ) -> StreamContext[HPKEStreamResponse]:
+        timeout: aiohttp.ClientTimeout | None = None,  # noqa: ASYNC109
+    ) -> AsyncGenerator[HPKEStreamResponse, None]:
         """Open a reply with ``async with`` after its head passes, or the whole of a finite reply.
 
         Without ``timeout=`` there is no total or read timeout. Read the body
         once: use ``iter_sse()`` if ``mode`` is ``"sse"``, or ``read()`` if it
         is ``"finite"``.
         """
-        return StreamContext(
-            partial(
-                self._open_stream,
-                method,
-                url,
-                params=params,
-                headers=headers,
-                data=data,
-                json=json,
-                timeout=timeout,
-                live=True,
-            )
+        opening = self._open_stream(
+            method, url, params=params, headers=headers, data=data, json=json, timeout=timeout, live=True
         )
+        async with aclosing(await opening) as reply:
+            yield reply
 
     def ws_connect(
         self,
@@ -392,7 +370,7 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
         params: Mapping[str, str | int | float] | None = None,
         headers: Mapping[str, str] | Iterable[tuple[str, str]] | None = None,
         open_timeout_s: float = DEFAULT_OPEN_TIMEOUT_S,
-    ) -> SocketContextManager:
+    ) -> AwaitableContext[HPKEWebSocket]:
         """Open a protected socket: ``async with client.ws_connect(url) as socket``.
 
         The scheme is ``wss`` or ``https``. ``protocols`` and ``headers``, such
@@ -408,7 +386,7 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
             ProtocolError: For a bad head or a bad answer.
             StateError: If the client or the endpoint is closed.
         """
-        return SocketContextManager(self._connect(url, tuple(protocols), params, headers, open_timeout_s))
+        return AwaitableContext(self._connect(url, tuple(protocols), params, headers, open_timeout_s))
 
     async def _connect(
         self,
@@ -418,8 +396,9 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
         headers: Mapping[str, str] | Iterable[tuple[str, str]] | None,
         open_timeout_s: float,
     ) -> HPKEWebSocket:
-        target = URL(url)
-        target = self._resolve(target.with_scheme("https") if target.scheme == "wss" else target)
+        target = URL(url).with_fragment(None)
+        if target.scheme == "wss":
+            target = target.with_scheme("https")
         if params is not None:
             target = target.update_query(params)
         self._check("GET", str(target))
@@ -477,7 +456,7 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
         data: object = None,
         json: object = None,
         timeout: aiohttp.ClientTimeout | None = None,
-    ) -> _RequestContextManager:
+    ) -> AwaitableContext[HPKEResponse]:
         """Create an awaitable context manager for one protected request.
 
         The target must resolve to absolute HTTPS without embedded credentials.
@@ -495,45 +474,10 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
                 response over its limit gives ``limit_exceeded``.
             StateError: If the client or the endpoint is closed, or the reply is SSE.
         """
-        return _RequestContextManager(
-            self._request(
-                method,
-                url,
-                params=params,
-                headers=headers,
-                data=data,
-                json=json,
-                timeout=timeout,
-            )
-        )
-
-    async def _request(
-        self,
-        method: str,
-        url: str | URL,
-        *,
-        params: Mapping[str, str | int | float] | None,
-        headers: Mapping[str, str] | Iterable[tuple[str, str]] | None,
-        data: object,
-        json: object,
-        timeout: aiohttp.ClientTimeout | None,  # noqa: ASYNC109
-    ) -> HPKEResponse:
-        stream = await self._open_stream(
+        opening = self._open_stream(
             method, url, params=params, headers=headers, data=data, json=json, timeout=timeout, live=False
         )
-        try:
-            if stream.mode == "sse":
-                raise StateError("use stream() for an SSE response")
-            body = await stream.read()
-            return HPKEResponse(
-                status=stream.status,
-                headers=stream.headers.items(),
-                body=body,
-                url=stream.url,
-                method=stream.method,
-            )
-        finally:
-            await stream.aclose()
+        return AwaitableContext(_read_finite(opening))
 
     async def _open_stream(
         self,
@@ -547,7 +491,7 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
         timeout: aiohttp.ClientTimeout | None,  # noqa: ASYNC109
         live: bool,
     ) -> HPKEStreamResponse:
-        target = self._resolve(url)
+        target = URL(url).with_fragment(None)
         if params is not None:
             target = target.update_query(params)
         source_backed = isinstance(data, (aiohttp.FormData, AsyncIterable))
@@ -606,17 +550,6 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
             self._streams,
         )
 
-    def _resolve(self, value: str | URL) -> URL:
-        candidate = URL(value)
-        if not candidate.is_absolute():
-            raise TransportError("invalid_target", "protected requests require an absolute HTTPS URL")
-        if candidate.scheme != "https" or candidate.user is not None or candidate.password is not None:
-            raise TransportError(
-                "invalid_target",
-                "protected requests require an HTTPS URL without embedded credentials",
-            )
-        return candidate.with_fragment(None)
-
 
 class HPKEStreamResponse(CheckedReply):
     """Checked head and one context-owned aiohttp body reader.
@@ -635,13 +568,23 @@ class HPKEStreamResponse(CheckedReply):
         registry: set[Closable],
     ) -> None:
         super().__init__(driver, registry)
-        fields = CIMultiDict[str]()
-        for name, value in headers:
-            fields.add(name, value)
         self.status = status
-        self.headers = CIMultiDictProxy(fields)
+        self.headers = CIMultiDictProxy(CIMultiDict[str](headers))
         self.url = url
         self.method = method
+
+
+async def _read_finite(opening: Coroutine[Any, Any, HPKEStreamResponse]) -> HPKEResponse:
+    async with aclosing(await opening) as stream:
+        if stream.mode == "sse":
+            raise StateError("use stream() for an SSE response")
+        return HPKEResponse(
+            status=stream.status,
+            headers=stream.headers.items(),
+            body=await stream.read(),
+            url=stream.url,
+            method=stream.method,
+        )
 
 
 async def _request_chunks(
@@ -697,17 +640,10 @@ def _encode_body(data: object, json: object) -> tuple[bytes, str | None]:
     return body, content_type
 
 
-def _charset(content_type: str | None) -> str | None:
-    if content_type is None:
-        return None
-    # TODO: text() gives the wrong charset for a quoted parameter such as note="a;charset=latin-1".
-    # This split on ";" ignores quoted strings, so it can read a charset from inside a quoted value.
-    # Parse the field with email.message, as HTTPX does. Source: https://www.rfc-editor.org/rfc/rfc9110#section-5.6.6
-    for parameter in content_type.split(";")[1:]:
-        name, separator, value = parameter.partition("=")
-        if separator and name.strip().lower() == "charset":
-            return value.strip().strip('"')
-    return None
+def _charset(content_type: str) -> str | None:
+    field = Message()
+    field["content-type"] = content_type
+    return field.get_content_charset()
 
 
 def _json_content_type_matches(actual: str, expected: str) -> bool:

@@ -130,7 +130,7 @@ class Limits:
     max_request_bytes: int = _native.DEFAULT_MAX_REQUEST_BYTES
 
 
-_DEFAULT_LIMITS = Limits()
+DEFAULT_LIMITS = Limits()
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,7 +331,7 @@ class Client:
         psk: bytes,
         psk_id: bytes,
         *,
-        limits: Limits = _DEFAULT_LIMITS,
+        limits: Limits = DEFAULT_LIMITS,
     ) -> None:
         # Without this check, PEM text raises an unclear AttributeError.
         if not isinstance(server_key, ServerKey):  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -481,7 +481,7 @@ class Server:
         private_key: str,
         public_key: str,
         *,
-        limits: Limits = _DEFAULT_LIMITS,
+        limits: Limits = DEFAULT_LIMITS,
         accepted_keys: Sequence[tuple[str, str]] = (),
     ) -> None:
         native_limits = _native_limits(limits)

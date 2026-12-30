@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, AsyncIterator, Coroutine, Mapping, Sequence
-from functools import partial
+from contextlib import aclosing, asynccontextmanager
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from typing import Any, Self, cast
 
@@ -11,7 +11,6 @@ import httpx
 
 from hpke_http.middleware._client import (
     DEFAULT_GET_TIMEOUT_S,
-    DEFAULT_LIMITS,
     POST_FIELDS,
     CheckedReply,
     ClientCore,
@@ -20,8 +19,8 @@ from hpke_http.middleware._client import (
     OuterReply,
     reject_options,
 )
-from hpke_http.middleware._exchange import CheckedStream, StreamContext
-from hpke_http.protocol import Limits, StateError
+from hpke_http.middleware._exchange import CheckedStream
+from hpke_http.protocol import DEFAULT_LIMITS, Limits, StateError
 from hpke_http.transport import TransportError
 
 # Options that add credentials, cookies, hooks, redirects, or request defaults to the outer requests.
@@ -174,14 +173,18 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
         await self._close_calls()
         await self._http.aclose()
 
-    def stream(self, method: str, url: str | httpx.URL, **request_options: Any) -> StreamContext[HPKEStreamResponse]:
+    @asynccontextmanager
+    async def stream(
+        self, method: str, url: str | httpx.URL, **request_options: Any
+    ) -> AsyncGenerator[HPKEStreamResponse, None]:
         """Open a reply with ``async with`` after its head passes, or the whole of a finite reply.
 
         Without ``timeout=`` there is no read timeout. Read the body
         once: use ``iter_sse()`` if ``mode`` is ``"sse"``, or ``read()`` if it
         is ``"finite"``.
         """
-        return StreamContext(partial(self._open_stream, method, url, request_options, live=True))
+        async with aclosing(await self._open_stream(method, url, request_options, live=True)) as reply:
+            yield reply
 
     async def request(
         self,
@@ -204,19 +207,15 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
                 response over its limit gives ``limit_exceeded``.
             StateError: If the client or the endpoint is closed, or the reply is SSE.
         """
-        stream = await self._open_stream(method, url, request_options, live=False)
-        try:
+        async with aclosing(await self._open_stream(method, url, request_options, live=False)) as stream:
             if stream.mode == "sse":
                 raise StateError("use stream() for an SSE response")
-            body = await stream.read()
             return httpx.Response(
                 status_code=stream.status_code,
                 headers=stream.headers,
-                content=body,
+                content=await stream.read(),
                 request=stream.request,
             )
-        finally:
-            await stream.aclose()
 
     async def _open_stream(
         self,
@@ -227,12 +226,11 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
         live: bool,
     ) -> HPKEStreamResponse:
         logical = self._http.build_request(method, url, **request_options)
-        target = _https_url(logical.url)
         head = self._head(
             logical.method,
-            str(target),
-            target.netloc.decode("ascii"),
-            target.raw_path.decode("ascii"),
+            str(logical.url),
+            logical.url.netloc.decode("ascii"),
+            logical.url.raw_path.decode("ascii"),
             logical.headers.multi_items(),
         )
         timeout = dict(logical.extensions.get("timeout", self._http.timeout.as_dict()))
@@ -313,15 +311,6 @@ async def _request_chunks(source: httpx.SyncByteStream | httpx.AsyncByteStream) 
     else:
         for chunk in source:
             yield chunk
-
-
-def _https_url(value: httpx.URL) -> httpx.URL:
-    if not value.is_absolute_url or value.scheme != "https" or value.userinfo:
-        raise TransportError(
-            "invalid_target",
-            "protected requests require an absolute HTTPS URL without embedded credentials",
-        )
-    return value.copy_with(fragment=None)
 
 
 __all__ = ["HPKEAsyncClient", "HPKEEndpoint", "HPKEStreamResponse"]

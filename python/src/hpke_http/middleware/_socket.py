@@ -232,8 +232,8 @@ class SocketCore:
 
     async def _close_outer(self, error: BaseException | None) -> None:
         # An OSError is a lost connection. Another error is a fault of this library.
-        failed = error is not None and not isinstance(error, OSError)
-        if failed:
+        fault = None if isinstance(error, OSError) else error
+        if fault is not None:
             self._outer_code = OUTER_FAILED
         # NOTE: TimeoutError is an OSError.
         if error is None and self._outer_code == OUTER_OK and not self._server:
@@ -245,8 +245,8 @@ class SocketCore:
         with suppress(OSError):
             async with asyncio.timeout(_native.SOCKET_CLOSE_SECS):
                 await self._outer.close(self._outer_code)
-        if failed and error is not None:
-            raise error
+        if fault is not None:
+            raise fault
 
     async def _read(self) -> None:
         loop, turn = asyncio.get_running_loop(), _Turn()
@@ -284,12 +284,14 @@ class SocketCore:
 
     async def _write(self) -> None:
         """Send until the Close is out."""
-        turn, ended = _Turn(), False
+        turn = _Turn()
         if self._first is not None:
             await self._outer.send(self._first)
-        while not ended:
-            ended = self._end is not None and (self._hurry or not self._waiting())
-            message = self._writer.end(*self._end) if ended and self._end else self._next()
+        while True:
+            if self._end is not None and (self._hurry or self._current() is None):
+                await self._outer.send(self._writer.end(*self._end))
+                return
+            message = self._next()
             if message is None:
                 await self._outgoing.ready.wait()
                 continue
@@ -297,11 +299,11 @@ class SocketCore:
             self._check_keys()
             await turn.used(len(message))
 
-    def _waiting(self) -> bool:
-        """Take the next message of the app, if none is open. Return whether there is one."""
+    def _current(self) -> tuple[str | bytes, int] | None:
+        """Return the message of the app that goes out now. If none is open, take the next one."""
         if self._open is None and (message := self._outgoing.pop()) is not None:
             self._open = message, 0
-        return self._open is not None
+        return self._open
 
     def _next(self) -> bytes | None:
         """Seal a pong, a ping, or the next frame of the app. A control frame can go between two frames."""
@@ -311,9 +313,9 @@ class SocketCore:
         if self._ping:
             self._ping = False
             return self._writer.ping(b"")
-        if not self._waiting() or self._open is None:
+        if (current := self._current()) is None:
             return None
-        message, at = self._open
+        message, at = current
         sealed, following = self._writer.send(message, at)
         self._open = None if following is None else (message, following)
         return sealed

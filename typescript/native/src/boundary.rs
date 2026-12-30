@@ -74,26 +74,22 @@ pub(crate) fn limits(
 ) -> Result<Limits, Fault> {
     let defaults = Limits::default();
     let size = |value: Option<u32>, default| value.map_or(default, |value| value as usize);
+    let max_request_bytes = max_request_bytes.map_or(Some(defaults.max_request_bytes), whole);
     let limits = Limits {
         max_body_len: size(max_body_len, defaults.max_body_len),
         max_header_bytes: size(max_header_bytes, defaults.max_header_bytes),
         max_header_count: size(max_header_count, defaults.max_header_count),
         max_target_len: size(max_target_len, defaults.max_target_len),
-        max_request_bytes: request_limit(max_request_bytes, defaults.max_request_bytes)?,
+        max_request_bytes: max_request_bytes.ok_or(Error::InvalidConfiguration)?,
     };
     Ok(limits.validate()?)
 }
 
-fn request_limit(value: Option<f64>, default: u64) -> Result<u64, Fault> {
-    match value {
-        None => Ok(default),
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        Some(value) if value >= 0.0 && value.fract() == 0.0 => Ok(value as u64),
-        Some(_) => Err(Fault::new(
-            "invalid_configuration",
-            "invalid request byte limit",
-        )),
-    }
+/// A number of JavaScript that is a whole number, and that JavaScript holds exactly.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn whole(value: f64) -> Option<u64> {
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    ((0.0..=MAX_SAFE_INTEGER).contains(&value) && value.fract() == 0.0).then_some(value as u64)
 }
 
 /// Read pairs of a private key and its public key from one flat list.
@@ -107,17 +103,12 @@ pub(crate) fn key_pairs(keys: &[String]) -> Result<Vec<(&str, &str)>, Fault> {
 }
 
 pub(crate) fn unix_seconds(value: f64) -> Result<u64, Fault> {
-    // The largest safe integer of JavaScript less 360, so that the replay deadline is also exact.
-    const MAX_SAFE_WITH_DEADLINE: f64 = 9_007_199_254_740_631.0;
-    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > MAX_SAFE_WITH_DEADLINE {
-        return Err(Fault::new(
+    whole(value).ok_or_else(|| {
+        Fault::new(
             "clock_unavailable",
             "Unix time must be a non-negative safe integer",
-        ));
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let seconds = value as u64;
-    Ok(seconds)
+        )
+    })
 }
 
 pub(crate) fn request_head(

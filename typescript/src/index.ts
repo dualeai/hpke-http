@@ -1231,12 +1231,9 @@ function nativeLimits(module: NativeModule, limits: Limits): Native.Limits {
   ));
 }
 
+/** The native module refuses a wrong clock with `clock_unavailable`. */
 function currentUnixSeconds(): number {
-  const seconds = Math.floor(Date.now() / 1000);
-  if (!Number.isSafeInteger(seconds) || seconds < 0) {
-    throw new HpkeError("clock_unavailable", "system clock cannot provide a Unix timestamp");
-  }
-  return seconds;
+  return Math.floor(Date.now() / 1000);
 }
 
 /** @internal */

@@ -20,6 +20,8 @@ const FIXED_LEN: usize = 5;
 /// The KEM ID, then the KDF and AEAD IDs.
 const SUITE_PARTS: (&[u8], &[u8]) = SUITE.split_at(2);
 const KEM_ID: &[u8] = SUITE_PARTS.0;
+/// Size in bytes of the suite list of a key configuration, which has one suite.
+const SUITES_LEN: &[u8; 2] = &[0, 4];
 /// Key ID, KEM ID, public key, size of the suite list, and one suite (RFC 9458, section 3.1).
 const KEY_CONFIG_LEN: usize = 1 + 2 + PUBLIC_KEY_LEN + 2 + 4;
 /// `expires_at` and `use_for_s`.
@@ -117,15 +119,7 @@ pub fn public_key_from_private(private_key: &str, key_id: u8) -> Result<String, 
 
 /// The key configuration as PEM text.
 fn public_file(key_id: u8, public_key: &[u8]) -> String {
-    let size = u16::try_from(SUITE_PARTS.1.len()).unwrap_or_default();
-    let config = [
-        &[key_id],
-        KEM_ID,
-        public_key,
-        &size.to_be_bytes(),
-        SUITE_PARTS.1,
-    ]
-    .concat();
+    let config = [&[key_id], KEM_ID, public_key, SUITES_LEN, SUITE_PARTS.1].concat();
     pem::encode(KeyFileKind::ServerPublic, &config).to_string()
 }
 
@@ -139,7 +133,7 @@ impl<'a> KeyConfig<'a> {
     fn parse(config: &'a [u8; KEY_CONFIG_LEN]) -> Result<Self, Error> {
         let (ids, rest) = config.split_at(3);
         let (key, suites) = rest.split_at(PUBLIC_KEY_LEN);
-        if &ids[1..] != KEM_ID || suites[..2] != [0, 4] || &suites[2..] != SUITE_PARTS.1 {
+        if &ids[1..] != KEM_ID || suites[..2] != *SUITES_LEN || &suites[2..] != SUITE_PARTS.1 {
             return Err(Error::UnsupportedKeyRecord);
         }
         Ok(Self {
@@ -200,7 +194,7 @@ pub(crate) fn signed_fields(
     expires_at: u64,
     use_for_s: u32,
 ) -> Result<Vec<u8>, Error> {
-    let config = server_public_bytes(public_key)?;
+    let (_, config) = read_public(public_key)?;
     Ok([
         &MAGIC[..],
         &[VERSION],
@@ -361,13 +355,10 @@ impl ServerKey {
     /// Returns [`Error::InvalidConfiguration`] if the text is not one valid
     /// server public key.
     pub fn pinned(public_key: &str) -> Result<Self, Error> {
-        let block = pem::decode_one(public_key)
-            .filter(|block| block.label == KeyFileKind::ServerPublic)
-            .ok_or(Error::InvalidConfiguration)?;
-        Self::from_config(&KeyConfig::from_file(&block.bytes)?)
+        read_public(public_key).map(|(key, _)| key)
     }
 
-    fn from_config(config: &KeyConfig<'_>) -> Result<Self, Error> {
+    pub(crate) fn from_config(config: &KeyConfig<'_>) -> Result<Self, Error> {
         let key =
             hpke::PublicKey::from_bytes(config.key).map_err(|_| Error::InvalidConfiguration)?;
         Ok(Self {
@@ -456,13 +447,13 @@ pub(crate) fn load_private(text: &str) -> Result<(hpke::PrivateKey<Active>, Vec<
     hpke::key_pair(seed).map_err(|_| Error::InvalidConfiguration)
 }
 
-/// Read a server public key file. Gives the key configuration.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn server_public_bytes(text: &str) -> Result<Vec<u8>, Error> {
-    ServerKey::pinned(text)?;
-    pem::decode_one(text)
-        .map(|block| block.bytes.to_vec())
-        .ok_or(Error::InvalidConfiguration)
+/// Read a server public key file. Gives its key configuration too.
+fn read_public(text: &str) -> Result<(ServerKey, Zeroizing<Vec<u8>>), Error> {
+    let block = pem::decode_one(text)
+        .filter(|block| block.label == KeyFileKind::ServerPublic)
+        .ok_or(Error::InvalidConfiguration)?;
+    let key = ServerKey::from_config(&KeyConfig::from_file(&block.bytes)?)?;
+    Ok((key, block.bytes))
 }
 
 #[cfg(test)]

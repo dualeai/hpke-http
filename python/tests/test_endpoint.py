@@ -270,6 +270,40 @@ async def test_the_limits_of_a_client_reach_the_engine(library: str) -> None:
         await _close(small)
 
 
+@pytest.mark.asyncio
+@each_library
+async def test_a_reply_has_one_reader_of_its_own_kind(library: str) -> None:
+    async with _service() as service, _connected(library, service, **PINNED) as (_, client):
+
+        async def events(request: web.Request) -> web.Response:
+            right = (await service.open(request)).right
+            writer, start = right.begin(200, (Header("content-type", "text/event-stream"),))
+            body = start + writer.seal_event(b"data: 1\n\n") + writer.finish()
+            return web.Response(headers={"content-type": RESPONSE_MEDIA_TYPE}, body=body)
+
+        async with client.stream("GET", service.origin + "/items") as finite:
+            assert finite.mode == "finite"
+            with pytest.raises(StateError):
+                await anext(finite.iter_sse())
+            assert await finite.read() == b"ok"
+            with pytest.raises(StateError):
+                await finite.read()
+        service.on_post = events
+        with pytest.raises(StateError, match=r"stream\(\)"):
+            await _get(client, service.origin + "/items")
+        async with client.stream("GET", service.origin + "/items") as live:
+            assert live.mode == "sse"
+            with pytest.raises(StateError):
+                await live.read()
+            assert [event async for event in live.iter_sse()] == [b"data: 1\n\n"]
+            with pytest.raises(StateError):
+                await anext(live.iter_sse())
+        async with client.stream("GET", service.origin + "/items") as left:
+            pass
+        with pytest.raises(StateError):
+            await anext(left.iter_sse())
+
+
 # The key GET
 
 
@@ -841,17 +875,17 @@ async def test_a_live_reply_ends_with_its_client_or_its_endpoint(library: str) -
         other = _new_client(library, endpoint)
         with pytest.raises(StateError, match="use stream"):
             await _get(client, service.origin + "/items")
-        first = await client.stream("GET", service.origin + "/items").__aenter__()
-        second = await other.stream("GET", service.origin + "/items").__aenter__()
-        first_events, second_events = first.iter_sse(), second.iter_sse()
-        assert await anext(first_events) == await anext(second_events) == b"data: 1\n\n"
-        await _close(client)
-        with pytest.raises(StateError, match="closed"):
-            await asyncio.wait_for(anext(first_events), 3)
-        await _close(endpoint)
-        with pytest.raises(TransportError) as captured:
-            await asyncio.wait_for(anext(second_events), 3)
-        assert captured.value.code == "network_error"
+        url = service.origin + "/items"
+        async with client.stream("GET", url) as first, other.stream("GET", url) as second:
+            first_events, second_events = first.iter_sse(), second.iter_sse()
+            assert await anext(first_events) == await anext(second_events) == b"data: 1\n\n"
+            await _close(client)
+            with pytest.raises(StateError, match="closed"):
+                await asyncio.wait_for(anext(first_events), 3)
+            await _close(endpoint)
+            with pytest.raises(TransportError) as captured:
+                await asyncio.wait_for(anext(second_events), 3)
+            assert captured.value.code == "network_error"
         await _close(other)
 
 

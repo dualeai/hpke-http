@@ -431,7 +431,7 @@ impl ResponseReader {
             message::drop_coded_fields(&mut head.headers);
         }
         let limit = (!sse).then_some(self.limits.max_body_len as u64);
-        let content = Content::new(chunk, rest, zstd, length, limit);
+        let content = Content::new(chunk, rest, zstd, length, limit)?;
         let body = Box::new(MessageReader::new(opener, content));
         let part = sse.then(|| ResponsePart::Head(head.clone()));
         let clear = (!sse).then(Vec::new);
