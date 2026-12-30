@@ -32,12 +32,14 @@
 //!
 //! Choose the API for your body source:
 //!
-//! - `Client::protect` and `Server::preparse` work with complete messages in memory.
-//! - `Client::begin_stream` and `Server::preparse_stream` process uploads in parts.
+//! - `Client::protect` seals a complete request in memory; `Client::begin_stream`
+//!   seals an upload in parts.
+//! - The server has one path for both: `Server::stream_start_length` and
+//!   `preparse_stream`, then `authenticate_stream` and `admit`. Then feed the rest to
+//!   the reader, or call `StreamRequestOpener::read_to_end` for a body in memory.
 //!
-//! The stream path checks replay after START; the complete path checks all
-//! records before replay. Both keep clear request data from the app until the
-//! host admits replay. The host reports actual HTTP body EOF to `ResponseOpener`
+//! The server checks replay after START and keeps clear request data from the app
+//! until the host admits replay. The host reports actual HTTP body EOF to `ResponseOpener`
 //! after END. For server-sent events (SSE), the opener returns each checked block
 //! as it arrives. For a finite reply (any other response), it returns the complete
 //! reply only after EOF.
@@ -54,7 +56,7 @@
 //!
 //! ```
 //! use hpke_http::{
-//!     Client, Limits, Method, Request, Response, Server, ServerKey, generate_key_pair,
+//!     Client, Error, Limits, Method, Request, Response, Server, ServerKey, generate_key_pair,
 //! };
 //!
 //! fn main() -> Result<(), hpke_http::Error> {
@@ -72,12 +74,16 @@
 //!         body: b"hello".to_vec(),
 //!     };
 //!     let (request_bytes, response_right) = client.protect(&request)?.into_parts();
-//!     let parsed = server.preparse(&request_bytes)?;
-//!     let authenticated = server.authenticate(parsed.token, psk)?;
+//!     // The server reads START, finds the PSK by its ID, and reserves the replay ID.
+//!     let start = server.stream_start_length(&request_bytes)?.ok_or(Error::MalformedEnvelope)?;
+//!     let (start, rest) = request_bytes.split_at_checked(start).ok_or(Error::MalformedEnvelope)?;
+//!     let parsed = server.preparse_stream(start)?;
+//!     let authenticated = server.authenticate_stream(parsed.token, psk)?;
 //!     let opened = authenticated.token.admit(authenticated.replay.decision(true))?;
-//!     assert_eq!(opened.request, request);
+//!     let (body, response) = opened.reader.read_to_end(rest)?;
+//!     assert_eq!((opened.head.path, body), (request.path, request.body));
 //!     let reply = Response { status: 200, headers: Vec::new(), body: b"ok".to_vec() };
-//!     let reply_bytes = opened.response.protect_finite(&reply)?;
+//!     let reply_bytes = response.protect_finite(&reply)?;
 //!     assert_eq!(response_right.open_finite(&reply_bytes)?, reply);
 //!     Ok(())
 //! }
@@ -185,11 +191,10 @@ pub mod signing;
 mod sse;
 
 pub use engine::{
-    AuthenticatedRequest, AuthenticatedStreamRequest, Client, CredentialRequest, OpenedRequest,
-    OpenedStreamRequest, PreparsedRequest, PreparsedStreamRequest, ProtectedRequest,
-    ReplayDecision, ReplayRequest, ReplayToken, ResponseCapability, ResponseToken, STREAM_DATA_LEN,
-    Server, StartToken, StreamReplayToken, StreamRequestOpener, StreamRequestRecord,
-    StreamRequestSealer, StreamStartToken,
+    AuthenticatedStreamRequest, Client, CredentialRequest, OpenedStreamRequest,
+    PreparsedStreamRequest, ProtectedRequest, ReplayDecision, ReplayRequest, ResponseCapability,
+    ResponseToken, STREAM_DATA_LEN, Server, StreamReplayToken, StreamRequestOpener,
+    StreamRequestRecord, StreamRequestSealer, StreamStartToken, check_client,
 };
 pub use error::Error;
 pub use keys::{
@@ -200,37 +205,22 @@ pub use limits::{
     HARD_MAX_BODY_LEN, HARD_MAX_HEADER_BYTES, HARD_MAX_HEADER_COUNT, HARD_MAX_ID_LEN,
     HARD_MAX_REQUEST_BYTES, HARD_MAX_TARGET_LEN, Limits,
 };
-pub use message::{HeaderField, Request, RequestHead, Response};
+pub use message::{CONNECTION_FIELDS, HeaderField, Request, RequestHead, Response};
 pub use method::Method;
 pub use response::{ResponseHead, ResponseMode, ResponseOpener, ResponseRecord, ResponseSealer};
 pub use sse::SseSplitter;
 
 /// Language-neutral protocol identifier.
 pub const PROTOCOL_ID: &str = "hpke-http/4";
-/// Boundary ABI version used by the first-party bindings.
-pub const BINDING_ABI_VERSION: u32 = 9;
+/// Version of this crate. Each binding refuses an engine of another version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// `Content-Type` of the outer POST.
+pub const REQUEST_MEDIA_TYPE: &str = "message/hpke-http-request";
+/// `Content-Type` of the outer reply.
+pub const RESPONSE_MEDIA_TYPE: &str = "message/hpke-http-response";
+/// `Content-Type` of a key record.
+pub const KEY_RECORD_MEDIA_TYPE: &str = "application/octet-stream";
 /// Life of a request in seconds (five minutes). The server adds [`CLOCK_SKEW_SECS`] to it.
 pub const REQUEST_LIFETIME_SECS: u64 = 300;
 /// Maximum accepted client/server clock difference (30 seconds).
 pub const CLOCK_SKEW_SECS: u64 = 30;
-
-/// Immutable engine identity returned before a binding accepts secrets.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BuildInfo {
-    /// Rust crate version.
-    pub version: &'static str,
-    /// Language-neutral protocol identifier.
-    pub protocol: &'static str,
-    /// Boundary ABI version.
-    pub binding_abi: u32,
-}
-
-/// Return the engine identity used for binding skew checks.
-#[must_use]
-pub const fn build_info() -> BuildInfo {
-    BuildInfo {
-        version: env!("CARGO_PKG_VERSION"),
-        protocol: PROTOCOL_ID,
-        binding_abi: BINDING_ABI_VERSION,
-    }
-}

@@ -11,6 +11,7 @@ import {
   publicKeyFromPrivate,
 } from "../dist/browser.js";
 import { signedKey } from "./keys.mjs";
+import { openWhole, preparseWhole, readWhole } from "./whole-request.mjs";
 
 const KEY_ID = new TextEncoder().encode("primary-2026-09");
 const PSK = new TextEncoder().encode("a 32-byte minimum test credential!");
@@ -36,10 +37,7 @@ test("browser ESM glue accepts explicit WASM bytes under Node", async () => {
     authority: "api.example.test",
     path: "/health",
   });
-  const opened = server
-    .preparse(protectedRequest.envelope)
-    .authenticate(PSK)
-    .admit({ accepted: true });
+  const opened = openWhole(server, protectedRequest.envelope, PSK);
   assert.equal(opened.request.path, "/health");
 
   const protectedResponse = opened.protectResponse({ status: 204 });
@@ -65,9 +63,20 @@ test("browser WASM opens the fixed request and checks the fixed signed key", asy
   record[record.length - 1] ^= 1;
   assert.throws(() => ServerKey.fromRecord(record, [keys.root_public_key_pem]), { code: "untrusted_key" });
   const server = new Server(keys.server_private_key_pem, keys.key_record_pem);
-  const authenticated = server.preparse(hex(corpus.request_envelope)).authenticate(hex(corpus.psk));
+  const { preparsed, rest } = preparseWhole(server, hex(corpus.request_envelope));
+  const authenticated = preparsed.authenticate(hex(corpus.psk));
   assert.deepEqual(authenticated.replayId, hex(corpus.intermediates.replay_id));
-  assert.deepEqual(authenticated.admit({ accepted: true }).request.body, hex(corpus.request.body));
+  assert.deepEqual(readWhole(authenticated.admit({ accepted: true }), rest).request.body, hex(corpus.request.body));
+  // The same request in parts.
+  const parts = preparseWhole(server, hex(corpus.request_envelope)).preparsed.authenticate(hex(corpus.psk)).admit({ accepted: true });
+  const body = [];
+  for (let left = rest; left.length > 0;) {
+    const { consumed, record } = parts.feed(left);
+    if (record?.kind === "data") { body.push(...record.block); }
+    left = left.subarray(consumed);
+  }
+  assert.deepEqual(Uint8Array.from(body), hex(corpus.request.body));
+  parts.finishEof().close();
   server.close();
 });
 
@@ -79,7 +88,7 @@ test("browser WASM reads and writes zstd DATA", async (context) => {
   // A frozen request from another zstd writer: the WASM build must decode it.
   const now = context.mock.method(Date, "now", () => compressed.issued_at_unix_s * 1000);
   const fixed = new Server(keys.server_private_key_pem, keys.key_record_pem);
-  const opened = fixed.preparse(hex(compressed.envelope)).authenticate(hex(corpus.psk)).admit({ accepted: true });
+  const opened = openWhole(fixed, hex(compressed.envelope), hex(corpus.psk));
   assert.deepEqual(
     opened.request.body,
     new Uint8Array(compressed.clear_body_size).fill(compressed.clear_body_byte),
@@ -94,7 +103,7 @@ test("browser WASM reads and writes zstd DATA", async (context) => {
   const body = new Uint8Array(16 * 1024).fill(0x41);
   const protectedRequest = client.protect({ method: "POST", authority: "api.example.test", path: "/upload", body });
   assert.ok(protectedRequest.envelope.byteLength < body.byteLength);
-  const admitted = server.preparse(protectedRequest.envelope).authenticate(PSK).admit({ accepted: true });
+  const admitted = openWhole(server, protectedRequest.envelope, PSK);
   assert.deepEqual(admitted.request.body, body);
   client.close();
   server.close();
@@ -127,11 +136,8 @@ test("browser WASM clears its copies of private keys and PSKs", async () => {
   newClient().free();
   assert.equal(inMemory(end), false);
   const client = newClient();
-  const envelope = client.protect("GET", "api.example.test", "/", "[]", new Uint8Array(), now).take_envelope();
   const start = client.begin_stream("GET", "api.example.test", "/", "[]", now).take_start();
   client.free();
-  server.preparse(envelope).authenticate(server, psk, now).free();
-  assert.equal(inMemory(end), false);
   server.preparse_stream(start).authenticate(server, psk, now).free();
   assert.equal(inMemory(end), false);
 

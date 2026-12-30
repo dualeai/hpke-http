@@ -1,12 +1,8 @@
 """Bounded HPKE-protected HTTP transactions backed by the Rust engine."""
 
 from hpke_http.protocol import (
-    BINDING_ABI_VERSION,
-    HARD_MAX_REQUEST_BYTES,
     PACKAGE_VERSION,
-    PROTOCOL_ID,
     STREAM_DATA_LEN,
-    AuthenticatedRequest,
     AuthenticatedStreamRequest,
     CheckedRecord,
     Client,
@@ -14,9 +10,7 @@ from hpke_http.protocol import (
     KeyPair,
     Limits,
     Method,
-    OpenedRequest,
     OpenedStreamRequest,
-    PreparsedRequest,
     PreparsedStreamRequest,
     ProtectedRequest,
     ProtocolError,
@@ -39,14 +33,10 @@ from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE, Transpo
 __version__ = PACKAGE_VERSION
 
 __all__ = [
-    "BINDING_ABI_VERSION",
-    "HARD_MAX_REQUEST_BYTES",
     "PACKAGE_VERSION",
-    "PROTOCOL_ID",
     "REQUEST_MEDIA_TYPE",
     "RESPONSE_MEDIA_TYPE",
     "STREAM_DATA_LEN",
-    "AuthenticatedRequest",
     "AuthenticatedStreamRequest",
     "CheckedRecord",
     "Client",
@@ -54,9 +44,7 @@ __all__ = [
     "KeyPair",
     "Limits",
     "Method",
-    "OpenedRequest",
     "OpenedStreamRequest",
-    "PreparsedRequest",
     "PreparsedStreamRequest",
     "ProtectedRequest",
     "ProtocolError",

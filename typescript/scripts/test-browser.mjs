@@ -155,6 +155,7 @@ async function serve(request, response) {
   }
   const allowed =
     pathname === "/test/browser-smoke.html" ||
+    pathname === "/test/whole-request.mjs" ||
     pathname.startsWith("/dist/") ||
     pathname.startsWith("/_wasm/browser/");
   const path = pathname === "/vectors/key-discovery-v3.json"
@@ -177,6 +178,7 @@ async function serve(request, response) {
   const contentType = new Map([
     [".html", "text/html; charset=utf-8"],
     [".js", "text/javascript; charset=utf-8"],
+    [".mjs", "text/javascript; charset=utf-8"],
     [".json", "application/json"],
     [".wasm", "application/wasm"],
   ]).get(extname(path));

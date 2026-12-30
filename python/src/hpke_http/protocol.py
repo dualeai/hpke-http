@@ -23,33 +23,10 @@ from typing import Literal, Self, TypeVar, cast
 
 from hpke_http import _native
 
-PROTOCOL_ID = "hpke-http/4"
-# Version of the private interface to the Rust extension.
-BINDING_ABI_VERSION = 9
+STREAM_DATA_LEN = _native.STREAM_DATA_LEN  # Largest clear part of one request DATA record, in bytes.
 PACKAGE_VERSION = version("hpke_http")
-
-_MIN_STATUS = 200
-_MAX_STATUS = 599
-_DEFAULT_MAX_BODY_LEN = 8 * 1024 * 1024
-# Largest clear part of one request DATA record, in bytes.
-STREAM_DATA_LEN = 64 * 1024
-# Largest value of Limits.max_request_bytes.
-HARD_MAX_REQUEST_BYTES = 4 * 1024 * 1024 * 1024
-
-
-def validate_build_info(engine_version: str, engine_protocol: str, engine_abi: int) -> None:
-    """Reject a private extension that does not match this Python package."""
-    if engine_version == PACKAGE_VERSION and engine_protocol == PROTOCOL_ID and engine_abi == BINDING_ABI_VERSION:
-        return
-    msg = (
-        "hpke-http native module mismatch: "
-        f"expected version={PACKAGE_VERSION!r}, protocol={PROTOCOL_ID!r}, abi={BINDING_ABI_VERSION}; "
-        f"got version={engine_version!r}, protocol={engine_protocol!r}, abi={engine_abi}"
-    )
-    raise ImportError(msg)
-
-
-validate_build_info(*_native.native_build_info())
+if _native.VERSION != PACKAGE_VERSION:
+    raise ImportError(f"hpke-http {PACKAGE_VERSION} has an engine of version {_native.VERSION}")
 
 
 class Method(StrEnum):
@@ -122,24 +99,20 @@ class Response:
 
 @dataclass(frozen=True, slots=True)
 class Limits:
-    """Limits passed to the native engine.
+    """Limits of one client or server, in bytes. The defaults come from the engine.
 
-    ``None`` selects the native default. ``max_request_bytes`` defaults to
-    1 GiB with a 4 GiB hard maximum. ``max_body_len`` is for a finite reply, one
-    SSE block, and a request body that is not a stream; it defaults to 8 MiB
-    with a 64 MiB hard maximum. ``max_header_bytes`` defaults to 16 KiB with a
-    64 KiB hard maximum. ``max_header_count`` defaults to 64 with a hard maximum
-    of 256. ``max_target_len`` is for the authority and the path together; it
-    defaults to 8 KiB, which is also its hard maximum. All sizes count bytes.
-    Every value can be zero except ``max_request_bytes``, which must be at
-    least one.
+    ``max_body_len`` is for a finite reply, one SSE block, and a request body
+    that the library holds whole: ``Client.protect`` and ``read_to_end``.
+    ``max_target_len`` is for the authority and the path together. A client or
+    a server refuses a value above the hard maximum of the engine: see the
+    limit table in PROTOCOL.md.
     """
 
-    max_body_len: int | None = None
-    max_header_bytes: int | None = None
-    max_header_count: int | None = None
-    max_target_len: int | None = None
-    max_request_bytes: int | None = None
+    max_body_len: int = _native.DEFAULT_MAX_BODY_LEN
+    max_header_bytes: int = _native.DEFAULT_MAX_HEADER_BYTES
+    max_header_count: int = _native.DEFAULT_MAX_HEADER_COUNT
+    max_target_len: int = _native.DEFAULT_MAX_TARGET_LEN
+    max_request_bytes: int = _native.DEFAULT_MAX_REQUEST_BYTES
 
 
 _DEFAULT_LIMITS = Limits()
@@ -177,38 +150,30 @@ class ProtocolError(Exception):
         self.code = code
 
 
-def _bounded_integer(value: object, name: str, minimum: int, maximum: int) -> int:
-    if not isinstance(value, int) or isinstance(value, bool) or not minimum <= value <= maximum:
+def _whole(value: object, name: str, bits: int) -> int:
+    """Refuse what PyO3 changes or answers with another error. The engine checks the range."""
+    if type(value) is not int or not 0 <= value < 1 << bits:
         raise ProtocolError("invalid_configuration", f"{name} is outside the supported range")
     return value
 
 
-def _limit(value: int | None, name: str, minimum: int, maximum: int) -> int | None:
-    return None if value is None else _bounded_integer(value, name, minimum, maximum)
-
-
-def _native_limits(limits: Limits) -> tuple[int | None, int | None, int | None, int | None, int | None]:
-    """Check each limit and return them in the order of the Rust extension."""
+def _native_limits(limits: Limits) -> tuple[int, int, int, int, int]:
+    """Return the limits in the order of the Rust extension."""
     return (
-        _limit(limits.max_body_len, "max_body_len", 0, 64 * 1024 * 1024),
-        _limit(limits.max_header_bytes, "max_header_bytes", 0, 64 * 1024),
-        _limit(limits.max_header_count, "max_header_count", 0, 256),
-        _limit(limits.max_target_len, "max_target_len", 0, 8 * 1024),
-        _limit(limits.max_request_bytes, "max_request_bytes", 1, HARD_MAX_REQUEST_BYTES),
+        _whole(limits.max_body_len, "max_body_len", 63),
+        _whole(limits.max_header_bytes, "max_header_bytes", 63),
+        _whole(limits.max_header_count, "max_header_count", 63),
+        _whole(limits.max_target_len, "max_target_len", 63),
+        _whole(limits.max_request_bytes, "max_request_bytes", 63),
     )
-
-
-def max_body_len(limits: Limits) -> int:
-    """Return the body limit in bytes, with the default of the Rust engine."""
-    return limits.max_body_len if limits.max_body_len is not None else _DEFAULT_MAX_BODY_LEN
 
 
 class StateError(ProtocolError):
     """An object is closed or already used, another call uses it now, or the call is not valid now.
 
     The code is ``state_consumed``. The HTTP adapters also raise it for an SSE
-    reply outside ``stream()``, for a second body reader, and for a key source
-    on another event loop.
+    reply outside ``stream()``, for a second body reader, for a closed client or
+    endpoint, and for an endpoint on another event loop.
     """
 
     def __init__(self, message: str = "state already consumed or closed") -> None:
@@ -348,7 +313,7 @@ class Client:
             _as_bytes(psk_id),
             native_limits,
         )
-        self._maximum_body = max_body_len(limits)
+        self._maximum_body = limits.max_body_len
 
     def protect(self, request: Request) -> ProtectedRequest:
         """Protect one request and return its one-shot response transaction.
@@ -541,21 +506,13 @@ class Server:
             list(accepted_keys),
             native_limits,
         )
-        self._maximum_body = max_body_len(limits)
+        self._maximum_body = limits.max_body_len
 
     def _open(self) -> _native.Server:
         inner = self._inner  # read once: another thread can close the server
         if inner is None:
             raise StateError("server is closed")
         return inner
-
-    def preparse(self, envelope: bytes) -> PreparsedRequest:
-        """Read bounded public fields from a supplied complete envelope.
-
-        An HTTP host checks real outer EOF first; this method checks only
-        supplied bytes.
-        """
-        return PreparsedRequest(_call(self._open().preparse, _as_bytes(envelope)), self, self._maximum_body)
 
     def stream_start_length(self, data: bytes) -> int | None:
         """Return the length of the prefix and START, or ``None`` until ``data`` holds the START frame size."""
@@ -592,57 +549,6 @@ class Server:
 
     def __exit__(self, *_exc_info: object) -> None:
         self.close()
-
-
-class PreparsedRequest:
-    """One-shot continuation waiting for host credential resolution.
-
-    Only the public PSK ID is available before authentication. Close the stage
-    if credential lookup cannot complete.
-    """
-
-    __slots__ = ("_inner", "_maximum_body", "_server")
-
-    def __init__(self, inner: _native.PreparsedRequest, server: Server, maximum_body: int) -> None:
-        self._inner = inner
-        self._server: Server | None = server
-        self._maximum_body = maximum_body
-
-    @property
-    def psk_id(self) -> bytes:
-        """Return an untrusted public PSK ID for lookup before START authentication."""
-        return self._inner.psk_id
-
-    @property
-    def consumed(self) -> bool:
-        """Whether this continuation is no longer usable."""
-        server = self._server  # read once: close() can clear it
-        return self._inner.consumed or server is None or server.closed
-
-    def authenticate(self, psk: bytes) -> AuthenticatedRequest:
-        """Consume this stage and authenticate the complete bounded request.
-
-        A ``TypeError`` for ``psk`` does not consume the stage.
-
-        Raises:
-            ProtocolError: ``invalid_credential`` for a PSK that is too short
-                or equals its ID, ``authentication_failed`` for a wrong PSK or
-                changed bytes, and ``invalid_request_time`` or
-                ``clock_unavailable`` for the time check. A bad or too large
-                body gives ``malformed_envelope`` or ``limit_exceeded``.
-        """
-        psk = _as_bytes(psk)
-        owner = self._server  # read once: close() can clear it
-        if owner is None:
-            raise StateError("continuation already consumed")
-        server = owner._open()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-        self._server = None
-        return AuthenticatedRequest(_call(self._inner.authenticate, server, psk), self._maximum_body)
-
-    def close(self) -> None:
-        """Discard this continuation now."""
-        self._server = None
-        self._inner.discard()
 
 
 class PreparsedStreamRequest:
@@ -752,6 +658,9 @@ class OpenedStreamRequest:
         ``("end", b"")``. An error closes the reader, but a ``TypeError`` for
         ``data`` does not. A second call at the same time raises ``StateError``
         and closes the reader, so the first call can also fail.
+
+        The replay ID is already used at this point. The error codes are
+        ``authentication_failed``, ``malformed_envelope``, and ``limit_exceeded``.
         """
         data = _as_bytes(data)
         inner = self._inner
@@ -763,10 +672,31 @@ class OpenedStreamRequest:
             self.close()
             raise
 
+    def read_to_end(self, data: bytes, offset: int = 0) -> tuple[bytes, StreamResponseRight]:
+        """Read a body that you hold whole, and check END. This uses the object.
+
+        ``data[offset:]`` is each byte after START, up to real outer EOF. Returns
+        the clear body and the response right. The body must fit
+        ``max_body_len``, because it stays in memory. The error codes are those
+        of ``feed`` and ``finish_eof``, and ``invalid_configuration`` after a
+        call of ``feed``: use one of the two.
+        """
+        data = _as_bytes(data)
+        inner = self._inner
+        if inner is None:
+            raise StateError()
+        try:
+            body, right = _call(inner.read_to_end, data, offset)
+        finally:
+            # As in finish_eof: a close here would stop a call of another thread.
+            self._inner = None
+        return body, StreamResponseRight(right, self._maximum_body)
+
     def finish_eof(self) -> StreamResponseRight:
         """Call after real outer EOF; check END and return the response right.
 
         The caller checks transport EOF; this method checks only record state.
+        Without END, the error code is ``malformed_envelope``.
         """
         inner = self._inner
         if inner is None:
@@ -786,56 +716,18 @@ class OpenedStreamRequest:
             self._inner = None
 
 
-class AuthenticatedRequest:
-    """Authenticated request paused for atomic replay admission.
+class StreamResponseRight:
+    """The right of one checked request to send one protected response.
 
-    Plaintext remains inside the native engine. The host must atomically reserve
-    ``replay_id`` if absent, keep it until ``retain_until_exclusive``, and pass
-    an uncertain store result as ``accepted=False``.
+    :meth:`OpenedStreamRequest.finish_eof` and
+    :meth:`OpenedStreamRequest.read_to_end` give it after DATA, END, and outer
+    EOF pass. The caller checks its target policy and stores checked DATA before
+    app dispatch. This right does not hold the request body.
     """
 
     __slots__ = ("_inner", "_maximum_body")
 
-    def __init__(self, inner: _native.AuthenticatedRequest, maximum_body: int) -> None:
-        self._inner = inner
-        self._maximum_body = maximum_body
-
-    @property
-    def replay_id(self) -> bytes:
-        """Return the stable 32-byte admission key for this request attempt."""
-        return self._inner.replay_id
-
-    @property
-    def retain_until_exclusive(self) -> int:
-        """Return the Unix second at which the replay reservation may expire."""
-        return self._inner.retain_until_exclusive
-
-    @property
-    def consumed(self) -> bool:
-        """Whether this continuation is no longer usable."""
-        return self._inner.consumed
-
-    def admit(self, *, accepted: bool) -> OpenedRequest:
-        """Consume the stage, apply one replay decision, and release plaintext.
-
-        Raises:
-            ProtocolError: ``replay_rejected`` for ``accepted=False``, or
-                ``invalid_request_time`` from ``retain_until_exclusive``.
-        """
-        native = _call(self._inner.admit, accepted)
-        return OpenedRequest(native, self._maximum_body)
-
-    def close(self) -> None:
-        """Discard this continuation now."""
-        self._inner.discard()
-
-
-class _ResponseRight:
-    """One checked request's right to send one protected response."""
-
-    __slots__ = ("_inner", "_maximum_body")
-
-    def __init__(self, inner: _native.OpenedRequest, maximum_body: int) -> None:
+    def __init__(self, inner: _native.ResponseRight, maximum_body: int) -> None:
         self._inner = inner
         self._maximum_body = maximum_body
 
@@ -851,7 +743,7 @@ class _ResponseRight:
         :meth:`into_sealer`. A native write consumes the right even if it fails.
         Close the right after any error; do not send a partial protected reply.
         """
-        status = _bounded_integer(response.status, "response status", _MIN_STATUS, _MAX_STATUS)
+        status = _whole(response.status, "response status", 16)
         if memoryview(response.body).nbytes > self._maximum_body:
             self.close()
             raise ProtocolError("limit_exceeded", "limit exceeded")
@@ -871,43 +763,13 @@ class _ResponseRight:
         ``invalid_configuration``. A native start consumes the right even if it
         fails. Close the right after any error.
         """
-        checked_status = _bounded_integer(status, "response status", _MIN_STATUS, _MAX_STATUS)
+        checked_status = _whole(status, "response status", 16)
         inner, first = _call(self._inner.take_sealer, checked_status, _export_headers(headers))
         return ResponseSealer(inner), first
 
     def close(self) -> None:
         """Discard the response capability now."""
         self._inner.discard_response()
-
-
-class StreamResponseRight(_ResponseRight):
-    """Response right after DATA, END, and outer EOF seen by the caller pass.
-
-    The caller checks its target policy and stores checked DATA before app
-    dispatch. This right does not hold the request body.
-    """
-
-    __slots__ = ()
-
-
-class OpenedRequest(_ResponseRight):
-    """Complete checked request and its right to send one protected response.
-
-    ``request`` includes the full body. The host checks its logical target
-    policy before it dispatches the request.
-    """
-
-    __slots__ = ("request",)
-
-    def __init__(self, inner: _native.OpenedRequest, maximum_body: int) -> None:
-        super().__init__(inner, maximum_body)
-        self.request = Request(
-            method=Method(inner.method),
-            authority=inner.authority.decode("ascii"),
-            path=inner.path.decode("ascii"),
-            headers=_import_headers(inner.headers),
-            body=inner.take_body(),
-        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1112,12 +974,8 @@ def _import_headers(headers: Sequence[tuple[str, str]]) -> tuple[Header, ...]:
 
 
 __all__ = [
-    "BINDING_ABI_VERSION",
-    "HARD_MAX_REQUEST_BYTES",
     "PACKAGE_VERSION",
-    "PROTOCOL_ID",
     "STREAM_DATA_LEN",
-    "AuthenticatedRequest",
     "AuthenticatedStreamRequest",
     "CheckedRecord",
     "Client",
@@ -1125,9 +983,7 @@ __all__ = [
     "KeyPair",
     "Limits",
     "Method",
-    "OpenedRequest",
     "OpenedStreamRequest",
-    "PreparsedRequest",
     "PreparsedStreamRequest",
     "ProtectedRequest",
     "ProtocolError",

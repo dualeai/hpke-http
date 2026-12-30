@@ -18,6 +18,7 @@ import {
   initialize,
 } from "../dist/node.js";
 import { otherRoot, signedKey } from "./keys.mjs";
+import { openWhole, preparseWhole, readWhole } from "./whole-request.mjs";
 
 const KEY_ID = new TextEncoder().encode("primary-2026-09");
 const PSK = new TextEncoder().encode("a 32-byte minimum test credential!");
@@ -91,7 +92,7 @@ test("Fetch shares a key across calls", async () => {
           status: 200, headers: { "content-type": "application/octet-stream" },
         });
       }
-      const opened = server.preparse(new Uint8Array(await request.arrayBuffer())).authenticate(PSK).admit({ accepted: true });
+      const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
       assert.equal(opened.request.path, "/items");
       return new Response(opened.protectResponse({ status: 200, body: new TextEncoder().encode("ok") }), {
         status: 200, headers: { "content-type": RESPONSE_MEDIA_TYPE },
@@ -126,9 +127,9 @@ test("concurrent clients share one key GET and keep credentials in protected POS
         });
       }
       assert.equal(request.headers.get("authorization"), null);
-      const preparsed = server.preparse(new Uint8Array(await request.arrayBuffer()));
+      const { preparsed, rest } = preparseWhole(server, new Uint8Array(await request.arrayBuffer()));
       assert.deepEqual(preparsed.pskId, new Uint8Array(pskId));
-      const opened = preparsed.authenticate(token).admit({ accepted: true });
+      const opened = readWhole(preparsed.authenticate(token).admit({ accepted: true }), rest);
       assert.ok(opened.request.headers.some((field) => field.name === "authorization" && field.value === "Bearer library"));
       return new Response(opened.protectResponse({ status: 200 }), {
         headers: { "content-type": RESPONSE_MEDIA_TYPE },
@@ -167,8 +168,7 @@ test("same-origin endpoints keep separate leases", async () => {
         headers: { "content-type": "application/octet-stream" },
       });
     }
-    const opened = server.preparse(new Uint8Array(await request.arrayBuffer()))
-      .authenticate(PSK).admit({ accepted: true });
+    const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
     return new Response(opened.protectResponse({ status: 200 }), {
       headers: { "content-type": RESPONSE_MEDIA_TYPE },
     });
@@ -222,8 +222,7 @@ test("an expired lease gets a new key and a lost reply never repeats POST", asyn
           headers: { "content-type": "application/octet-stream" },
         });
       }
-      const opened = server.preparse(new Uint8Array(await request.arrayBuffer()))
-        .authenticate(PSK).admit({ accepted: true });
+      const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
       if (loseReply) { loseReply = false; throw new TypeError("reply lost after admission"); }
       return new Response(opened.protectResponse({ status: 200 }), {
         headers: { "content-type": RESPONSE_MEDIA_TYPE },
@@ -255,8 +254,7 @@ test("a key that ends while a slow body arrives gets a new key", async (context)
       if (request.method === "GET") {
         return new Response(signedKey.record, { headers: { "content-type": "application/octet-stream" } });
       }
-      const opened = server.preparse(new Uint8Array(await request.arrayBuffer()))
-        .authenticate(PSK).admit({ accepted: true });
+      const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
       return new Response(opened.protectResponse({ status: 200, body: opened.request.body }), {
         headers: { "content-type": RESPONSE_MEDIA_TYPE },
       });
@@ -493,8 +491,7 @@ test("Fetch normalizes DNS, IDNA, IPv6, and the default HTTPS port", async () =>
         fetch: async (outerInput, init) => {
           calls += 1;
           const outer = new Request(outerInput, init);
-          const opened = server.preparse(new Uint8Array(await outer.arrayBuffer()))
-            .authenticate(PSK).admit({ accepted: true });
+          const opened = openWhole(server, new Uint8Array(await outer.arrayBuffer()), PSK);
           assert.equal(opened.request.authority, expectedAuthority);
           return new Response(opened.protectResponse({ status: 204 }), {
             status: 200,
@@ -568,7 +565,7 @@ test("Fetch live body cancel settles when outer cancellation stays pending", asy
     endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: PSK, pskId: PSK_ID,
     fetch: async (input, init) => {
       const request = new Request(input, init);
-      const opened = server.preparse(new Uint8Array(await request.arrayBuffer())).authenticate(PSK).admit({ accepted: true });
+      const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
       const writer = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
       const start = writer.start;
       writer.close();
@@ -610,7 +607,7 @@ test("real Node Fetch yields each checked SSE block before server completion", a
       const parts = [];
       for await (const part of request) { parts.push(part); }
       const envelope = Buffer.concat(parts);
-      const opened = serverEngine.preparse(envelope).authenticate(PSK).admit({ accepted: true });
+      const opened = openWhole(serverEngine, envelope, PSK);
       const writer = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream; charset=utf-8" }]);
       try {
         response.writeHead(200, { "content-type": RESPONSE_MEDIA_TYPE, "cache-control": "no-store" });
@@ -667,7 +664,7 @@ test("Fetch keeps one checked block visible before a later bad record", async ()
     endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: PSK, pskId: PSK_ID,
     fetch: async (input, init) => {
       const request = new Request(input, init);
-      const opened = server.preparse(new Uint8Array(await request.arrayBuffer())).authenticate(PSK).admit({ accepted: true });
+      const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
       const writer = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
       try {
         const first = writer.sealSseBlock(new TextEncoder().encode(": ready\n\n"));
@@ -700,7 +697,7 @@ test("closing Fetch ends a pending live body read", async () => {
     endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey }, psk: PSK, pskId: PSK_ID,
     fetch: async (input, init) => {
       const request = new Request(input, init);
-      const opened = server.preparse(new Uint8Array(await request.arrayBuffer())).authenticate(PSK).admit({ accepted: true });
+      const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
       const writer = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
       const first = writer.sealSseBlock(new TextEncoder().encode(": ready\n\n"));
       writer.close();
@@ -733,10 +730,7 @@ test("native Fetch adapter authenticates request and response before exposure", 
   const transport = async (input, init) => {
     observedOuter = new Request(input, init);
     const envelope = new Uint8Array(await observedOuter.arrayBuffer());
-    const opened = server
-      .preparse(envelope)
-      .authenticate(PSK)
-      .admit({ accepted: true });
+    const opened = openWhole(server, envelope, PSK);
     assert.equal(opened.request.method, "POST");
     assert.equal(opened.request.authority, "api.example.test");
     assert.equal(opened.request.path, "/items?limit=2");
@@ -813,10 +807,7 @@ test("Fetch uses the runtime transport when no transport is injected", async () 
   globalThis.fetch = async (input, init) => {
     calls += 1;
     const outer = new Request(input, init);
-    const opened = server
-      .preparse(new Uint8Array(await outer.arrayBuffer()))
-      .authenticate(PSK)
-      .admit({ accepted: true });
+    const opened = openWhole(server, new Uint8Array(await outer.arrayBuffer()), PSK);
     assert.equal(opened.request.path, "/default-fetch");
     return new Response(opened.protectResponse({ status: 204 }), {
       status: 200,
@@ -936,7 +927,7 @@ test("native Fetch uses Rust zstd body coding without HTTP content coding", asyn
     const outer = new Request(input, init);
     const envelope = new Uint8Array(await outer.arrayBuffer());
     assert.ok(envelope.byteLength < body.length);
-    const opened = server.preparse(envelope).authenticate(PSK).admit({ accepted: true });
+    const opened = openWhole(server, envelope, PSK);
     assert.equal(new TextDecoder().decode(opened.request.body), body);
     assert.equal(opened.request.headers.some((field) => field.name === "content-encoding"), false);
     const protectedResponse = opened.protectResponse({
@@ -1002,8 +993,7 @@ test("Fetch adapter rejects bad outer protected reply headers", async () => {
         fetch: async (input, init) => {
           postCount += 1;
           const request = new Request(input, init);
-          const opened = server.preparse(new Uint8Array(await request.arrayBuffer()))
-            .authenticate(PSK).admit({ accepted: true });
+          const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
           return new Response(opened.protectResponse({ status: 200, body: new TextEncoder().encode("ok") }), {
             status: 200, headers,
           });
@@ -1049,10 +1039,7 @@ test("Fetch adapter rejects nonidentity logical content coding", async () => {
     pskId: PSK_ID,
     fetch: async (input, init) => {
       const request = new Request(input, init);
-      const opened = server
-        .preparse(new Uint8Array(await request.arrayBuffer()))
-        .authenticate(PSK)
-        .admit({ accepted: true });
+      const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
       const envelope = opened.protectResponse({
         status: 200,
         headers: [{ name: "content-encoding", value: "gzip" }],
@@ -1088,10 +1075,7 @@ test("Fetch facade hides cookie fields without changing low-level responses", as
     authority: "api.example.test",
     path: "/cookies",
   });
-  const lowLevelOpened = server
-    .preparse(lowLevelRequest.envelope)
-    .authenticate(PSK)
-    .admit({ accepted: true });
+  const lowLevelOpened = openWhole(server, lowLevelRequest.envelope, PSK);
   const lowLevelEnvelope = lowLevelOpened.protectResponse({
     status: 200,
     headers: cookieFields,
@@ -1107,10 +1091,7 @@ test("Fetch facade hides cookie fields without changing low-level responses", as
     fetch: async (input, init) => {
       const request = new Request(input, init);
       const envelope = new Uint8Array(await request.arrayBuffer());
-      const opened = server
-        .preparse(envelope)
-        .authenticate(PSK)
-        .admit({ accepted: true });
+      const opened = openWhole(server, envelope, PSK);
       const protectedResponse = opened.protectResponse({
         status: 200,
         headers: [...cookieFields, { name: "x-result", value: "visible" }],
@@ -1145,10 +1126,7 @@ test("each caller-approved Fetch attempt uses a fresh protected envelope", async
     if (attempt === 1) {
       return new Response(null, { status: 503 });
     }
-    const opened = server
-      .preparse(envelope)
-      .authenticate(PSK)
-      .admit({ accepted: true });
+    const opened = openWhole(server, envelope, PSK);
     return new Response(opened.protectResponse({ status: 204 }), {
       status: 200,
       headers: { "content-type": RESPONSE_MEDIA_TYPE },
@@ -1182,10 +1160,7 @@ test("Fetch adapter bounds bodies and never exposes a tampered response", async 
   const transport = async (input, init) => {
     const request = new Request(input, init);
     const envelope = new Uint8Array(await request.arrayBuffer());
-    const opened = server
-      .preparse(envelope)
-      .authenticate(PSK)
-      .admit({ accepted: true });
+    const opened = openWhole(server, envelope, PSK);
     const protectedResponse = opened.protectResponse({
       status: 200,
       body: new TextEncoder().encode("pong"),
@@ -1356,10 +1331,7 @@ test("Fetch adapter bounds actual bytes instead of trusting declared length", as
     fetch: async (input, init) => {
       const request = new Request(input, init);
       const envelope = new Uint8Array(await request.arrayBuffer());
-      const opened = server
-        .preparse(envelope)
-        .authenticate(PSK)
-        .admit({ accepted: true });
+      const opened = openWhole(server, envelope, PSK);
       const large = opened.request.path === "/large";
       return new Response(opened.protectResponse(large
         ? { status: 200, body: new TextEncoder().encode("ab") }
@@ -1397,10 +1369,7 @@ test("Fetch waits for outer EOF before returning a finite response", async () =>
     pskId: PSK_ID,
     fetch: async (input, init) => {
       const request = new Request(input, init);
-      const opened = server
-        .preparse(new Uint8Array(await request.arrayBuffer()))
-        .authenticate(PSK)
-        .admit({ accepted: true });
+      const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), PSK);
       const envelope = opened.protectResponse({ status: 200, body: new TextEncoder().encode("complete") });
       return new Response(new ReadableStream({
         start(controller) { controller.enqueue(envelope); },
@@ -1486,7 +1455,7 @@ test("Fetch adapter coalesces tiny and empty response chunks before authenticati
     fetch: async (input, init) => {
       const outer = new Request(input, init);
       const envelope = new Uint8Array(await outer.arrayBuffer());
-      const opened = server.preparse(envelope).authenticate(PSK).admit({ accepted: true });
+      const opened = openWhole(server, envelope, PSK);
       const protectedResponse = opened.protectResponse({ status: 200, body: expected });
       let offset = 0;
       let empty = true;
@@ -1597,7 +1566,7 @@ test("Browser Fetch buffers a body of one part and of many parts to the same byt
     psk: PSK, pskId: PSK_ID,
     fetch: async (_input, init) => {
       // A byte envelope, so the adapter sent the body in one POST and not as a stream.
-      const opened = server.preparse(new Uint8Array(init.body)).authenticate(PSK).admit({ accepted: true });
+      const opened = openWhole(server, new Uint8Array(init.body), PSK);
       received.push(opened.request.body);
       return new Response(opened.protectResponse({ status: 204 }), { headers: { "content-type": RESPONSE_MEDIA_TYPE } });
     },
@@ -1645,7 +1614,7 @@ test("Fetch reads small and large records from one outer part", async () => {
     endpoint: "https://api.example.test/protected", key: { kind: "pin", publicKey: keys.publicKey },
     psk: PSK, pskId: PSK_ID, limits: { maxBodyLength: 256 * 1024 },
     fetch: async (_input, init) => {
-      const opened = server.preparse(new Uint8Array(init.body)).authenticate(PSK).admit({ accepted: true });
+      const opened = openWhole(server, new Uint8Array(init.body), PSK);
       if (opened.request.path === "/finite") {
         return new Response(opened.protectResponse({ status: 200, body: finite }), { headers: { "content-type": RESPONSE_MEDIA_TYPE } });
       }

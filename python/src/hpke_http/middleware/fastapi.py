@@ -27,7 +27,6 @@ from hpke_http.protocol import (
     SseSplitter,
     StreamResponseRight,
     _as_bytes,  # pyright: ignore[reportPrivateUsage]
-    max_body_len,
 )
 from hpke_http.transport import (
     REQUEST_MEDIA_TYPE,
@@ -46,8 +45,6 @@ ReplayAdmitter = Callable[[bytes, int, Scope], bool | Awaitable[bool]]
 _DEFAULT_LIMITS = Limits()
 _OK_STATUS = 200
 _METHOD_NOT_ALLOWED_STATUS = 405
-# The fixed START header (21), enc (1665), and the START size (4). Two IDs come after the fixed header.
-_START_LEN_WITHOUT_IDS = 21 + 1665 + 4
 # A request body up to this size stays in memory.
 _SPOOL_MEMORY_LEN = 256 * 1024
 
@@ -157,7 +154,7 @@ class HPKEMiddleware:
         self._replay_admitter = replay_admitter
         self._transport_path = transport_path
         self._expected_authority = expected_authority
-        self._max_response_body_len = max_body_len(limits)
+        self._max_response_body_len = limits.max_body_len
 
     def close(self) -> None:
         """Release the native recipient-key configuration."""
@@ -550,8 +547,7 @@ async def _read_stream_start(server: Server, receive: Receive) -> tuple[bytes, i
             raise ValueError("client disconnected before START")
         data += bytes(message.get("body", b""))
         more = bool(message.get("more_body", False))
-        # Bytes 5 and 6 hold the ID lengths.
-        if length is None and len(data) >= _START_LEN_WITHOUT_IDS + sum(data[5:7]):
+        if length is None:
             length = server.stream_start_length(bytes(data))
     return bytes(data), length, more
 

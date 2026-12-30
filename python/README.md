@@ -453,21 +453,22 @@ from hpke_http import Limits
 limits = Limits(max_request_bytes=64 * 1024 * 1024, max_body_len=4 * 1024 * 1024)
 ```
 
-HTTPX and aiohttp uploads use `max_request_bytes`. `max_body_len` is for finite
-replies, for each SSE block, and for complete requests in memory (`Client.protect()`
-and `Server.preparse()`). The limits count clear bytes, before compression.
+`max_request_bytes` is for each request body. `max_body_len` is for finite replies,
+for each SSE block, and for a request body that the library holds whole:
+`Client.protect()` and `read_to_end()`. The limits count clear bytes, before
+compression.
 
 The middleware keeps a checked upload in memory up to 256 KiB. A larger upload goes
 to a temporary file, which holds clear bytes. A large ASGI body chunk can still use
 more memory. The limits of your app for forms, files, and replies still apply.
 
-## Low-level streamed requests
+## Low-level requests
 
 The clients and the middleware call the low-level API for you. Use it only for your
-own HTTP transport. A protected message is a series of records: START holds the
-method or status and the headers, DATA holds body bytes, and END is the last record.
-Call `close()` on each low-level object when you finish. Threads can share a
-`Client` or a `Server`. Use each other object from one thread at a time.
+own HTTP transport. The [protocol](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md)
+defines the records START, DATA, and END. Call `close()` on each low-level object
+when you finish. Threads can share a `Client` or a `Server`. Use each other object
+from one thread at a time.
 
 ### Send a streamed request
 
@@ -508,15 +509,21 @@ reply to this request. Pass the complete reply body to
 `response_right.open_response()`, or use `into_opener()` for SSE. Then close the
 response right.
 
-### Receive a streamed request
+### Receive a request
+
+The server has one path for each request, small or large:
 
 1. Return `Server.key_record` for GET, as `application/octet-stream`, with
    `Cache-Control: no-store`.
-2. For POST, collect bytes until `Server.stream_start_length(data)` returns a length.
-   Pass exactly that many bytes to `preparse_stream()`, then call `authenticate()`
-   with the PSK. Reserve the replay ID, then call `admit()`.
-3. Feed the other bytes to `OpenedStreamRequest.feed()` and store each checked DATA record.
-4. Wait for END and for the end of the HTTP body, then call `finish_eof()`.
+2. For POST, call `Server.stream_start_length(data)` until it returns a length, then
+   collect at least that many bytes. Pass exactly that many to `preparse_stream()`,
+   then call `authenticate()` with the PSK. Reserve the replay ID, then call `admit()`.
+3. For a small body, collect the rest of the HTTP body and pass it to
+   `OpenedStreamRequest.read_to_end()`. It checks END and refuses a clear body over
+   `max_body_len`.
+4. For a large body, feed the rest to `OpenedStreamRequest.feed()` and store each
+   checked DATA record. After END and the end of the HTTP body, call `finish_eof()`.
+   Your code limits the memory that it uses.
 5. Check the app's host, port, and path before calling it with the stored body
    and `OpenedStreamRequest.head`.
 6. Encrypt one reply with `protect_response()` of the returned `StreamResponseRight`,

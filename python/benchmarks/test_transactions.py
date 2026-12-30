@@ -9,6 +9,7 @@ import pytest
 
 from hpke_http import Client, Header, Method, Request, RequestHead, Response, Server, ServerKey, SseSplitter
 from hpke_http.testing import make_local_keys
+from tests.stream_request import open_stream_request
 
 pytestmark = pytest.mark.benchmark
 
@@ -40,8 +41,7 @@ def test_roundtrip(benchmark: Any, size: int, data_kind: str) -> None:
 
     def roundtrip() -> bytes:
         protected = client.protect(request)
-        authenticated = server.preparse(protected.envelope).authenticate(psk)
-        opened = authenticated.admit(accepted=True)
+        opened = open_stream_request(server, protected.envelope, psk)
         return protected.open_response(opened.protect_response(response)).body
 
     try:
@@ -112,7 +112,7 @@ def test_sse_100_small_blocks(benchmark: Any) -> None:
 
     def roundtrip() -> int:
         protected = client.protect(request)
-        opened = server.preparse(protected.envelope).authenticate(psk).admit(accepted=True)
+        opened = open_stream_request(server, protected.envelope, psk)
         writer, start = opened.into_sealer(200, headers)
         reader = protected.into_opener()
         try:

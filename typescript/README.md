@@ -291,8 +291,9 @@ const limits = { maxRequestBytes: 64 * 1024 * 1024, maxBodyLength: 4 * 1024 * 10
 ```
 
 `maxRequestBytes` limits each request body. `maxBodyLength` limits finite replies,
-each SSE block, and the bodies of `Client.protect()` and `Server.preparse()`. It also
-sets the [browser upload choice](#upload-a-file-or-body-stream).
+each SSE block, and a request body that the library holds whole: `Client.protect()`
+and `readToEnd()`. It also sets the
+[browser upload choice](#upload-a-file-or-body-stream).
 
 ## Low-level client
 
@@ -325,8 +326,8 @@ try {
 
 `openResponse` uses the transaction's **response right**: an object that can open the
 one reply to this request. After a transport failure, make a new transaction; never
-send the old envelope again. A protected message is a series of records: START holds
-the method or status and the headers, DATA holds body bytes, and END is the last record.
+send the old envelope again. The [protocol](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md)
+defines the records START, DATA, and END.
 
 ### Send a streamed request
 
@@ -357,32 +358,37 @@ early or a read fails.
 
 First read [what a real service needs](https://github.com/dualeai/hpke-http/blob/main/README.md#use-the-library):
 it shows how to make the keys and the PSKs, and lists the server duties that your
-code must do. Read the complete body of the outer request (`requestEnvelope`),
-within your size limit, before you call `preparse`. You supply the other values and
-functions. `enforceTargetPolicy` checks the app host, port, and path. `dispatch`
-runs the app and returns `{ status, headers, body }`, not a Fetch `Response`:
+code must do. The server has one path for each request, small or large. This example
+reads a small one: `body` is the complete body of the outer request, within your size
+limit. You supply the other values and functions. `enforceTargetPolicy` checks the app
+host, port, and path. `dispatch` runs the app and returns `{ status, headers, body }`,
+not a Fetch `Response`:
 
 ```ts
 import { Server, initialize } from "@dualeai/hpke-http/node";
 
 await initialize();
 const server = new Server(serverPrivateKey, keyRecord); // PEM text; one for the service
-
-let preparsed, authenticated, opened;
+let preparsed, authenticated, opened, right;
 try {
-  preparsed = server.preparse(requestEnvelope);
+  const start = server.streamStartLength(body);
+  if (start === undefined || start > body.byteLength) throw new Error("cut request");
+  preparsed = server.preparseStream(body.subarray(0, start));
   authenticated = preparsed.authenticate(await resolvePsk(preparsed.pskId));
   const accepted = await replayStore.reserveIfAbsent(
     authenticated.replayId,
     authenticated.retainUntilExclusive,
   );
   opened = authenticated.admit({ accepted });
-  enforceTargetPolicy(opened.request);
-  const appResponse = await dispatch(opened.request);
-  const responseEnvelope = opened.protectResponse(appResponse);
-  await sendProtectedResponse(responseEnvelope);
+  enforceTargetPolicy(opened.head);
+  // Checks the end of the request, and refuses a clear body over maxBodyLength.
+  const request = opened.readToEnd(body.subarray(start));
+  right = request.right;
+  const appResponse = await dispatch(opened.head, request.body);
+  await sendProtectedResponse(right.protectResponse(appResponse));
 } finally {
   // close() has no effect on an object that is already closed or used.
+  right?.close();
   opened?.close();
   authenticated?.close();
   preparsed?.close();
@@ -391,7 +397,7 @@ try {
 
 - **Server:** call `server.close()` when the service stops.
 - **GET:** return the bytes of `server.keyRecord` as `application/octet-stream`, with
-  `Cache-Control: no-store`.
+  `Cache-Control: no-store`. The record stays readable after `server.close()`.
 - **Protected reply:** send status 200, the content type `RESPONSE_MEDIA_TYPE`, and
   `Cache-Control: no-store, no-transform`.
 - **Replay ID:** keep it until `retainUntilExclusive`, a Unix time in seconds.
@@ -403,29 +409,24 @@ try {
 const server = new Server(bPrivateKey, bKeyRecord, {}, [[aPrivateKey, aKeyRecord]]);
 ```
 
-### Receive a streamed request
+### Receive a large body
 
-For a large upload:
-
-1. Collect body bytes until `server.streamStartLength(bytes)` returns a length. Pass
-   exactly that many bytes to `server.preparseStream()`.
-2. Look up the PSK with `pskId`, then call `authenticate(psk)`.
-3. Reserve `replayId` in one atomic step, and pass the result to `admit({ accepted })`.
-4. Pass the other bytes to `opened.feed()`. It returns `consumed`: pass the rest of
-   the chunk again. Store each checked `data` block in temporary storage.
-5. After the `end` record and the end of the HTTP body, call `opened.finishEof()`.
-6. Check the app's host, port, and path. Then call the app with `opened.head` and
+1. Call `server.streamStartLength(bytes)` until it returns a length, then collect at
+   least that many bytes. Pass exactly that many to `server.preparseStream()`.
+2. Call `authenticate` and `admit` as in the example.
+3. Pass the other bytes to `opened.feed()`. It returns `consumed`: pass the rest of
+   the chunk again. Store each checked `data` block in temporary storage. Your code
+   limits the memory that it uses.
+4. After the `end` record and the end of the HTTP body, call `opened.finishEof()`. It
+   returns the response right, an object that can encrypt the one reply.
+5. Check the app's host, port, and path. Then call the app with `opened.head` and
    the stored body.
-
-`finishEof()` returns a response right: an object that can encrypt the one reply.
-Call its `protectResponse` or `startResponse`. On failure, close each object, as in
-the server example.
 
 ### Write a reply
 
-Use `opened` from the server example above, or the response right that the streamed
-`finishEof()` returns. Call its `startResponse(status, headers)` method to get
-`sealer`, then send `sealer.start`.
+For a complete reply, call `protectResponse` of the response right, as in the example.
+For SSE, or to send a finite reply in parts, call `startResponse(status, headers)` to
+get `sealer`, then send `sealer.start`.
 
 - For SSE, use status 200, one `text/event-stream` `Content-Type`, and no app
   `Content-Length` or `Content-Encoding`. Send `sealer.sealSseBlock(block)`

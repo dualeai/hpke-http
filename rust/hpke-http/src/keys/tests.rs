@@ -392,12 +392,7 @@ fn signed_keys_work_from_start_to_end() {
         body: b"body".to_vec(),
     };
     let envelope = client.protect_at(&request, END - 9).unwrap().into_parts().0;
-    let parsed = server.preparse(&envelope).unwrap();
-    let authenticated = server.authenticate_at(parsed.token, PSK, END - 9).unwrap();
-    let opened = authenticated
-        .token
-        .admit_at(authenticated.replay.decision(true), END - 9)
-        .unwrap();
+    let opened = crate::engine::open_whole_at(&server, &envelope, PSK, END - 9).unwrap();
     assert_eq!(opened.request, request);
 
     // Wrong files and values for the signer.

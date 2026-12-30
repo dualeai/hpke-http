@@ -1,5 +1,8 @@
 //! `CodSpeed` measures the public Rust transaction without transport or fixture setup.
 
+#[path = "../tests/support/mod.rs"]
+mod support;
+
 use hpke_http::{
     Client, Error, HeaderField, Limits, Method, Request, RequestHead, Response, ResponseRecord,
     Server, ServerKey, generate_key_pair,
@@ -19,11 +22,7 @@ fn transaction(
     psk: &[u8],
 ) -> Result<usize, Error> {
     let (envelope, response_token) = client.protect(request)?.into_parts();
-    let preparsed = server.preparse_owned(envelope)?;
-    let authenticated = server.authenticate(preparsed.token, psk)?;
-    let opened = authenticated
-        .token
-        .admit(authenticated.replay.decision(true))?;
+    let opened = support::open(server, &envelope, psk)?;
     let protected_response = opened.response.protect_finite(response)?;
     Ok(response_token.open_finite(&protected_response)?.body.len())
 }
@@ -146,11 +145,7 @@ fn sse_transaction(
     psk: &[u8],
 ) -> Result<usize, Error> {
     let (envelope, response_token) = client.protect(request)?.into_parts();
-    let preparsed = server.preparse_owned(envelope)?;
-    let authenticated = server.authenticate(preparsed.token, psk)?;
-    let opened = authenticated
-        .token
-        .admit(authenticated.replay.decision(true))?;
+    let opened = support::open(server, &envelope, psk)?;
     let headers = vec![HeaderField {
         name: b"content-type".to_vec(),
         value: b"text/event-stream".to_vec(),

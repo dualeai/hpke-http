@@ -7,19 +7,21 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::{Error, Limits, Method};
 
-const FORBIDDEN_HEADERS: &[&[u8]] = &[
-    b"connection",
-    b"expect",
-    b"host",
-    b"keep-alive",
-    b"proxy-authenticate",
-    b"proxy-authentication-info",
-    b"proxy-authorization",
-    b"proxy-connection",
-    b"te",
-    b"trailer",
-    b"transfer-encoding",
-    b"upgrade",
+/// Names of fields for one connection. The engine refuses them in each message, so an
+/// adapter removes them first.
+pub const CONNECTION_FIELDS: [&str; 12] = [
+    "connection",
+    "expect",
+    "host",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authentication-info",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
 ];
 
 /// One canonical end-to-end HTTP field in an ordered field section.
@@ -278,7 +280,9 @@ fn validate_fields(headers: &[HeaderField], limits: Limits) -> Result<(), Error>
 fn valid_field(name: &[u8], value: &[u8]) -> bool {
     !name.is_empty()
         && name.iter().copied().all(is_lower_tchar)
-        && !FORBIDDEN_HEADERS.contains(&name)
+        && !CONNECTION_FIELDS
+            .iter()
+            .any(|field| field.as_bytes() == name)
         && value.iter().all(|byte| matches!(byte, b'\t' | b' '..=b'~'))
         && !matches!(value, [b' ' | b'\t', ..] | [.., b' ' | b'\t'])
 }

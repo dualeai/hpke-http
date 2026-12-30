@@ -1,16 +1,11 @@
 /** The public names of both entry points. */
 
 export {
-  BINDING_ABI_VERSION,
   PACKAGE_VERSION,
-  PROTOCOL_ID,
-  AuthenticatedRequest,
   AuthenticatedStreamRequest,
   Client,
   InitializationError,
-  OpenedRequest,
   OpenedStreamRequest,
-  PreparsedRequest,
   PreparsedStreamRequest,
   ProtectedRequest,
   ProtocolError,

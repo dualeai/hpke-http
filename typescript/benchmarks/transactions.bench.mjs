@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import { afterAll, beforeAll, bench, describe } from "vitest";
 
 import { Client, Server, ServerKey, generateKeyPair, initialize } from "../dist/node.js";
+import { openWhole } from "../test/whole-request.mjs";
 
 const encoder = new TextEncoder();
 const psk = encoder.encode("a 32-byte minimum benchmark credential");
@@ -41,8 +42,7 @@ for (const [label, size, random] of [
 
     bench("protect-authenticate-response-open", () => {
       const protectedRequest = client.protect(request);
-      const authenticated = server.preparse(protectedRequest.envelope).authenticate(psk);
-      const opened = authenticated.admit({ accepted: true });
+      const opened = openWhole(server, protectedRequest.envelope, psk);
       const openedResponse = protectedRequest.openResponse(opened.protectResponse(response));
       assert.equal(openedResponse.body.byteLength, size);
     });
@@ -78,7 +78,7 @@ for (const [label, payloadSize, count] of [["100-small-blocks", 1, 100], ["one-l
 
     bench("protect-authenticate-seal-open", () => {
       const protectedRequest = client.protect(request);
-      const opened = server.preparse(protectedRequest.envelope).authenticate(psk).admit({ accepted: true });
+      const opened = openWhole(server, protectedRequest.envelope, psk);
       const writer = opened.startResponse(200, headers);
       const reader = protectedRequest.intoOpener();
       try {

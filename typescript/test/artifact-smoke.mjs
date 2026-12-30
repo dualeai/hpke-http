@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { openWhole } from "./whole-request.mjs";
 
 const binding = await import("@dualeai/hpke-http/node");
 const browser = await import("@dualeai/hpke-http/browser");
 await binding.initialize();
 assert.equal(binding.isInitialized(), true);
-assert.equal(binding.PROTOCOL_ID, "hpke-http/4");
-assert.equal(binding.BINDING_ABI_VERSION, 9);
 assert.equal(typeof browser.createHpkeFetch, "function");
 if (process.env.EXPECTED_VERSION !== undefined) {
   assert.equal(binding.PACKAGE_VERSION, process.env.EXPECTED_VERSION);
@@ -25,10 +24,7 @@ try {
     authority: "artifact.example.test",
     path: "/smoke",
   });
-  const opened = server
-    .preparse(protectedRequest.envelope)
-    .authenticate(psk)
-    .admit({ accepted: true });
+  const opened = openWhole(server, protectedRequest.envelope, psk);
   const expectedBody = text.encode("artifact-ok");
   const protectedResponse = opened.protectResponse({ status: 200, body: expectedBody });
   const response = protectedRequest.openResponse(protectedResponse);
@@ -50,10 +46,7 @@ try {
     body,
   });
   assert.ok(protectedRequest.envelope.byteLength < body.byteLength);
-  const opened = compressedServer
-    .preparse(protectedRequest.envelope)
-    .authenticate(psk)
-    .admit({ accepted: true });
+  const opened = openWhole(compressedServer, protectedRequest.envelope, psk);
   assert.deepEqual(opened.request.body, body);
   const encrypted = opened.protectResponse({ status: 200, body });
   assert.ok(encrypted.byteLength < body.byteLength);
@@ -69,7 +62,7 @@ try {
   const protectedRequest = liveClient.protect({
     method: "GET", authority: "artifact.example.test", path: "/events",
   });
-  const opened = liveServer.preparse(protectedRequest.envelope).authenticate(psk).admit({ accepted: true });
+  const opened = openWhole(liveServer, protectedRequest.envelope, psk);
   const writer = opened.startResponse(200, [{ name: "content-type", value: "text/event-stream" }]);
   const reader = protectedRequest.intoOpener();
   try {
@@ -109,8 +102,7 @@ const source = new binding.DiscoveredEndpoint(endpoint, {
     if (request.method === "GET") {
       return new Response(discoveryServer.keyRecord, { status: 200, headers: { "content-type": "application/octet-stream" } });
     }
-    const opened = discoveryServer.preparse(new Uint8Array(await request.arrayBuffer()))
-      .authenticate(psk).admit({ accepted: true });
+    const opened = openWhole(discoveryServer, new Uint8Array(await request.arrayBuffer()), psk);
     const body = opened.protectResponse({ status: 200, body: text.encode("artifact-discovery-ok") });
     return new Response(body, { status: 200, headers: { "content-type": binding.RESPONSE_MEDIA_TYPE } });
   },

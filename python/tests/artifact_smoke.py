@@ -6,10 +6,10 @@ import asyncio
 import sys
 from importlib.metadata import version as distribution_version
 
+from stream_request import open_stream_request
+
 from hpke_http import (
-    BINDING_ABI_VERSION,
     PACKAGE_VERSION,
-    PROTOCOL_ID,
     Client,
     Header,
     Method,
@@ -29,8 +29,6 @@ def main() -> None:
     expected_version = sys.argv[1] if len(sys.argv) > 1 else distribution_version("hpke_http")
     if expected_version != PACKAGE_VERSION or expected_version != distribution_version("hpke_http"):
         raise RuntimeError("installed Python package version does not match the release candidate")
-    if PROTOCOL_ID != "hpke-http/4" or BINDING_ABI_VERSION != 9:
-        raise RuntimeError("installed Python binding identity is incoherent")
 
     keys = make_local_keys(KEY_ID)
     with Server(keys.server_private_key, keys.key_record) as key_server:
@@ -42,7 +40,7 @@ def main() -> None:
         Server(keys.server_private_key, keys.key_record) as server,
     ):
         protected = client.protect(Request(method=Method.GET, authority="artifact.example.test", path="/smoke"))
-        opened = server.preparse(protected.envelope).authenticate(PSK).admit(accepted=True)
+        opened = open_stream_request(server, protected.envelope, PSK)
         expected = Response(status=200, body=b"artifact-ok")
         actual = protected.open_response(opened.protect_response(expected))
         if actual != expected:
@@ -58,7 +56,7 @@ def main() -> None:
         )
         if len(protected.envelope) >= len(body):
             raise RuntimeError("installed Python artifact did not encode a compressed request")
-        opened = server.preparse(protected.envelope).authenticate(PSK).admit(accepted=True)
+        opened = open_stream_request(server, protected.envelope, PSK)
         if opened.request.body != body:
             raise RuntimeError("installed Python artifact did not restore the compressed request")
         expected = Response(status=200, body=body)
@@ -71,7 +69,7 @@ def main() -> None:
         Server(keys.server_private_key, keys.key_record) as server,
     ):
         protected = client.protect(Request(method=Method.GET, authority="artifact.example.test", path="/events"))
-        opened = server.preparse(protected.envelope).authenticate(PSK).admit(accepted=True)
+        opened = open_stream_request(server, protected.envelope, PSK)
         sealer, start = opened.into_sealer(200, (Header("content-type", "text/event-stream"),))
         opener = protected.into_opener()
         try:

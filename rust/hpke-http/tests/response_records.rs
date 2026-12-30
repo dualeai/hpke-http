@@ -1,5 +1,7 @@
 //! Record order, byte-cut, and checked SSE block tests.
 
+mod support;
+
 use std::sync::OnceLock;
 
 use hpke_http::{
@@ -39,11 +41,9 @@ fn pair() -> Result<(hpke_http::ResponseToken, hpke_http::ResponseCapability), E
         body: Vec::new(),
     };
     let (envelope, token) = client.protect(&request)?.into_parts();
-    let parsed = server.preparse(&envelope)?;
-    let authenticated = server.authenticate(parsed.token, PSK)?;
-    let opened = authenticated
-        .token
-        .admit(authenticated.replay.decision(true))?;
+    let parsed = support::preparse(server, &envelope)?;
+    let authenticated = parsed.authenticate(server, PSK)?;
+    let opened = authenticated.admit(true)?;
     Ok((token, opened.response))
 }
 

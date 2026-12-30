@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import idna
 
+from hpke_http import _native
 from hpke_http.middleware._native_async import run_native
 from hpke_http.middleware._shared_key import KeyLease
 from hpke_http.protocol import (
@@ -20,17 +21,15 @@ from hpke_http.protocol import (
     ServerKey,
     StreamRequestSealer,
     _as_bytes,  # pyright: ignore[reportPrivateUsage]
+    _call,  # pyright: ignore[reportPrivateUsage]
     _native_limits,  # pyright: ignore[reportPrivateUsage]
     _native_roots,  # pyright: ignore[reportPrivateUsage]
 )
 from hpke_http.transport import TransportError, media_type
 
-KEY_MEDIA_TYPE = "application/octet-stream"
-# Largest key record in bytes: MAX_KEY_RECORD_LEN in the Rust engine.
-MAX_KEY_RECORD = 6671
+KEY_MEDIA_TYPE = _native.KEY_RECORD_MEDIA_TYPE
+MAX_KEY_RECORD = _native.MAX_KEY_RECORD_LEN
 _KEY_OK_STATUS = 200
-_MAX_ID_LEN = 255
-_MIN_PSK_LEN = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,10 +45,8 @@ class PinnedKey:
 
 def validate_client_configuration(psk: bytes, psk_id: bytes, limits: Limits) -> tuple[bytes, bytes]:
     """Reject local client faults before a discovery GET. Return the PSK and its ID as bytes."""
-    _native_limits(limits)
     psk, psk_id = _as_bytes(psk), _as_bytes(psk_id)
-    if len(psk) < _MIN_PSK_LEN or not 1 <= len(psk_id) <= _MAX_ID_LEN or psk == psk_id:
-        raise ProtocolError("invalid_configuration", "invalid PSK or PSK identity")
+    _call(_native.native_check_client, psk, psk_id, _native_limits(limits))
     return psk, psk_id
 
 

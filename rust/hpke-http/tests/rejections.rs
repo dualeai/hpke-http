@@ -1,5 +1,7 @@
 //! Boundary, mutation, and cross-context rejection tests for protocol version 4.
 
+mod support;
+
 use hpke_http::{
     Client, Error, HARD_MAX_BODY_LEN, HARD_MAX_HEADER_BYTES, HARD_MAX_HEADER_COUNT,
     HARD_MAX_REQUEST_BYTES, HARD_MAX_TARGET_LEN, HeaderField, Limits, Method, Request, Response,
@@ -54,11 +56,9 @@ fn protect_response(
 ) -> Result<(ResponseToken, Vec<u8>), Error> {
     let protected = client.protect(&request(Method::Post, b"request"))?;
     let (envelope, response_token) = protected.into_parts();
-    let preparsed = server.preparse(&envelope)?;
-    let authenticated = server.authenticate(preparsed.token, PSK)?;
-    let opened = authenticated
-        .token
-        .admit(authenticated.replay.decision(true))?;
+    let preparsed = support::preparse(server, &envelope)?;
+    let authenticated = preparsed.authenticate(server, PSK)?;
+    let opened = authenticated.admit(true)?;
     let envelope = opened.response.protect_finite(&response(status))?;
     Ok((response_token, envelope))
 }
@@ -75,12 +75,9 @@ fn each_case(count: usize, check: impl Fn(usize) + Sync) {
 }
 
 fn request_is_rejected(server: &Server, envelope: &[u8]) -> bool {
-    match server.preparse(envelope) {
-        Ok(preparsed) => match server.authenticate(preparsed.token, PSK) {
-            Ok(authenticated) => authenticated
-                .token
-                .admit(authenticated.replay.decision(true))
-                .is_err(),
+    match support::preparse(server, envelope) {
+        Ok(preparsed) => match preparsed.authenticate(server, PSK) {
+            Ok(authenticated) => authenticated.admit(true).is_err(),
             Err(_) => true,
         },
         Err(_) => true,
@@ -105,11 +102,9 @@ fn every_supported_method_and_status_boundary_round_trips() -> Result<(), Error>
         let expected_request = request(method, &[u8::try_from(index).unwrap_or_default()]);
         let protected = client.protect(&expected_request)?;
         let (envelope, response_token) = protected.into_parts();
-        let preparsed = server.preparse(&envelope)?;
-        let authenticated = server.authenticate(preparsed.token, PSK)?;
-        let opened = authenticated
-            .token
-            .admit(authenticated.replay.decision(true))?;
+        let preparsed = support::preparse(&server, &envelope)?;
+        let authenticated = preparsed.authenticate(&server, PSK)?;
+        let opened = authenticated.admit(true)?;
         assert_eq!(opened.request, expected_request);
 
         let mut expected_response = response(statuses[index]);
@@ -132,11 +127,9 @@ fn bodyless_http_responses_are_rejected_in_the_shared_engine() -> Result<(), Err
         (Method::Get, 304),
     ] {
         let protected = client.protect(&request(method, b"request"))?;
-        let preparsed = server.preparse(protected.envelope())?;
-        let authenticated = server.authenticate(preparsed.token, PSK)?;
-        let opened = authenticated
-            .token
-            .admit(authenticated.replay.decision(true))?;
+        let preparsed = support::preparse(&server, protected.envelope())?;
+        let authenticated = preparsed.authenticate(&server, PSK)?;
+        let opened = authenticated.admit(true)?;
         assert_eq!(
             opened.response.protect_finite(&response(status)).err(),
             Some(Error::InvalidConfiguration)
@@ -162,14 +155,14 @@ fn request_prefix_errors_are_classified_before_credentials() -> Result<(), Error
     for (offset, expected) in cases {
         let mut mutated = envelope.clone();
         mutated[offset] ^= 1;
-        assert_eq!(server.preparse(&mutated).err(), Some(expected));
+        assert_eq!(support::preparse(&server, &mutated).err(), Some(expected));
     }
 
     for offset in [5, 6] {
         let mut empty_id = envelope.clone();
         empty_id[offset] = 0;
         assert_eq!(
-            server.preparse(&empty_id).err(),
+            support::preparse(&server, &empty_id).err(),
             Some(Error::MalformedEnvelope)
         );
     }
@@ -209,37 +202,27 @@ fn every_bad_part_of_the_encapsulated_key_gives_one_error() -> Result<(), Error>
         .protect(&request(Method::Post, b"request"))?
         .into_parts();
     let enc = 21 + KEY_ID.len() + PSK_ID.len();
+    let start = server
+        .stream_start_length(&envelope)?
+        .ok_or(Error::MalformedEnvelope)?;
     for (name, at, change) in [
         ("ML-KEM part", enc + 9, 1),
         ("form of the point", enc + 1568, 6),
         ("point not on the curve", enc + 1664, 1),
-        ("tag", envelope.len() - 1, 1),
+        ("tag of START", start - 1, 1),
     ] {
         let mut changed = envelope.clone();
         changed[at] ^= change;
-        let result = server
-            .preparse(&changed)
-            .and_then(|request| server.authenticate(request.token, PSK));
+        let result = support::preparse(&server, &changed)
+            .and_then(|request| request.authenticate(&server, PSK));
         assert_eq!(result.err(), Some(Error::AuthenticationFailed), "{name}");
     }
-    Ok(())
-}
-
-#[test]
-fn one_shot_preparse_bounds_wire_before_it_clones() -> Result<(), Error> {
-    let limits = Limits {
-        max_body_len: 32,
-        ..Limits::default()
-    };
-    let (_, server) = engines_with_limits(limits)?;
-    let oversized = vec![0_u8; 50_000];
+    // A later record fails when the server reads it, after replay admission.
+    let mut changed = envelope.clone();
+    changed[envelope.len() - 1] ^= 1;
     assert_eq!(
-        server.preparse(&oversized).err(),
-        Some(Error::LimitExceeded)
-    );
-    assert_eq!(
-        server.preparse_owned(oversized).err(),
-        Some(Error::LimitExceeded)
+        support::open(&server, &changed, PSK).err(),
+        Some(Error::AuthenticationFailed)
     );
     Ok(())
 }
@@ -508,11 +491,9 @@ fn invalid_http_values_are_rejected() -> Result<(), Error> {
 
     let protected = client.protect(&request(Method::Post, b"body"))?;
     let (envelope, _) = protected.into_parts();
-    let preparsed = server.preparse(&envelope)?;
-    let authenticated = server.authenticate(preparsed.token, PSK)?;
-    let opened = authenticated
-        .token
-        .admit(authenticated.replay.decision(true))?;
+    let preparsed = support::preparse(&server, &envelope)?;
+    let authenticated = preparsed.authenticate(&server, PSK)?;
+    let opened = authenticated.admit(true)?;
     assert_eq!(
         opened.response.protect_finite(&response(199)).err(),
         Some(Error::InvalidConfiguration)

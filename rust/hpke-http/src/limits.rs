@@ -21,8 +21,9 @@ pub const HARD_MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// which must be at least one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
-    /// Largest body of a complete request, a finite reply, or an SSE block. A
-    /// complete request must also fit `max_request_bytes`. Default: 8 MiB.
+    /// Largest body that the engine holds whole: a finite reply, an SSE block, and the
+    /// request body of `Client::protect` and `StreamRequestOpener::read_to_end`. A
+    /// request must also fit `max_request_bytes`. Default: 8 MiB.
     pub max_body_len: usize,
     /// Largest sum of header name and value bytes in one message. Default: 16 KiB.
     pub max_header_bytes: usize,

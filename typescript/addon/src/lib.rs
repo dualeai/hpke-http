@@ -88,19 +88,9 @@ fn size(value: usize) -> Result<u32> {
     u32::try_from(value).map_err(|_| fail(engine::Error::LimitExceeded))
 }
 
-#[napi(js_name = "engine_version")]
-pub fn engine_version() -> &'static str {
-    engine::build_info().version
-}
-
-#[napi(js_name = "protocol_id")]
-pub fn protocol_id() -> &'static str {
-    engine::build_info().protocol
-}
-
-#[napi(js_name = "binding_abi")]
-pub fn binding_abi() -> u32 {
-    engine::build_info().binding_abi
+#[napi]
+pub fn facts() -> String {
+    boundary::facts()
 }
 
 #[napi]
@@ -555,22 +545,6 @@ impl Server {
         Ok(optional(record.map(Uint8Array::from)))
     }
 
-    #[napi(catch_unwind)]
-    pub fn preparse(&self, envelope: &[u8]) -> Result<PreparsedRequest> {
-        let request = live(&self.0)?.preparse(envelope).map_err(fail)?;
-        Ok(PreparsedRequest {
-            psk_id: request.credential.psk_id,
-            token: Some(request.token),
-        })
-    }
-
-    #[napi(js_name = "max_complete_envelope_len")]
-    #[allow(clippy::cast_precision_loss)]
-    pub fn max_complete_envelope_len(&self) -> Result<f64> {
-        let length = live(&self.0)?.max_complete_envelope_len().map_err(fail)?;
-        Ok(length as f64)
-    }
-
     #[napi(catch_unwind, js_name = "stream_start_length")]
     pub fn stream_start_length(&self, input: &[u8]) -> Result<Either<u32, Undefined>> {
         let length = live(&self.0)?.stream_start_length(input).map_err(fail)?;
@@ -589,42 +563,6 @@ impl Server {
     #[napi]
     pub fn free(&mut self) {
         self.0 = None;
-    }
-}
-
-#[napi]
-pub struct PreparsedRequest {
-    psk_id: Vec<u8>,
-    token: Option<engine::StartToken>,
-}
-
-#[napi]
-impl PreparsedRequest {
-    #[napi(getter, js_name = "psk_id")]
-    pub fn psk_id(&self) -> Uint8Array<&[u8]> {
-        self.psk_id.as_slice().into()
-    }
-
-    #[napi(catch_unwind)]
-    pub fn authenticate(
-        &mut self,
-        server: &Server,
-        psk: &[u8],
-        now_unix_s: f64,
-    ) -> Result<AuthenticatedRequest> {
-        let token = take(&mut self.token)?;
-        let request = live(&server.0)?
-            .authenticate_at(token, psk, unix_seconds(now_unix_s)?)
-            .map_err(fail)?;
-        Ok(AuthenticatedRequest {
-            replay: request.replay,
-            token: Some(request.token),
-        })
-    }
-
-    #[napi]
-    pub fn free(&mut self) {
-        self.token = None;
     }
 }
 
@@ -656,39 +594,6 @@ impl PreparsedStreamRequest {
             replay: request.replay,
             token: Some(request.token),
         })
-    }
-
-    #[napi]
-    pub fn free(&mut self) {
-        self.token = None;
-    }
-}
-
-#[napi]
-pub struct AuthenticatedRequest {
-    replay: engine::ReplayRequest,
-    token: Option<engine::ReplayToken>,
-}
-
-#[napi]
-impl AuthenticatedRequest {
-    #[napi(getter, js_name = "replay_id")]
-    pub fn replay_id(&self) -> Uint8Array {
-        self.replay.id.to_vec().into()
-    }
-
-    #[napi(getter, js_name = "retain_until_exclusive")]
-    #[allow(clippy::cast_precision_loss)]
-    pub fn retain_until_exclusive(&self) -> f64 {
-        self.replay.retain_until_exclusive as f64
-    }
-
-    #[napi(catch_unwind)]
-    pub fn admit(&mut self, accepted: bool, now_unix_s: f64) -> Result<OpenedRequest> {
-        let opened = take(&mut self.token)?
-            .admit_at(self.replay.decision(accepted), unix_seconds(now_unix_s)?)
-            .map_err(fail)?;
-        OpenedRequest::from_engine(opened.request, opened.response)
     }
 
     #[napi]
@@ -789,16 +694,19 @@ impl OpenedStreamRequest {
         })
     }
 
+    #[napi(catch_unwind, js_name = "read_to_end")]
+    pub fn read_to_end(&mut self, rest: &[u8]) -> Result<RequestBody> {
+        let (body, capability) = take(&mut self.reader)?.read_to_end(rest).map_err(fail)?;
+        Ok(RequestBody {
+            body,
+            right: Some(capability),
+        })
+    }
+
     #[napi(catch_unwind, js_name = "finish_eof")]
-    pub fn finish_eof(&mut self) -> Result<OpenedRequest> {
+    pub fn finish_eof(&mut self) -> Result<ResponseRight> {
         let capability = take(&mut self.reader)?.finish_eof().map_err(fail)?;
-        // The head moves to the new object, so that its fields stay true.
-        Ok(OpenedRequest {
-            method: self.method,
-            authority: std::mem::take(&mut self.authority),
-            path: std::mem::take(&mut self.path),
-            headers_json: std::mem::take(&mut self.headers_json),
-            body: Vec::new(),
+        Ok(ResponseRight {
             response: Some(capability),
         })
     }
@@ -840,57 +748,43 @@ impl RequestFeed {
     }
 }
 
+/// The whole checked body of one request, and its response right.
 #[napi]
 #[derive(Default)]
-pub struct OpenedRequest {
-    method: &'static str,
-    authority: String,
-    path: String,
-    headers_json: String,
+pub struct RequestBody {
     body: Vec<u8>,
+    right: Option<engine::ResponseCapability>,
+}
+
+#[napi]
+impl RequestBody {
+    #[napi(getter)]
+    pub fn body(&self) -> Uint8Array<&[u8]> {
+        self.body.as_slice().into()
+    }
+
+    #[napi(js_name = "take_right")]
+    pub fn take_right(&mut self) -> Result<ResponseRight> {
+        Ok(ResponseRight {
+            response: Some(take(&mut self.right)?),
+        })
+    }
+
+    #[napi]
+    pub fn free(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// The right of one checked request to send one protected reply.
+#[napi]
+#[derive(Default)]
+pub struct ResponseRight {
     response: Option<engine::ResponseCapability>,
 }
 
-impl OpenedRequest {
-    fn from_engine(request: engine::Request, response: engine::ResponseCapability) -> Result<Self> {
-        Ok(Self {
-            method: request.method.as_str(),
-            authority: text(request.authority)?,
-            path: text(request.path)?,
-            headers_json: serialize_headers(&request.headers)?,
-            body: request.body,
-            response: Some(response),
-        })
-    }
-}
-
 #[napi]
-impl OpenedRequest {
-    #[napi(getter)]
-    pub fn method(&self) -> &str {
-        self.method
-    }
-
-    #[napi(getter)]
-    pub fn authority(&self) -> &str {
-        &self.authority
-    }
-
-    #[napi(getter)]
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    #[napi(getter, js_name = "headers_json")]
-    pub fn headers_json(&self) -> &str {
-        &self.headers_json
-    }
-
-    #[napi(js_name = "take_body")]
-    pub fn take_body(&mut self) -> Uint8Array {
-        std::mem::take(&mut self.body).into()
-    }
-
+impl ResponseRight {
     #[napi(catch_unwind, js_name = "protect_response")]
     pub fn protect_response(
         &mut self,

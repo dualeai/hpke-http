@@ -105,6 +105,8 @@ exclude = ["src/**/__pycache__", "src/**/*.pyc"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The benchmarks read the test helpers of the tests package.
+pythonpath = ["."]
 asyncio_mode = "auto"
 addopts = [
     "--cov=hpke_http",            # Package name

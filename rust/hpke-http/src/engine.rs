@@ -11,8 +11,8 @@ use crate::{
     CLOCK_SKEW_SECS, Error, HARD_MAX_ID_LEN, HARD_MAX_REQUEST_BYTES, Limits, Method,
     REQUEST_LIFETIME_SECS, ServerKey,
     codec::{
-        ENC_LEN, REQUEST_FIXED_LEN, RESPONSE_NONCE_LEN, TAG_LEN, encode_request_header,
-        parse_stream_start, stream_start_length,
+        ENC_LEN, RESPONSE_NONCE_LEN, TAG_LEN, encode_request_header, parse_stream_start,
+        stream_start_length,
     },
     compression,
     crypto::{Active, Backend, Secret, random},
@@ -176,30 +176,6 @@ pub struct CredentialRequest {
     pub psk_id: Vec<u8>,
 }
 
-/// Result of the bounded public preparse stage.
-#[must_use]
-pub struct PreparsedRequest {
-    /// Input for the host credential resolver.
-    pub credential: CredentialRequest,
-    /// One-use input to [`Server::authenticate`].
-    pub token: StartToken,
-}
-
-/// Opaque one-use continuation after public preparse.
-#[must_use]
-pub struct StartToken {
-    envelope: Vec<u8>,
-}
-
-impl fmt::Debug for StartToken {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("StartToken")
-            .field("envelope_len", &self.envelope.len())
-            .finish()
-    }
-}
-
 /// Stable request identifier passed to an atomic replay-admission provider.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ReplayRequest {
@@ -242,82 +218,6 @@ pub struct ReplayDecision {
     id: [u8; 32],
     retain_until_exclusive: u64,
     admitted: bool,
-}
-
-/// Result of authentication, paused before replay admission and plaintext release.
-#[must_use]
-pub struct AuthenticatedRequest {
-    /// Input for an atomic replay-admission provider.
-    pub replay: ReplayRequest,
-    /// One-use input to [`ReplayToken::admit`].
-    pub token: ReplayToken,
-}
-
-/// Opaque one-use continuation after request authentication.
-#[must_use]
-pub struct ReplayToken {
-    replay: ReplayRequest,
-    request: Request,
-    response: ResponseCapability,
-}
-
-impl fmt::Debug for ReplayToken {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ReplayToken")
-            .field("replay_id", &self.replay.id)
-            .field(
-                "retain_until_exclusive",
-                &self.replay.retain_until_exclusive,
-            )
-            .field("request", &"[REDACTED]")
-            .finish_non_exhaustive()
-    }
-}
-
-impl ReplayToken {
-    /// Apply one atomic replay decision before its deadline, then release the
-    /// authenticated request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::ReplayDecisionMismatch`] when the decision belongs to a
-    /// different request, [`Error::ReplayRejected`] when the provider denies
-    /// admission, [`Error::InvalidRequestTime`] at or after the deadline, or
-    /// [`Error::ClockUnavailable`] when the platform clock cannot be read.
-    pub fn admit(self, decision: ReplayDecision) -> Result<OpenedRequest, Error> {
-        self.admit_at(decision, unix_time_seconds()?)
-    }
-
-    /// Apply one replay decision at a caller-supplied trusted Unix time.
-    ///
-    /// Use this with your own trusted clock, or for tests at a fixed time. Other
-    /// callers use [`Self::admit`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Self::admit`], without the clock error.
-    pub fn admit_at(
-        self,
-        decision: ReplayDecision,
-        now_unix_s: u64,
-    ) -> Result<OpenedRequest, Error> {
-        self.replay.check(decision, now_unix_s)?;
-        Ok(OpenedRequest {
-            request: self.request,
-            response: self.response,
-        })
-    }
-}
-
-/// A fully authenticated request and its one-use response capability.
-#[must_use]
-pub struct OpenedRequest {
-    /// Verified request data. The host checks its logical target policy before
-    /// dispatch.
-    pub request: Request,
-    /// One-use capability bound to this request.
-    pub response: ResponseCapability,
 }
 
 /// A server with one advertised key and other accepted keys.
@@ -405,137 +305,11 @@ impl Server {
         self.advertised.record.as_deref()
     }
 
-    /// Return the largest complete request envelope accepted by `preparse`.
-    ///
-    /// Bindings use this limit before they copy a complete envelope.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::LimitExceeded`] if the size cannot fit in `usize`.
-    pub fn max_complete_envelope_len(&self) -> Result<usize, Error> {
-        max_complete_envelope_len(self.limits)
-    }
-
-    /// Parse bounded public fields from a supplied complete envelope.
-    /// An HTTP host first reads the outer body through real EOF; this method
-    /// cannot observe transport EOF itself.
-    ///
-    /// # Errors
-    ///
-    /// Returns a parse, limit, version, suite, or server key error.
-    pub fn preparse(&self, envelope: &[u8]) -> Result<PreparsedRequest, Error> {
-        let credential = self.preparse_credential(envelope)?;
-        Ok(PreparsedRequest {
-            credential,
-            token: StartToken {
-                envelope: envelope.to_vec(),
-            },
-        })
-    }
-
-    /// Parse an owned envelope without cloning its complete ciphertext.
-    ///
-    /// Bindings which already own their input can move it into the one-shot
-    /// credential-resolution token. The same bounded public checks run before
-    /// the token is created. An HTTP host first reads the outer body through
-    /// real EOF; this method cannot observe transport EOF itself.
-    ///
-    /// # Errors
-    ///
-    /// Returns a parse, limit, version, suite, or server key error.
-    pub fn preparse_owned(&self, envelope: Vec<u8>) -> Result<PreparsedRequest, Error> {
-        let credential = self.preparse_credential(&envelope)?;
-        Ok(PreparsedRequest {
-            credential,
-            token: StartToken { envelope },
-        })
-    }
-
-    fn preparse_credential(&self, envelope: &[u8]) -> Result<CredentialRequest, Error> {
-        if envelope.len() > self.max_complete_envelope_len()? {
-            return Err(Error::LimitExceeded);
-        }
-        self.credential_for(self.start_of(envelope)?)
-    }
-
-    /// The public prefix and START of a complete envelope.
-    fn start_of<'a>(&self, envelope: &'a [u8]) -> Result<&'a [u8], Error> {
-        self.stream_start_length(envelope)?
-            .and_then(|length| envelope.get(..length))
-            .ok_or(Error::MalformedEnvelope)
-    }
-
     fn credential_for(&self, first: &[u8]) -> Result<CredentialRequest, Error> {
         let parsed = parse_stream_start(first, max_stream_start_ciphertext(self.limits))?;
         self.private_key_for(parsed.key_id)?;
         Ok(CredentialRequest {
             psk_id: parsed.psk_id.to_vec(),
-        })
-    }
-
-    /// Authenticate and parse the full request, then pause before replay admission.
-    ///
-    /// Plaintext stays inside the returned opaque token until admission.
-    ///
-    /// # Errors
-    ///
-    /// Returns a credential, server key, parse, limit, authentication, request
-    /// time, or clock error.
-    pub fn authenticate(
-        &self,
-        token: StartToken,
-        psk: &[u8],
-    ) -> Result<AuthenticatedRequest, Error> {
-        self.authenticate_at(token, psk, unix_time_seconds()?)
-    }
-
-    /// Authenticate at an injected Unix time, then pause before replay admission.
-    ///
-    /// # Errors
-    ///
-    /// Returns a credential, server key, parse, limit, authentication, or request
-    /// time error.
-    pub fn authenticate_at(
-        &self,
-        token: StartToken,
-        psk: &[u8],
-        now_unix_s: u64,
-    ) -> Result<AuthenticatedRequest, Error> {
-        let StartToken { envelope } = token;
-        let first = self.start_of(&envelope)?.to_vec();
-        let first_len = first.len();
-        let AuthenticatedStreamRequest { replay, token } =
-            self.authenticate_stream_at(StreamStartToken { first }, psk, now_unix_s)?;
-        let StreamReplayToken {
-            head, mut reader, ..
-        } = token;
-        let mut body = Vec::new();
-        let mut remaining = &envelope[first_len..];
-        while !remaining.is_empty() {
-            let (used, record) = reader.feed(remaining)?;
-            remaining = &remaining[used..];
-            if let Some(StreamRequestRecord::Data(part)) = record {
-                if part.len() > self.limits.max_body_len.saturating_sub(body.len()) {
-                    return Err(Error::LimitExceeded);
-                }
-                body.extend_from_slice(&part);
-            }
-        }
-        let response = reader.finish_eof()?;
-        let request = Request {
-            method: head.method,
-            authority: head.authority,
-            path: head.path,
-            headers: head.headers,
-            body,
-        };
-        Ok(AuthenticatedRequest {
-            replay,
-            token: ReplayToken {
-                replay,
-                request,
-                response,
-            },
         })
     }
 }
@@ -667,7 +441,17 @@ fn validate_id(identifier: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_credential(psk: &[u8], psk_id: &[u8]) -> Result<(), Error> {
+/// Check the settings of a client before it has a server key.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidConfiguration`] if [`Client::new`] refuses these values.
+pub fn check_client(psk: &[u8], psk_id: &[u8], limits: Limits) -> Result<(), Error> {
+    validate_credential(psk, psk_id)?;
+    limits.validate().map(|_| ())
+}
+
+pub(crate) fn validate_credential(psk: &[u8], psk_id: &[u8]) -> Result<(), Error> {
     validate_id(psk_id)?;
     if psk.len() < hpke::MIN_PSK_LEN || psk == psk_id {
         return Err(Error::InvalidConfiguration);
@@ -730,26 +514,6 @@ pub(crate) fn derive_response_key_nonce(
 /// method, and the other lengths.
 fn max_stream_start_ciphertext(limits: Limits) -> usize {
     limits.max_header_bytes + limits.max_target_len + limits.max_header_count * 16 + 256 + TAG_LEN
-}
-
-/// The worst case has one clear byte in each DATA record. This bound also counts the coded bytes of
-/// a record as at most its clear bytes. A peer that sends zstd frames longer than their content can go
-/// over the bound, and `preparse` then refuses the envelope with `LimitExceeded`.
-fn max_complete_envelope_len(limits: Limits) -> Result<usize, Error> {
-    let records = limits
-        .max_body_len
-        .min(usize::try_from(STREAM_MAX_DATA_RECORDS).map_err(|_| Error::LimitExceeded)?);
-    let data_overhead = records
-        .checked_mul(4 + 2 + TAG_LEN)
-        .ok_or(Error::LimitExceeded)?;
-    REQUEST_FIXED_LEN
-        .checked_add(2 * HARD_MAX_ID_LEN)
-        .and_then(|length| length.checked_add(ENC_LEN + 4))
-        .and_then(|length| length.checked_add(max_stream_start_ciphertext(limits)))
-        .and_then(|length| length.checked_add(limits.max_body_len))
-        .and_then(|length| length.checked_add(data_overhead))
-        .and_then(|length| length.checked_add(4 + 1 + TAG_LEN))
-        .ok_or(Error::LimitExceeded)
 }
 
 fn stream_request_info(header: &[u8]) -> Vec<u8> {
@@ -926,15 +690,23 @@ impl StreamReplayToken {
     /// Apply the replay result before plaintext or DATA is released.
     ///
     /// # Errors
-    /// Returns the errors of [`ReplayToken::admit`].
+    ///
+    /// Returns [`Error::ReplayDecisionMismatch`] when the decision belongs to a
+    /// different request, [`Error::ReplayRejected`] when the provider denies
+    /// admission, [`Error::InvalidRequestTime`] at or after the deadline, or
+    /// [`Error::ClockUnavailable`] when the platform clock cannot be read.
     pub fn admit(self, decision: ReplayDecision) -> Result<OpenedStreamRequest, Error> {
         self.admit_at(decision, unix_time_seconds()?)
     }
 
     /// Apply the replay result at a caller-supplied trusted Unix time.
     ///
+    /// Use this with your own trusted clock, or for tests at a fixed time. Other
+    /// callers use [`Self::admit`].
+    ///
     /// # Errors
-    /// Returns the errors of [`ReplayToken::admit_at`].
+    ///
+    /// Returns the errors of [`Self::admit`], without the clock error.
     pub fn admit_at(
         self,
         decision: ReplayDecision,
@@ -956,6 +728,44 @@ pub struct OpenedStreamRequest {
     pub head: RequestHead,
     /// Checks each DATA part before it is released.
     pub reader: StreamRequestOpener,
+}
+
+/// Test support: a whole request through the one server path at a fixed time.
+#[cfg(test)]
+pub(crate) struct OpenedWhole {
+    pub(crate) replay: ReplayRequest,
+    pub(crate) request: Request,
+    pub(crate) response: ResponseCapability,
+}
+
+#[cfg(test)]
+pub(crate) fn open_whole_at(
+    server: &Server,
+    wire: &[u8],
+    psk: &[u8],
+    now_unix_s: u64,
+) -> Result<OpenedWhole, Error> {
+    let first = server
+        .stream_start_length(wire)?
+        .and_then(|length| wire.get(..length))
+        .ok_or(Error::MalformedEnvelope)?;
+    let parsed = server.preparse_stream(first)?;
+    let checked = server.authenticate_stream_at(parsed.token, psk, now_unix_s)?;
+    let replay = checked.replay;
+    let OpenedStreamRequest { head, reader } =
+        checked.token.admit_at(replay.decision(true), now_unix_s)?;
+    let (body, response) = reader.read_to_end(&wire[first.len()..])?;
+    Ok(OpenedWhole {
+        replay,
+        request: Request {
+            method: head.method,
+            authority: head.authority,
+            path: head.path,
+            headers: head.headers,
+            body,
+        },
+        response,
+    })
 }
 
 /// One checked upload record.
@@ -1004,6 +814,41 @@ impl StreamRequestOpener {
             self.frame.clear();
         }
         result
+    }
+
+    /// Read a body that the host holds whole: `rest` is each byte after START, up to
+    /// real outer EOF. Then check END. Use this or [`Self::feed`], not both.
+    /// The clear body must fit `Limits::max_body_len` of the server, because it
+    /// stays in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfiguration`] after a call of [`Self::feed`],
+    /// [`Error::LimitExceeded`] for a larger body, and the errors of [`Self::feed`]
+    /// and [`Self::finish_eof`].
+    pub fn read_to_end(mut self, rest: &[u8]) -> Result<(Vec<u8>, ResponseCapability), Error> {
+        let max_body_len = match &self.live {
+            Some((_, material)) => material.limits.max_body_len,
+            None => return Err(Error::MalformedEnvelope),
+        };
+        // The parts that `feed` released would be missing from the body.
+        if self.data_records != 0 || !self.frame.is_empty() || self.ended {
+            return Err(Error::InvalidConfiguration);
+        }
+        let mut body = Vec::new();
+        let mut remaining = rest;
+        while !remaining.is_empty() {
+            let (used, record) = self.feed(remaining)?;
+            remaining = &remaining[used..];
+            if let Some(StreamRequestRecord::Data(part)) = record {
+                // Check before the copy: a small zstd record can decode to many bytes.
+                if part.len() > max_body_len.saturating_sub(body.len()) {
+                    return Err(Error::LimitExceeded);
+                }
+                body.extend_from_slice(&part);
+            }
+        }
+        Ok((body, self.finish_eof()?))
     }
 
     fn feed_inner(&mut self, input: &[u8]) -> Result<(usize, Option<StreamRequestRecord>), Error> {
@@ -1060,7 +905,8 @@ impl StreamRequestOpener {
 
 impl Server {
     /// Return the size in bytes of the public prefix and the START frame together.
-    /// Returns `None` if `input` is too short to know it.
+    /// Returns `None` if `input` is too short to know it. The size can be larger
+    /// than `input`: then collect more bytes first.
     ///
     /// # Errors
     /// Returns a parse, version, suite, or size error.
@@ -1084,8 +930,12 @@ impl Server {
 
     /// Authenticate START, then pause before replay admission.
     ///
+    /// The plaintext of START stays inside the returned token until admission.
+    ///
     /// # Errors
-    /// Returns the errors of [`Server::authenticate`].
+    ///
+    /// Returns a credential, server key, parse, limit, authentication, request
+    /// time, or clock error.
     pub fn authenticate_stream(
         &self,
         token: StreamStartToken,
@@ -1097,7 +947,8 @@ impl Server {
     /// Authenticate START at a caller-supplied trusted Unix time.
     ///
     /// # Errors
-    /// Returns the errors of [`Server::authenticate_at`].
+    ///
+    /// Returns the errors of [`Self::authenticate_stream`], without the clock error.
     pub fn authenticate_stream_at(
         &self,
         token: StreamStartToken,
@@ -1331,9 +1182,13 @@ mod stream_tests {
         Ok(())
     }
 
-    /// The smallest records give the largest request for one body size.
+    fn open(server: &Server, wire: &[u8], psk: &[u8]) -> Result<super::OpenedWhole, Error> {
+        super::open_whole_at(server, wire, psk, unix_time_seconds()?)
+    }
+
+    /// The smallest records still give the whole body.
     #[test]
-    fn the_envelope_limit_has_room_for_one_record_per_byte() -> Result<(), Error> {
+    fn a_body_of_one_byte_records_reads_to_the_end() -> Result<(), Error> {
         let size = 10_000;
         let (client, server) = pair(Limits {
             max_body_len: size,
@@ -1346,10 +1201,7 @@ mod stream_tests {
             wire.extend(records.seal(STREAM_DATA, Some(RAW), b"x")?);
         }
         wire.extend(records.seal(STREAM_END, None, b"")?);
-        let parsed = server.preparse(&wire)?;
-        let checked = server.authenticate(parsed.token, PSK)?;
-        let opened = checked.token.admit(checked.replay.decision(true))?;
-        assert_eq!(opened.request.body, vec![b'x'; size]);
+        assert_eq!(open(&server, &wire, PSK)?.request.body, vec![b'x'; size]);
         Ok(())
     }
 
@@ -1381,13 +1233,12 @@ mod stream_tests {
         };
         for public_key in [&old_public, &new_public] {
             let protected = client(public_key)?.protect(&request)?;
-            let preparsed = server.preparse(protected.envelope())?;
-            let _authenticated = server.authenticate(preparsed.token, psk)?;
+            open(&server, protected.envelope(), psk)?;
         }
         let unknown = generate_key_pair(b"unknown")?;
         let protected = client(unknown.public_key())?.protect(&request)?;
         assert_eq!(
-            server.preparse(protected.envelope()).err(),
+            open(&server, protected.envelope(), psk).err(),
             Some(Error::UnknownRecipientKey)
         );
         // The same ID twice, in both positions.

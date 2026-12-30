@@ -13,6 +13,7 @@ from hpke_http.middleware import PinnedKey
 from hpke_http.middleware.httpx import DiscoveredEndpoint, HPKEAsyncClient
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import RESPONSE_MEDIA_TYPE
+from tests.stream_request import open_stream_request
 
 pytestmark = pytest.mark.benchmark
 
@@ -28,7 +29,7 @@ def test_httpx_adapter_roundtrip(benchmark: Any, mode: Literal["pin", "discover"
     async def transport(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
             return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=record)
-        opened = server.preparse(await request.aread()).authenticate(psk).admit(accepted=True)
+        opened = open_stream_request(server, await request.aread(), psk)
         envelope = opened.protect_response(Response(status=200, body=b"ok"))
         return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=envelope)
 

@@ -4,30 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 
+from hpke_http import _native
 from hpke_http.protocol import Header
 
-REQUEST_MEDIA_TYPE = "message/hpke-http-request"
-RESPONSE_MEDIA_TYPE = "message/hpke-http-response"
+REQUEST_MEDIA_TYPE = _native.REQUEST_MEDIA_TYPE
+RESPONSE_MEDIA_TYPE = _native.RESPONSE_MEDIA_TYPE
 
 _OUTER_OK_STATUS = 200
-_NON_FORWARDABLE_FIELDS = frozenset(
-    {
-        "connection",
-        "expect",
-        "host",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authentication-info",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    }
-)
-# The HTTP library sets Accept-Encoding, but a logical reply has no content coding.
-_REQUEST_ONLY_NON_FORWARDABLE_FIELDS = frozenset({"accept-encoding"})
+_CONNECTION_FIELDS = frozenset(_native.CONNECTION_FIELDS)  # The engine refuses these names.
 
 
 class TransportError(RuntimeError):
@@ -42,9 +26,9 @@ class TransportError(RuntimeError):
     ``discovery_response``, or ``discovery_expired``. The last code means a
     lease ended before POST START was sent. A key record that no trusted root
     signed gives ``untrusted_key``. Other record faults are ``expired_key`` and
-    ``unsupported_key_record``. With a key from a GET, ``discovery_response``
-    also means that the engine refused a field of the app request, such as a
-    path with ``%2F``.
+    ``unsupported_key_record``. A field of the app request that the engine
+    refuses, such as a path with ``%2F``, gives ``ProtocolError`` with the
+    code ``invalid_configuration`` for each kind of key.
 
     ``status_code`` is set only for ``outer_status`` and ``discovery_status``.
     Protocol failures, including request body and response limits, use
@@ -59,12 +43,13 @@ class TransportError(RuntimeError):
 
 def filter_request_headers(fields: Iterable[tuple[str, str]]) -> tuple[Header, ...]:
     """Drop transport fields and ``Accept-Encoding``. Keep the order of the other fields."""
-    return _filter_headers(fields, _NON_FORWARDABLE_FIELDS | _REQUEST_ONLY_NON_FORWARDABLE_FIELDS)
+    # The HTTP library sets Accept-Encoding, but a logical reply has no content coding.
+    return _filter_headers(fields, _CONNECTION_FIELDS | {"accept-encoding"})
 
 
 def filter_response_headers(fields: Iterable[tuple[str, str]]) -> tuple[Header, ...]:
     """Drop response transport fields while preserving response metadata."""
-    return _filter_headers(fields, _NON_FORWARDABLE_FIELDS)
+    return _filter_headers(fields, _CONNECTION_FIELDS)
 
 
 def _filter_headers(fields: Iterable[tuple[str, str]], denied: frozenset[str]) -> tuple[Header, ...]:

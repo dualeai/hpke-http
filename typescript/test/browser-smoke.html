@@ -11,6 +11,7 @@
     generateKeyPair,
     initialize,
   } from "../dist/browser.js";
+  import { openWhole } from "./whole-request.mjs";
 
   const text = new TextEncoder();
   let hpkeFetch;
@@ -43,10 +44,7 @@
       pskId,
       fetch: async (input, init) => {
         const outer = new Request(input, init);
-        const opened = server
-          .preparse(new Uint8Array(await outer.arrayBuffer()))
-          .authenticate(psk)
-          .admit({ accepted: true });
+        const opened = openWhole(server, new Uint8Array(await outer.arrayBuffer()), psk);
         if (["/browser-sse", "/browser-late", "/browser-abort"].includes(opened.request.path)) {
           const writer = opened.startResponse(200, [
             { name: "content-type", value: "text/event-stream; charset=utf-8" },
@@ -103,8 +101,7 @@
       limits: { maxBodyLength: 1, maxRequestBytes: 128 * 1024 },
       fetch: async (input, init) => {
         const outer = new Request(input, init);
-        const opened = server.preparse(new Uint8Array(await outer.arrayBuffer()))
-          .authenticate(psk).admit({ accepted: true });
+        const opened = openWhole(server, new Uint8Array(await outer.arrayBuffer()), psk);
         if (new TextDecoder().decode(opened.request.body) !== "overflow-check") {
           throw new Error("browser stream lost the buffered prefix");
         }

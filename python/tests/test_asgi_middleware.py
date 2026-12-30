@@ -910,6 +910,34 @@ async def test_asgi_middleware_refuses_an_app_body_that_is_not_bytes(body: objec
 
 
 @pytest.mark.asyncio
+async def test_a_request_in_single_bytes_opens_and_a_bad_start_stops_at_once() -> None:
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    with _exchange(app) as (middleware, protected):
+        reads = 0
+
+        def bytes_of(data: bytes) -> Receive:
+            async def receive() -> Message:
+                nonlocal reads
+                if reads == len(data):
+                    await asyncio.Event().wait()  # as a host waits for the peer to leave
+                reads += 1
+                return {"type": "http.request", "body": data[reads - 1 : reads], "more_body": reads < len(data)}
+
+            return receive
+
+        # The first bytes give the format: the server does not read on.
+        messages = await _invoke(middleware, b"", receive=bytes_of(b"XXXX" + protected.envelope[4:]))
+        assert (messages[0]["status"], reads) == (400, 4)
+        reads = 0
+        messages = await _invoke(middleware, b"", receive=bytes_of(protected.envelope))
+        assert reads == len(protected.envelope)
+        assert protected.open_response(cast(bytes, messages[1]["body"])).body == b"ok"
+
+
+@pytest.mark.asyncio
 async def test_asgi_middleware_accepts_none_raw_path() -> None:
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
         await send({"type": "http.response.start", "status": 200, "headers": []})

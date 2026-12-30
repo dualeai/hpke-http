@@ -3,8 +3,9 @@
 use serde_json::Value;
 
 use crate::{
-    Error, HeaderField, Limits, Method, OpenedRequest, ReplayRequest, Request, Response,
-    ResponseMode, Server, crypto::tests::without_entropy,
+    Error, HeaderField, Limits, Method, ReplayRequest, Request, Response, ResponseMode, Server,
+    crypto::tests::without_entropy,
+    engine::{OpenedWhole, open_whole_at},
 };
 
 const CORPUS: &str = include_str!("../tests/vectors/protocol-v4.json");
@@ -27,23 +28,21 @@ fn corpus() -> Value {
 }
 
 /// The corpus and the key files have the same server key.
-fn open(corpus: &Value, envelope: &Value, issued_at: &Value) -> (ReplayRequest, OpenedRequest) {
+fn open(corpus: &Value, envelope: &Value, issued_at: &Value) -> (ReplayRequest, OpenedWhole) {
     let keys: Value = serde_json::from_str(KEYS).unwrap();
     let [private, public] = ["server_private_key_pem", "server_public_key_pem"]
         .map(|name| keys[name].as_str().unwrap());
     let server = Server::new(private, public, Limits::default()).unwrap();
-    let preparsed = server.preparse(&hex(envelope)).unwrap();
+    let wire = hex(envelope);
+    let start = server.stream_start_length(&wire).unwrap().unwrap();
+    let preparsed = server.preparse_stream(&wire[..start]).unwrap();
     assert_eq!(preparsed.credential.psk_id, hex(&corpus["psk_id"]));
     let (psk, now) = (hex(&corpus["psk"]), issued_at.as_u64().unwrap());
-    let checked = server.authenticate_at(preparsed.token, &psk, now).unwrap();
-    let decision = checked.replay.decision(true);
-    (
-        checked.replay,
-        checked.token.admit_at(decision, now).unwrap(),
-    )
+    let opened = open_whole_at(&server, &wire, &psk, now).unwrap();
+    (opened.replay, opened)
 }
 
-fn open_request(corpus: &Value) -> (ReplayRequest, OpenedRequest) {
+fn open_request(corpus: &Value) -> (ReplayRequest, OpenedWhole) {
     open(
         corpus,
         &corpus["request_envelope"],

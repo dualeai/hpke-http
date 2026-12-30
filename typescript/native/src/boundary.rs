@@ -1,6 +1,8 @@
 //! Conversions that the WASM module and the Node add-on share.
 
-use hpke_http::{Error, HeaderField, Limits, Method};
+use hpke_http::{
+    CONNECTION_FIELDS, Error, HeaderField, Limits, MAX_KEY_RECORD_LEN, Method, VERSION,
+};
 
 type NativeHeaders = Vec<(String, String)>;
 
@@ -21,6 +23,14 @@ impl From<Error> for Fault {
 
 pub(crate) fn consumed_error() -> Fault {
     Fault::new("state_consumed", "continuation already consumed")
+}
+
+/// Values of the engine for the TypeScript code, with one space between them: version, largest key
+/// record, default body limit, and the connection fields.
+pub(crate) fn facts() -> String {
+    let max_body_len = Limits::default().max_body_len;
+    let fields = CONNECTION_FIELDS.join(" ");
+    format!("{VERSION} {MAX_KEY_RECORD_LEN} {max_body_len} {fields}")
 }
 
 /// Build checked limits. Missing values use the defaults of the engine.
@@ -46,14 +56,8 @@ pub(crate) fn limits(
 fn request_limit(value: Option<f64>, default: u64) -> Result<u64, Fault> {
     match value {
         None => Ok(default),
-        Some(value)
-            if value.is_finite()
-                && value.fract() == 0.0
-                && (1.0..=4_294_967_296.0).contains(&value) =>
-        {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            Ok(value as u64)
-        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(value) if value >= 0.0 && value.fract() == 0.0 => Ok(value as u64),
         Some(_) => Err(Fault::new(
             "invalid_configuration",
             "invalid request byte limit",

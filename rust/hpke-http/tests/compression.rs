@@ -1,5 +1,7 @@
 //! Native zstd coding applies to clear DATA before encryption.
 
+mod support;
+
 use hpke_http::{
     Client, Error, Limits, Method, Request, Response, Server, ServerKey, generate_key_pair,
 };
@@ -35,11 +37,9 @@ fn request_and_reply_auto_compress_before_encryption() -> Result<(), Error> {
     let clear = request(vec![b'a'; 16 * 1024]);
     let protected = client.protect(&clear)?;
     assert!(protected.envelope().len() < clear.body.len());
-    let parsed = server.preparse(protected.envelope())?;
-    let authenticated = server.authenticate(parsed.token, PSK)?;
-    let opened = authenticated
-        .token
-        .admit(authenticated.replay.decision(true))?;
+    let parsed = support::preparse(&server, protected.envelope())?;
+    let authenticated = parsed.authenticate(&server, PSK)?;
+    let opened = authenticated.admit(true)?;
     assert_eq!(opened.request, clear);
     let reply = Response {
         status: 200,
@@ -72,10 +72,8 @@ fn complete_server_helper_bounds_decoded_body_before_append() -> Result<(), Erro
     let server = Server::new(&private_key, &public_key, server_limits)?;
     let protected = client.protect(&request(vec![b'a'; 128 * 1024]))?;
     assert!(protected.envelope().len() < 4096);
-    let parsed = server.preparse(protected.envelope())?;
-    assert_eq!(
-        server.authenticate(parsed.token, PSK).err(),
-        Some(Error::LimitExceeded)
-    );
+    // The limit applies when the body is read, after replay admission.
+    let checked = support::preparse(&server, protected.envelope())?.authenticate(&server, PSK)?;
+    assert_eq!(checked.admit(true).err(), Some(Error::LimitExceeded));
     Ok(())
 }

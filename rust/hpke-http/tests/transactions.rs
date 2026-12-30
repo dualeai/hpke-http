@@ -1,5 +1,7 @@
 //! End-to-end protocol version 4 transaction and rejection tests.
 
+mod support;
+
 use hpke_http::{
     Client, Error, HeaderField, Limits, Method, Request, Response, Server, ServerKey,
     generate_key_pair,
@@ -51,12 +53,10 @@ fn complete_request_and_response_round_trip() -> Result<(), Error> {
     let protected = client.protect(&request(br#"{"name":"Ada"}"#))?;
     let (envelope, response_token) = protected.into_parts();
 
-    let preparsed = server.preparse(&envelope)?;
-    assert_eq!(preparsed.credential.psk_id, PSK_ID);
-    let authenticated = server.authenticate(preparsed.token, PSK)?;
-    let opened = authenticated
-        .token
-        .admit(authenticated.replay.decision(true))?;
+    let preparsed = support::preparse(&server, &envelope)?;
+    assert_eq!(preparsed.parsed.credential.psk_id, PSK_ID);
+    let authenticated = preparsed.authenticate(&server, PSK)?;
+    let opened = authenticated.admit(true)?;
     assert_eq!(opened.request, request(br#"{"name":"Ada"}"#));
 
     let protected_response = opened.response.protect_finite(&response())?;
@@ -65,16 +65,14 @@ fn complete_request_and_response_round_trip() -> Result<(), Error> {
 }
 
 #[test]
-fn owned_envelope_authenticates_without_changing_the_transaction() -> Result<(), Error> {
+fn a_one_mebibyte_body_round_trips() -> Result<(), Error> {
     let (client, server) = engines()?;
     let expected = request(&vec![0x42; 1024 * 1024]);
     let (envelope, response_token) = client.protect(&expected)?.into_parts();
-    let preparsed = server.preparse_owned(envelope)?;
-    assert_eq!(preparsed.credential.psk_id, PSK_ID);
-    let authenticated = server.authenticate(preparsed.token, PSK)?;
-    let opened = authenticated
-        .token
-        .admit(authenticated.replay.decision(true))?;
+    let preparsed = support::preparse(&server, &envelope)?;
+    assert_eq!(preparsed.parsed.credential.psk_id, PSK_ID);
+    let authenticated = preparsed.authenticate(&server, PSK)?;
+    let opened = authenticated.admit(true)?;
     assert_eq!(opened.request, expected);
     let protected_response = opened.response.protect_finite(&response())?;
     assert_eq!(response_token.open_finite(&protected_response)?, response());
@@ -101,11 +99,9 @@ fn repeated_fields_and_exact_content_lengths_round_trip() -> Result<(), Error> {
     ]);
     let protected = client.protect(&expected_request)?;
     let (envelope, response_token) = protected.into_parts();
-    let preparsed = server.preparse(&envelope)?;
-    let authenticated = server.authenticate(preparsed.token, PSK)?;
-    let opened = authenticated
-        .token
-        .admit(authenticated.replay.decision(true))?;
+    let preparsed = support::preparse(&server, &envelope)?;
+    let authenticated = preparsed.authenticate(&server, PSK)?;
+    let opened = authenticated.admit(true)?;
     assert_eq!(opened.request, expected_request);
 
     let expected_response = Response {
@@ -143,11 +139,9 @@ fn head_and_not_modified_preserve_content_length_metadata() -> Result<(), Error>
             body: Vec::new(),
         })?;
         let (envelope, response_token) = protected.into_parts();
-        let preparsed = server.preparse(&envelope)?;
-        let authenticated = server.authenticate(preparsed.token, PSK)?;
-        let opened = authenticated
-            .token
-            .admit(authenticated.replay.decision(true))?;
+        let preparsed = support::preparse(&server, &envelope)?;
+        let authenticated = preparsed.authenticate(&server, PSK)?;
+        let opened = authenticated.admit(true)?;
         let expected = Response {
             status,
             headers: vec![HeaderField {
@@ -173,11 +167,9 @@ fn empty_request_and_no_content_response_are_authenticated() -> Result<(), Error
         body: Vec::new(),
     })?;
     let (envelope, response_token) = protected.into_parts();
-    let preparsed = server.preparse(&envelope)?;
-    let authenticated = server.authenticate(preparsed.token, PSK)?;
-    let opened = authenticated
-        .token
-        .admit(authenticated.replay.decision(true))?;
+    let preparsed = support::preparse(&server, &envelope)?;
+    let authenticated = preparsed.authenticate(&server, PSK)?;
+    let opened = authenticated.admit(true)?;
     assert_eq!(opened.request.body, b"");
 
     let protected_response = opened.response.protect_finite(&Response {
@@ -197,18 +189,12 @@ fn replay_identity_is_stable_for_a_duplicate_envelope() -> Result<(), Error> {
     let protected = client.protect(&request(b"body"))?;
     let (envelope, _) = protected.into_parts();
 
-    let first = server.preparse(&envelope)?;
-    let first = server.authenticate(first.token, PSK)?;
-    let duplicate = server.preparse(&envelope)?;
-    let duplicate = server.authenticate(duplicate.token, PSK)?;
-    assert_eq!(first.replay, duplicate.replay);
-    assert_eq!(
-        duplicate
-            .token
-            .admit(duplicate.replay.decision(false))
-            .err(),
-        Some(Error::ReplayRejected)
-    );
+    let first = support::preparse(&server, &envelope)?;
+    let first = first.authenticate(&server, PSK)?;
+    let duplicate = support::preparse(&server, &envelope)?;
+    let duplicate = duplicate.authenticate(&server, PSK)?;
+    assert_eq!(first.checked.replay, duplicate.checked.replay);
+    assert_eq!(duplicate.admit(false).err(), Some(Error::ReplayRejected));
     Ok(())
 }
 
@@ -221,30 +207,29 @@ fn authenticated_request_time_bounds_replay_retention() -> Result<(), Error> {
         .envelope()
         .to_vec();
 
-    let accepted = server.preparse(&envelope)?;
-    let accepted = server.authenticate_at(accepted.token, PSK, issued_at + 329)?;
-    assert_eq!(accepted.replay.retain_until_exclusive, issued_at + 330);
+    let accepted = support::preparse(&server, &envelope)?;
+    let accepted = accepted.authenticate_at(&server, PSK, issued_at + 329)?;
+    assert_eq!(
+        accepted.checked.replay.retain_until_exclusive,
+        issued_at + 330
+    );
 
-    let future_at_limit = server.preparse(&envelope)?;
+    let future_at_limit = support::preparse(&server, &envelope)?;
     assert!(
-        server
-            .authenticate_at(future_at_limit.token, PSK, issued_at - 30)
+        future_at_limit
+            .authenticate_at(&server, PSK, issued_at - 30)
             .is_ok()
     );
 
-    let expired = server.preparse(&envelope)?;
+    let expired = support::preparse(&server, &envelope)?;
     assert_eq!(
-        server
-            .authenticate_at(expired.token, PSK, issued_at + 330)
-            .err(),
+        expired.authenticate_at(&server, PSK, issued_at + 330).err(),
         Some(Error::InvalidRequestTime)
     );
 
-    let future = server.preparse(&envelope)?;
+    let future = support::preparse(&server, &envelope)?;
     assert_eq!(
-        server
-            .authenticate_at(future.token, PSK, issued_at - 31)
-            .err(),
+        future.authenticate_at(&server, PSK, issued_at - 31).err(),
         Some(Error::InvalidRequestTime)
     );
     Ok(())
@@ -259,20 +244,15 @@ fn replay_admission_cannot_release_plaintext_at_or_after_expiry() -> Result<(), 
         .envelope()
         .to_vec();
 
-    let before = server.preparse(&envelope)?;
-    let before = server.authenticate_at(before.token, PSK, issued_at)?;
-    let deadline = before.replay.retain_until_exclusive;
-    let _ = before
-        .token
-        .admit_at(before.replay.decision(true), deadline - 1)?;
+    let before = support::preparse(&server, &envelope)?;
+    let before = before.authenticate_at(&server, PSK, issued_at)?;
+    let deadline = before.checked.replay.retain_until_exclusive;
+    let _ = before.admit_at(true, deadline - 1)?;
 
-    let expired = server.preparse(&envelope)?;
-    let expired = server.authenticate_at(expired.token, PSK, issued_at)?;
+    let expired = support::preparse(&server, &envelope)?;
+    let expired = expired.authenticate_at(&server, PSK, issued_at)?;
     assert_eq!(
-        expired
-            .token
-            .admit_at(expired.replay.decision(true), deadline)
-            .err(),
+        expired.admit_at(true, deadline).err(),
         Some(Error::InvalidRequestTime)
     );
     Ok(())
@@ -282,21 +262,29 @@ fn replay_admission_cannot_release_plaintext_at_or_after_expiry() -> Result<(), 
 fn replay_decision_is_bound_to_its_authenticated_request() -> Result<(), Error> {
     let (client, server) = engines()?;
     let first = client.protect(&request(b"first"))?;
-    let first = server.preparse(first.envelope())?;
-    let first = server.authenticate(first.token, PSK)?;
+    let first = support::preparse(&server, first.envelope())?;
+    let first = first.authenticate(&server, PSK)?;
 
     let second = client.protect(&request(b"second"))?;
-    let second = server.preparse(second.envelope())?;
-    let second = server.authenticate(second.token, PSK)?;
+    let second = support::preparse(&server, second.envelope())?;
+    let second = second.authenticate(&server, PSK)?;
 
     assert_eq!(
-        second.token.admit(first.replay.decision(true)).err(),
+        second
+            .checked
+            .token
+            .admit(first.checked.replay.decision(true))
+            .err(),
         Some(Error::ReplayDecisionMismatch)
     );
-    let mut other_deadline = first.replay;
+    let mut other_deadline = first.checked.replay;
     other_deadline.retain_until_exclusive += 1;
     assert_eq!(
-        first.token.admit(other_deadline.decision(true)).err(),
+        first
+            .checked
+            .token
+            .admit(other_deadline.decision(true))
+            .err(),
         Some(Error::ReplayDecisionMismatch)
     );
     Ok(())
@@ -306,10 +294,10 @@ fn replay_decision_is_bound_to_its_authenticated_request() -> Result<(), Error> 
 fn wrong_psk_fails_before_plaintext_release() -> Result<(), Error> {
     let (client, server) = engines()?;
     let protected = client.protect(&request(b"secret body"))?;
-    let preparsed = server.preparse(protected.envelope())?;
+    let preparsed = support::preparse(&server, protected.envelope())?;
     assert_eq!(
-        server
-            .authenticate(preparsed.token, b"wrong credential with enough bytes!!")
+        preparsed
+            .authenticate(&server, b"wrong credential with enough bytes!!")
             .err(),
         Some(Error::AuthenticationFailed)
     );
@@ -323,27 +311,22 @@ fn malformed_and_tampered_envelopes_are_rejected() -> Result<(), Error> {
     let (envelope, _) = protected.into_parts();
 
     assert_eq!(
-        server.preparse(&envelope[..20]).err(),
+        support::preparse(&server, &envelope[..20]).err(),
         Some(Error::MalformedEnvelope)
     );
 
+    // START opens; the server finds the fault when it reads the rest, after admission.
     let mut trailing = envelope.clone();
     trailing.push(0);
-    let preparsed = server.preparse(&trailing)?;
-    assert_eq!(
-        server.authenticate(preparsed.token, PSK).err(),
-        Some(Error::MalformedEnvelope)
-    );
+    let checked = support::preparse(&server, &trailing)?.authenticate(&server, PSK)?;
+    assert_eq!(checked.admit(true).err(), Some(Error::MalformedEnvelope));
 
     let mut tampered = envelope.clone();
     if let Some(last) = tampered.last_mut() {
         *last ^= 1;
     }
-    let preparsed = server.preparse(&tampered)?;
-    assert_eq!(
-        server.authenticate(preparsed.token, PSK).err(),
-        Some(Error::AuthenticationFailed)
-    );
+    let checked = support::preparse(&server, &tampered)?.authenticate(&server, PSK)?;
+    assert_eq!(checked.admit(true).err(), Some(Error::AuthenticationFailed));
     Ok(())
 }
 
@@ -353,11 +336,9 @@ fn each_response_has_a_new_nonce() -> Result<(), Error> {
     let mut nonces = std::collections::HashSet::new();
     for _ in 0..16 {
         let (envelope, _) = client.protect(&request(b"one"))?.into_parts();
-        let preparsed = server.preparse(&envelope)?;
-        let authenticated = server.authenticate(preparsed.token, PSK)?;
-        let opened = authenticated
-            .token
-            .admit(authenticated.replay.decision(true))?;
+        let preparsed = support::preparse(&server, &envelope)?;
+        let authenticated = preparsed.authenticate(&server, PSK)?;
+        let opened = authenticated.admit(true)?;
         let envelope = opened.response.protect_finite(&response())?;
         assert_eq!(&envelope[..5], b"HHRP\x04");
         assert!(nonces.insert(envelope[5..53].to_vec()));
@@ -401,11 +382,9 @@ fn invalid_headers_and_content_lengths_are_rejected_before_protection() -> Resul
     );
 
     let protected = client.protect(&request(b"body"))?;
-    let preparsed = server.preparse(protected.envelope())?;
-    let authenticated = server.authenticate(preparsed.token, PSK)?;
-    let opened = authenticated
-        .token
-        .admit(authenticated.replay.decision(true))?;
+    let preparsed = support::preparse(&server, protected.envelope())?;
+    let authenticated = preparsed.authenticate(&server, PSK)?;
+    let opened = authenticated.admit(true)?;
     assert_eq!(
         opened
             .response

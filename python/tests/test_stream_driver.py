@@ -20,6 +20,7 @@ from hpke_http import (
 )
 from hpke_http.middleware._records import CheckedStream
 from hpke_http.testing import make_local_keys
+from tests.stream_request import open_stream_request
 
 KEY_ID = b"stream-driver"
 PSK = b"a 32-byte minimum driver credential"
@@ -33,7 +34,7 @@ def _response_parts() -> tuple[ResponseOpener, bytes, bytes, bytes]:
         Server(keys.server_private_key, keys.key_record) as server,
     ):
         protected = client.protect(Request(method=Method.GET, authority="api.example.test", path="/events"))
-        opened = server.preparse(protected.envelope).authenticate(PSK).admit(accepted=True)
+        opened = open_stream_request(server, protected.envelope, PSK)
         writer, start = opened.into_sealer(200, (Header("content-type", "text/event-stream"),))
         try:
             first = writer.seal_sse_block(b": ready\n\n")
