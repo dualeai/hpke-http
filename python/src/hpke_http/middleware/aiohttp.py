@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json as json_module
+import re
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -50,6 +51,7 @@ from hpke_http.protocol import (
     Header,
     Limits,
     OpenSocket,
+    ProtocolError,
     SocketHead,
     StateError,
     _as_bytes,  # pyright: ignore[reportPrivateUsage]
@@ -57,6 +59,8 @@ from hpke_http.protocol import (
 from hpke_http.transport import TransportError, filter_request_headers, media_type
 
 _CLIENT_ERROR_STATUS = 400
+# RFC 6455, section 4.1: a subprotocol is a token. A comma would make two of one.
+_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 # Options that add credentials, cookies, or request defaults to the outer requests. A client middleware, a trace
 # hook, and a request class can add credentials; a middleware can also send the one-use sealed body again.
 # Source: https://docs.aiohttp.org/en/stable/client_advanced.html#client-middleware
@@ -382,11 +386,16 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
         Raises:
             HPKEWebSocketRefusedError: If the app or the server refuses the
                 socket with a reply. It is an ``aiohttp.WSServerHandshakeError``.
-            TransportError: For target, key GET, network, and outer WebSocket errors.
-            TimeoutError: If the key GET or the open takes longer than its limit.
-            ProtocolError: For a bad head or a bad answer.
+            TransportError: For a wrong URL, and for a fault of the key GET or the outer
+                WebSocket. See its ``code``.
+            TimeoutError: If the key GET or the opening takes longer than its limit.
+            ProtocolError: If a check of the engine fails, also for a field or a
+                subprotocol that is not valid.
             StateError: If the client or the endpoint is closed.
         """
+        if isinstance(protocols, str):
+            # A string is an iterable of strings too, so a type checker does not find this.
+            raise TypeError("protocols must be a list of names")
         return AwaitableContext(self._connect(url, tuple(protocols), params, headers, open_timeout_s))
 
     async def _connect(
@@ -404,6 +413,8 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
             target = target.update_query(params)
         self._check("GET", str(target))
         fields = filter_request_headers(CIMultiDict[str](headers or ()).items())
+        if len(set(protocols)) != len(protocols) or not all(map(_TOKEN.fullmatch, protocols)):
+            raise ProtocolError("invalid_configuration", "each subprotocol must be a token, and occur once")
         if protocols:
             fields = (*fields, Header("sec-websocket-protocol", ", ".join(protocols)))
         head = SocketHead(target.raw_authority, target.raw_path_qs, fields)

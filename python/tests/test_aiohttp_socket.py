@@ -354,6 +354,16 @@ async def test_an_outer_reply_that_is_no_websocket(status: int) -> None:
     assert calls == 1
 
 
+@pytest.mark.parametrize("protocols", [["chat", "chat"], ["chat,log"], ["chat log"], [""]])
+async def test_the_client_refuses_a_wrong_subprotocol(protocols: list[str], tmp_path: Path) -> None:
+    async with _client(_app(_echo), tmp_path) as (client, _):
+        with pytest.raises(ProtocolError) as captured:
+            await client.ws_connect(LIVE, protocols=protocols)
+        assert captured.value.code == "invalid_configuration"
+        with pytest.raises(TypeError, match="protocols"):
+            await client.ws_connect(LIVE, protocols="chat")
+
+
 async def test_a_websocket_with_no_subprotocol() -> None:
     got: list[aiohttp.WSMessage] = []
 
