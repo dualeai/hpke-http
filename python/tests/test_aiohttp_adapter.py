@@ -30,26 +30,27 @@ from hpke_http import (
     Header,
     Limits,
     ProtocolError,
-    Response,
     Server,
+    StartReader,
     StateError,
     TransportError,
 )
+from hpke_http.middleware._discovery import MAX_KEY_RECORD
 from hpke_http.middleware._shared_key import KeyLease
 from hpke_http.middleware.aiohttp import HPKEClientSession, HPKEEndpoint, HPKEResponse
 from hpke_http.middleware.fastapi import HPKEMiddleware
-from hpke_http.protocol import ProtectedRequest, StreamRequestSealer
+from hpke_http.protocol import RequestWriter, ResponseReader
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE
+from tests.exchange import open_request, refuse
 from tests.local_keys import UNUSED_ROOT, record_body
-from tests.stream_request import open_stream_request
 from tests.test_live_sse import live_host
 from tests.worker_gate import WorkerGate
 
-KEY_ID = b"primary-2026-09"
+KEY_ID = 7
 PSK = b"a 32-byte minimum test credential!"
 PSK_ID = b"tenant-42"
-KEY_RECORD_FIXTURE = Path(__file__).resolve().parents[2] / "rust/hpke-http/tests/vectors/key-discovery-v3.json"
+KEY_RECORD_FIXTURE = Path(__file__).resolve().parents[2] / "rust/hpke-http/tests/vectors/key-discovery-v4.json"
 
 _Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
@@ -105,21 +106,19 @@ async def test_aiohttp_adapter_protects_buffered_json_exchange() -> None:
         assert "authorization" not in request.headers
         assert "cookie" not in request.headers
         outer_envelope = await request.read()
-        opened = open_stream_request(server, outer_envelope, PSK)
-        assert opened.request.path == "/items"
-        assert opened.request.body == request_body
-        assert Header("content-type", "application/json") in opened.request.headers
-        envelope = opened.protect_response(
-            Response(
-                status=200,
-                headers=(
-                    Header("content-type", "application/json; charset=utf-8"),
-                    Header("content-length", str(len(response_body))),
-                    Header("set-cookie", "first=1; Path=/"),
-                    Header("set-cookie", "second=2; Path=/"),
-                ),
-                body=response_body,
-            )
+        opened = open_request(server, outer_envelope, PSK)
+        assert opened.head.path == "/items"
+        assert opened.body == request_body
+        assert Header("content-type", "application/json") in opened.head.headers
+        envelope = opened.right.protect(
+            status=200,
+            headers=(
+                Header("content-type", "application/json; charset=utf-8"),
+                Header("content-length", str(len(response_body))),
+                Header("set-cookie", "first=1; Path=/"),
+                Header("set-cookie", "second=2; Path=/"),
+            ),
+            body=response_body,
         )
         return web.Response(body=envelope, headers={"content-type": RESPONSE_MEDIA_TYPE})
 
@@ -133,7 +132,8 @@ async def test_aiohttp_adapter_protects_buffered_json_exchange() -> None:
                 async with session.post("https://api.example.test/items", json={"name": request_name}) as response:
                     assert response.status == 200
                     assert await response.json() == {"ok": response_value}
-                    assert response.headers["content-length"] == str(len(response_body))
+                    # The writer drops it for a body that it compresses.
+                    assert "content-length" not in response.headers
                     assert response.headers.getall("set-cookie") == ["first=1; Path=/", "second=2; Path=/"]
             assert session.closed
             with pytest.raises(StateError):
@@ -143,7 +143,7 @@ async def test_aiohttp_adapter_protects_buffered_json_exchange() -> None:
 
 
 # TODO: No test in this file fails when a pinned or discovered client sends a wrong PSK ID.
-# The hosts here (lambda _id, open_stream_request) give the PSK for any ID. Both sides then use the same wrong ID.
+# The hosts here (lambda _id, open_request) give the PSK for any ID. Both sides then use the same wrong ID.
 # Check the ID as test_upload_stream.py and test_discovery.py do for HTTPX.
 # Source: https://www.rfc-editor.org/rfc/rfc9180#section-5.1
 @pytest.mark.asyncio
@@ -213,10 +213,10 @@ async def test_aiohttp_pinned_form_and_async_data_use_one_post() -> None:
         methods.append(request.method)
         assert request.method == "POST"
         assert request.headers["content-type"] == REQUEST_MEDIA_TYPE
-        opened = open_stream_request(server, await request.read(), PSK)
-        bodies.append(opened.request.body)
+        opened = open_request(server, await request.read(), PSK)
+        bodies.append(opened.body)
         return web.Response(
-            body=opened.protect_response(Response(200, (), b"ok")),
+            body=opened.right.protect(200, (), b"ok"),
             headers={"content-type": RESPONSE_MEDIA_TYPE},
         )
 
@@ -298,35 +298,6 @@ async def test_buffered_aiohttp_response_accessors() -> None:
 
 
 @pytest.mark.asyncio
-async def test_aiohttp_adapter_rejects_nonidentity_authenticated_content() -> None:
-    key_pair = make_local_keys(KEY_ID)
-    server = Server(key_pair.server_private_key, key_pair.key_record)
-
-    async def transport(request: web.Request) -> web.Response:
-        opened = open_stream_request(server, await request.read(), PSK)
-        envelope = opened.protect_response(
-            Response(
-                status=200,
-                headers=(Header("content-encoding", "gzip"),),
-                body=b"compressed",
-            )
-        )
-        return web.Response(body=envelope, headers={"content-type": RESPONSE_MEDIA_TYPE})
-
-    try:
-        async with _https_endpoint(transport) as (endpoint, connector):
-            async with (
-                HPKEEndpoint(str(endpoint), pinned_key=key_pair.server_public_key, connector=connector) as source,
-                HPKEClientSession(source, PSK, PSK_ID, target_origin="https://api.example.test") as session,
-            ):
-                with pytest.raises(TransportError) as captured:
-                    await session.get("https://api.example.test/items")
-        assert captured.value.code == "inner_content_encoding"
-    finally:
-        server.close()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "headers", "expected_code"),
     [
@@ -365,8 +336,8 @@ async def test_aiohttp_adapter_bounds_the_actual_outer_response_body() -> None:
     server = Server(key_pair.server_private_key, key_pair.key_record)
 
     async def transport(request: web.Request) -> web.StreamResponse:
-        opened = open_stream_request(server, await request.read(), PSK)
-        envelope = opened.protect_response(Response(status=200, body=b"ab"))
+        opened = open_request(server, await request.read(), PSK)
+        envelope = opened.right.protect(200, (), b"ab")
         response = web.StreamResponse(headers={"content-type": RESPONSE_MEDIA_TYPE})
         response.enable_chunked_encoding()
         await response.prepare(request)
@@ -432,14 +403,14 @@ async def test_aiohttp_json_accepts_structured_suffix_but_not_substring_match() 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("trigger", ["cancel", "timeout"])
-async def test_aiohttp_request_end_closes_the_sealer_during_a_worker_push(
+async def test_aiohttp_request_end_closes_the_writer_during_a_worker_push(
     trigger: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # aiohttp writes the body in its own task, and cancels that task with no wait when the request ends early. The
-    # request closes the sealer at once, also while that task waits for a worker push: that push then gives no record.
+    # request closes the writer at once, also while that task waits for a worker push: that push then gives no bytes.
     gate = WorkerGate()
-    monkeypatch.setattr(StreamRequestSealer, "push", gate.hold(StreamRequestSealer.push))
-    monkeypatch.setattr(StreamRequestSealer, "close", gate.watch("close", StreamRequestSealer.close))
+    monkeypatch.setattr(RequestWriter, "push", gate.hold(RequestWriter.push))
+    monkeypatch.setattr(RequestWriter, "close", gate.watch("close", RequestWriter.close))
 
     async def handler(request: web.Request) -> web.StreamResponse:
         while await request.content.read(256 * 1024):
@@ -456,7 +427,7 @@ async def test_aiohttp_request_end_closes_the_sealer_during_a_worker_push(
         async def upload() -> object:
             # aiohttp's timer starts with the request: give the TLS connect and the first push time to come.
             timeout = aiohttp.ClientTimeout(total=1.0) if trigger == "timeout" else None
-            # Each 64 KiB part fills one record, so each push goes to a worker thread.
+            # Each push of a 64 KiB part goes to a worker thread.
             return await session.post("https://api.example.test/upload", data=_parts(64), timeout=timeout)
 
         task = asyncio.ensure_future(upload())
@@ -466,8 +437,8 @@ async def test_aiohttp_request_end_closes_the_sealer_during_a_worker_push(
                 task.cancel()
             # The caller gets its error at the cancel or the deadline, not after the held push.
             ended_before_the_push = bool((await asyncio.wait({task}, timeout=3))[0])
-            # The request closed its sealer when it ended: the held push can give no record.
-            closed_at_the_end = all(sealer in gate.closed for sealer in gate.held)
+            # The request closed its writer when it ended: the held push can give no bytes.
+            closed_at_the_end = all(writer in gate.closed for writer in gate.held)
         finally:
             gate.release.set()
         outcome = (await asyncio.gather(task, return_exceptions=True))[0]
@@ -482,9 +453,32 @@ async def _parts(count: int) -> AsyncIterator[bytes]:
 
 
 @pytest.mark.asyncio
-async def test_aiohttp_a_bad_reply_after_the_upload_closes_the_response_right(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("status", [409, 421, 503])
+async def test_aiohttp_a_refusal_before_the_end_of_an_upload_reaches_the_app(status: int) -> None:
+    keys = make_local_keys(KEY_ID)
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        reader, start = StartReader(), None
+        while start is None:
+            _, start = reader.feed(await request.content.readany())
+        return web.Response(body=refuse(server, start, PSK, status), headers={"content-type": RESPONSE_MEDIA_TYPE})
+
+    with Server(keys.server_private_key, keys.key_record) as server:
+        async with (
+            _https_endpoint(handler) as (endpoint, connector),
+            HPKEEndpoint(str(endpoint), pinned_key=keys.server_public_key, connector=connector) as source,
+            HPKEClientSession(source, PSK, PSK_ID, target_origin="https://api.example.test") as session,
+            asyncio.timeout(5),
+        ):
+            # This upload does not end in the time of the test.
+            response = await session.post("https://api.example.test/upload", data=_parts(1 << 40))
+            assert (response.status, await response.read()) == (status, b"")
+
+
+@pytest.mark.asyncio
+async def test_aiohttp_a_bad_reply_after_the_upload_closes_its_reader(monkeypatch: pytest.MonkeyPatch) -> None:
     gate = WorkerGate()
-    monkeypatch.setattr(ProtectedRequest, "close", gate.watch("close", ProtectedRequest.close))
+    monkeypatch.setattr(ResponseReader, "close", gate.watch("close", ResponseReader.close))
 
     async def handler(request: web.Request) -> web.StreamResponse:
         await request.read()
@@ -498,12 +492,12 @@ async def test_aiohttp_a_bad_reply_after_the_upload_closes_the_response_right(mo
     ):
         with pytest.raises(TransportError):
             await session.post("https://api.example.test/upload", data=b"small")
-    assert len(gate.closed) == 1
+    assert gate.closed
 
 
 @pytest.mark.asyncio
 async def test_aiohttp_adapter_rejects_client_middlewares() -> None:
-    # A retry middleware would send the one-use sealed body again (or the rest of it, without START).
+    # A retry middleware would send the one-use sealed body again (or the rest of it, without its start).
     async def middleware(request: aiohttp.ClientRequest, handler: aiohttp.ClientHandlerType) -> aiohttp.ClientResponse:
         return await handler(request)
 
@@ -531,8 +525,8 @@ async def test_aiohttp_endpoint_has_one_owner() -> None:
 
 @pytest.mark.asyncio
 async def test_aiohttp_bridge_and_library_sources_keep_distinct_keys() -> None:
-    bridge_keys = make_local_keys(b"bridge-key")
-    library_keys = make_local_keys(b"library-key")
+    bridge_keys = make_local_keys(1)
+    library_keys = make_local_keys(2)
     bridge_server = Server(bridge_keys.server_private_key, bridge_keys.key_record)
     library_server = Server(library_keys.server_private_key, library_keys.key_record)
     methods: list[tuple[str, str]] = []
@@ -547,14 +541,14 @@ async def test_aiohttp_bridge_and_library_sources_keep_distinct_keys() -> None:
                 headers={"content-type": "application/octet-stream"},
                 body=server.key_record,
             )
-        opened = open_stream_request(server, await request.read(), PSK)
+        opened = open_request(server, await request.read(), PSK)
         if path == "/library":
             assert any(
-                field.name == "authorization" and field.value == "Bearer library" for field in opened.request.headers
+                field.name == "authorization" and field.value == "Bearer library" for field in opened.head.headers
             )
         return web.Response(
             headers={"content-type": RESPONSE_MEDIA_TYPE},
-            body=opened.protect_response(Response(status=200, body=b"ok")),
+            body=opened.right.protect(200, (), b"ok"),
         )
 
     try:
@@ -612,11 +606,11 @@ async def test_aiohttp_refreshes_before_reading_a_one_use_body(monkeypatch: pyte
                 headers={"content-type": "application/octet-stream"},
                 body=record_body(keys),
             )
-        opened = open_stream_request(server, await request.read(), PSK)
-        assert opened.request.body == b"one-use-body"
+        opened = open_request(server, await request.read(), PSK)
+        assert opened.body == b"one-use-body"
         return web.Response(
             headers={"content-type": RESPONSE_MEDIA_TYPE},
-            body=opened.protect_response(Response(status=200, body=b"ok")),
+            body=opened.right.protect(200, (), b"ok"),
         )
 
     try:
@@ -713,7 +707,7 @@ async def test_aiohttp_bad_key_get_never_sends_post(fault: str) -> None:
         if fault == "coding":
             headers["content-encoding"] = "gzip"
         if fault == "size":
-            record = b"x" * 6672
+            record = b"x" * (MAX_KEY_RECORD + 1)
         elif fault == "cut":
             record = record[:-1]
         elif fault == "longer":
@@ -721,7 +715,7 @@ async def test_aiohttp_bad_key_get_never_sends_post(fault: str) -> None:
         elif fault == "signature":
             record = valid_record[:-1] + bytes([valid_record[-1] ^ 1])
         elif fault == "version":
-            record = b"HHKD\x02" + valid_record[5:]
+            record = b"HHKD\x03" + valid_record[5:]
         return web.Response(status=status, headers=headers, body=record)
 
     async with _https_endpoint(transport) as (endpoint, connector):
@@ -809,7 +803,7 @@ async def test_aiohttp_cancelled_key_get_sends_no_post() -> None:
 @pytest.mark.asyncio
 async def test_a_refused_request_leaves_the_form_and_its_file_untouched(tmp_path: Path) -> None:
     # aiohttp can build a form only once, and the build reads its files. A refused request must not do either.
-    keys = make_local_keys(b"form-key")
+    keys = make_local_keys()
     endpoint = HPKEEndpoint("https://127.0.0.1:1/protected", pinned_key=keys.server_public_key)
     session = HPKEClientSession(endpoint, PSK, PSK_ID)
     path = tmp_path / "upload.txt"

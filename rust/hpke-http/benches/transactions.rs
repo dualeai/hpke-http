@@ -4,8 +4,8 @@
 mod support;
 
 use hpke_http::{
-    Client, Error, HeaderField, Limits, Method, Request, RequestHead, Response, ResponseRecord,
-    Server, ServerKey, generate_key_pair,
+    Client, Error, HeaderField, Limits, Method, RequestHead, Response, ResponsePart, Server,
+    ServerKey, generate_key_pair,
 };
 
 const PSK: &[u8] = b"a 32-byte minimum benchmark credential";
@@ -17,18 +17,18 @@ fn main() {
 fn transaction(
     client: &Client,
     server: &Server,
-    request: &Request,
+    (head, body): (&RequestHead, &[u8]),
     response: &Response,
     psk: &[u8],
 ) -> Result<usize, Error> {
-    let (envelope, response_token) = client.protect(request)?.into_parts();
-    let opened = support::open(server, &envelope, psk)?;
-    let protected_response = opened.response.protect_finite(response)?;
-    Ok(response_token.open_finite(&protected_response)?.body.len())
+    let (wire, reader) = client.protect(head, body)?;
+    let (_, _, right) = support::open(server, &wire, psk)?;
+    let wire = right.protect(response.status, &response.headers, &response.body)?;
+    Ok(support::read_finite(reader, &wire)?.body.len())
 }
 
 fn engines() -> Result<(Client, Server), Error> {
-    let (private_key, public_key) = generate_key_pair(b"benchmark-key")?.into_parts();
+    let (private_key, public_key) = generate_key_pair(26)?.into_parts();
     Ok((
         Client::new(
             ServerKey::pinned(&public_key)?,
@@ -74,16 +74,16 @@ fn varied_bytes(size: usize) -> Vec<u8> {
 
 fn bench_roundtrip(bencher: divan::Bencher, size: usize, random: bool) {
     let (client, server) = engines_or_exit();
-    let request = Request {
+    let head = RequestHead {
         method: Method::Post,
         authority: b"api.example.test".to_vec(),
         path: b"/benchmark".to_vec(),
         headers: Vec::new(),
-        body: if random {
-            varied_bytes(size)
-        } else {
-            vec![0x42; size]
-        },
+    };
+    let body = if random {
+        varied_bytes(size)
+    } else {
+        vec![0x42; size]
     };
     let response = Response {
         status: 200,
@@ -96,7 +96,13 @@ fn bench_roundtrip(bencher: divan::Bencher, size: usize, random: bool) {
     };
 
     bencher.bench(|| {
-        let result = divan::black_box(transaction(&client, &server, &request, &response, PSK));
+        let result = divan::black_box(transaction(
+            &client,
+            &server,
+            (&head, &body),
+            &response,
+            PSK,
+        ));
         assert_eq!(result, Ok(size));
     });
 }
@@ -122,52 +128,47 @@ fn upload_stream_1_mib(bencher: divan::Bencher, random: bool) {
 }
 
 fn seal_upload(client: &Client, head: &RequestHead, body: &[u8]) -> Result<usize, Error> {
-    let (mut writer, first) = client.begin_stream(head)?;
+    let (mut writer, _reader, first) = client.begin(head)?;
     let mut wire_bytes = first.len();
-    let mut remaining = body;
-    while !remaining.is_empty() {
-        let (used, record) = writer.push(remaining)?;
-        remaining = &remaining[used..];
-        wire_bytes += record.as_ref().map_or(0, Vec::len);
+    for part in body.chunks(64 * 1024) {
+        wire_bytes += writer.push(part)?.len();
     }
-    let (end, response_token) = writer.finish()?;
-    wire_bytes += end.len();
-    drop(response_token);
-    Ok(wire_bytes)
+    Ok(wire_bytes + writer.finish()?.len())
 }
 
 fn sse_transaction(
     client: &Client,
     server: &Server,
-    request: &Request,
+    head: &RequestHead,
     block: &[u8],
     count: usize,
     psk: &[u8],
 ) -> Result<usize, Error> {
-    let (envelope, response_token) = client.protect(request)?.into_parts();
-    let opened = support::open(server, &envelope, psk)?;
-    let headers = vec![HeaderField {
+    let (wire, mut reader) = client.protect(head, b"")?;
+    let (_, _, right) = support::open(server, &wire, psk)?;
+    let headers = [HeaderField {
         name: b"content-type".to_vec(),
         value: b"text/event-stream".to_vec(),
     }];
-    let (mut writer, start) = opened.response.into_sealer(200, headers)?;
-    let mut reader = response_token.into_opener();
-    if !matches!(reader.feed(&start)?.1, Some(ResponseRecord::Start(_))) {
-        return Err(Error::MalformedEnvelope);
-    }
+    let (mut writer, first) = right.begin(200, &headers)?;
     let mut total = 0;
-    for _ in 0..count {
-        let frame = writer.seal_sse_block(block)?;
-        match reader.feed(&frame)?.1 {
-            Some(ResponseRecord::SseData(data)) => total += data.len(),
-            _ => return Err(Error::MalformedEnvelope),
+    let mut read = |mut wire: &[u8]| {
+        while let Some(part) = reader.feed(&mut wire)? {
+            if let ResponsePart::Sse(part) = part {
+                total += part.len();
+            }
         }
+        Ok::<_, Error>(())
+    };
+    read(&first)?;
+    for _ in 0..count {
+        read(&writer.seal_event(block)?)?;
     }
-    if !matches!(reader.feed(&writer.finish()?)?.1, Some(ResponseRecord::End)) {
-        return Err(Error::MalformedEnvelope);
+    read(&writer.finish()?)?;
+    match reader.finish()? {
+        None => Ok(total),
+        Some(_) => Err(Error::MalformedEnvelope),
     }
-    reader.finish_eof()?;
-    Ok(total)
 }
 
 #[divan::bench]
@@ -182,21 +183,18 @@ fn sse_one_large_block(bencher: divan::Bencher) {
 
 fn bench_sse(bencher: divan::Bencher, payload_len: usize, count: usize) {
     let (client, server) = engines_or_exit();
-    let request = Request {
+    let head = RequestHead {
         method: Method::Get,
         authority: b"api.example.test".to_vec(),
         path: b"/events".to_vec(),
         headers: Vec::new(),
-        body: Vec::new(),
     };
     let mut block = Vec::with_capacity(payload_len + 7);
     block.extend_from_slice(b"data:");
     block.extend(std::iter::repeat_n(b'x', payload_len));
     block.extend_from_slice(b"\n\n");
     bencher.bench(|| {
-        let result = divan::black_box(sse_transaction(
-            &client, &server, &request, &block, count, PSK,
-        ));
+        let result = divan::black_box(sse_transaction(&client, &server, &head, &block, count, PSK));
         assert_eq!(result, Ok(block.len() * count));
     });
 }

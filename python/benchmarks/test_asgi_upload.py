@@ -9,10 +9,11 @@ from typing import Any, cast
 import pytest
 from starlette.types import Message, Receive, Scope, Send
 
-from hpke_http import Client, Method, Request, Response, ServerKey
+from hpke_http import Client, Method, RequestHead, Response, ServerKey
 from hpke_http.middleware.fastapi import HPKEMiddleware
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE
+from tests.exchange import read_reply
 
 pytestmark = pytest.mark.benchmark
 _REPLY_STATUS = 200
@@ -20,7 +21,7 @@ _REPLY_STATUS = 200
 
 @pytest.mark.parametrize("event_size", [64 * 1024, 8 * 1024 * 1024 + 4096], ids=["64KiB-events", "one-event"])
 def test_asgi_upload_8_mib(benchmark: Any, event_size: int) -> None:
-    keys = make_local_keys(b"benchmark-key")
+    keys = make_local_keys()
     psk = b"a 32-byte minimum benchmark credential"
     clear = os.urandom(8 * 1024 * 1024)
     client = Client(ServerKey.pinned(keys.server_public_key), psk, b"benchmark-tenant")
@@ -59,19 +60,16 @@ def test_asgi_upload_8_mib(benchmark: Any, event_size: int) -> None:
     )
 
     async def exchange() -> int:
-        protected = client.protect(
-            Request(method=Method.POST, authority="api.example.test", path="/upload", body=clear)
-        )
-        envelope = protected.envelope
+        wire, reader = client.protect(RequestHead(Method.POST, "api.example.test", "/upload"), clear)
         events: list[Message] = []
         offset = 0
 
         async def receive() -> Message:
             nonlocal offset
-            if offset < len(envelope):
-                part = envelope[offset : offset + event_size]
+            if offset < len(wire):
+                part = wire[offset : offset + event_size]
                 offset += len(part)
-                return {"type": "http.request", "body": part, "more_body": offset < len(envelope)}
+                return {"type": "http.request", "body": part, "more_body": offset < len(wire)}
             await asyncio.Event().wait()
             return {"type": "http.disconnect"}
 
@@ -81,8 +79,7 @@ def test_asgi_upload_8_mib(benchmark: Any, event_size: int) -> None:
         await middleware(scope, receive, send)
         if events[0]["status"] != _REPLY_STATUS:
             raise AssertionError("ASGI upload failed")
-        reply = protected.open_response(cast(bytes, events[1]["body"]))
-        if reply != Response(status=_REPLY_STATUS, body=len(clear).to_bytes(8, "big")):
+        if read_reply(reader, events[1]["body"]) != Response(status=_REPLY_STATUS, body=len(clear).to_bytes(8, "big")):
             raise AssertionError("ASGI upload lost body bytes")
         return len(clear)
 

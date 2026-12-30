@@ -19,7 +19,7 @@ from hpke_http.middleware._client import (
     OuterReply,
     reject_options,
 )
-from hpke_http.middleware._records import CheckedStream, StreamContext
+from hpke_http.middleware._exchange import CheckedStream, StreamContext
 from hpke_http.protocol import Limits, StateError
 from hpke_http.transport import TransportError
 
@@ -117,7 +117,7 @@ class HPKEEndpoint(EndpointCore):
 class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, Any, httpx.Response]]):
     """Protect HTTPX requests with one PSK through one endpoint.
 
-    Requests are bounded. Live SSE replies yield one checked block at a time.
+    Requests are bounded. Live SSE replies yield one checked event at a time.
     Redirects are never followed for the outer exchange.
 
     The ``HPKEEndpoint`` gives the server key and owns the outer connection: set
@@ -125,7 +125,7 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
     of the logical requests: they become logical request fields and target bytes.
     Request URLs must have the origin of the endpoint, or ``target_origin`` if you
     set it. Logical headers are authenticated after transport fields are removed.
-    Every body uses protected records.
+    Every body is protected.
 
     Raises:
         TypeError: If ``endpoint`` is not an ``HPKEEndpoint`` of this module, or
@@ -174,7 +174,7 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
         await self._http.aclose()
 
     def stream(self, method: str, url: str | httpx.URL, **request_options: Any) -> StreamContext[HPKEStreamResponse]:
-        """Open a reply with ``async with`` after its START record passes.
+        """Open a reply with ``async with`` after its head passes, or the whole of a finite reply.
 
         Without ``timeout=`` there is no read timeout. Read the body
         once: use ``iter_sse()`` if ``mode`` is ``"sse"``, or ``read()`` if it
@@ -238,9 +238,9 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
         if live and "timeout" not in request_options:
             timeout["read"] = None
 
-        async def send(records: AsyncIterator[bytes]) -> OuterReply:
+        async def send(body: AsyncIterator[bytes]) -> OuterReply:
             try:
-                return await _send(self._outer_http, "POST", self._endpoint, POST_FIELDS, records, timeout)
+                return await _send(self._outer_http, "POST", self._endpoint, POST_FIELDS, body, timeout)
             except _NETWORK_ERRORS as error:
                 raise TransportError("network_error", "protected HTTP request failed") from error
 
@@ -249,7 +249,7 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
         return HPKEStreamResponse(
             driver,
             logical,
-            driver.status,
+            driver.reply.status,
             httpx.Headers([(field.name, field.value) for field in headers]),
             self._streams,
         )
@@ -281,10 +281,10 @@ async def _send(
     method: str,
     url: str | httpx.URL,
     headers: dict[str, str],
-    records: AsyncIterator[bytes] | None,
+    body: AsyncIterator[bytes] | None,
     timeout: dict[str, Any],  # noqa: ASYNC109
 ) -> OuterReply:
-    outer = httpx.Request(method, url, headers=headers, content=records)
+    outer = httpx.Request(method, url, headers=headers, content=body)
     outer.extensions["timeout"] = timeout
     response = await http.send(outer, stream=True, auth=None, follow_redirects=False)
     return OuterReply(

@@ -2,24 +2,24 @@
 
 export {
   PACKAGE_VERSION,
-  AuthenticatedStreamRequest,
+  Authenticated,
   Client,
   HpkeError,
-  OpenedStreamRequest,
-  PreparsedStreamRequest,
-  ProtectedRequest,
-  ResponseOpener,
-  ResponseSealer,
+  RefusalError,
+  RequestReader,
+  RequestStart,
+  RequestWriter,
+  ResponseReader,
+  ResponseRight,
+  ResponseWriter,
   Server,
   ServerKey,
-  StreamFinishedRequest,
-  StreamRequestSealer,
-  StreamResponseRight,
+  StartReader,
   generateKeyPair,
   isInitialized,
   publicKeyFromPrivate,
 } from "./index.js";
-export type { CheckedRecord, CheckedRequestRecord, Header, HpkeErrorCode, KeyPair, Limits, Method, Request, RequestHead, Response } from "./index.js";
+export type { Admitted, Header, HpkeErrorCode, KeyPair, Limits, Method, RequestHead, Response, ResponseHead, ResponsePart } from "./index.js";
 export {
   REQUEST_MEDIA_TYPE,
   RESPONSE_MEDIA_TYPE,

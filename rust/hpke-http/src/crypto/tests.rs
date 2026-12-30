@@ -183,7 +183,7 @@ fn a_failed_random_source_gives_no_key() {
             Some(Error::EntropyUnavailable)
         );
         assert_eq!(
-            crate::generate_key_pair(b"id").err(),
+            crate::generate_key_pair(7).err(),
             Some(Error::EntropyUnavailable)
         );
         assert_eq!(

@@ -8,18 +8,18 @@ from typing import Any, Literal
 import httpx
 import pytest
 
-from hpke_http import Response, Server
+from hpke_http import Server
 from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import RESPONSE_MEDIA_TYPE
-from tests.stream_request import open_stream_request
+from tests.exchange import open_request
 
 pytestmark = pytest.mark.benchmark
 
 
 @pytest.mark.parametrize("mode", ["pin", "discover"])
 def test_httpx_adapter_roundtrip(benchmark: Any, mode: Literal["pin", "discover"]) -> None:
-    keys = make_local_keys(b"benchmark-key")
+    keys = make_local_keys()
     psk = b"a 32-byte minimum benchmark credential"
     psk_id = b"benchmark-tenant"
     server = Server(keys.server_private_key, keys.key_record)
@@ -28,9 +28,8 @@ def test_httpx_adapter_roundtrip(benchmark: Any, mode: Literal["pin", "discover"
     async def transport(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
             return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=record)
-        opened = open_stream_request(server, await request.aread(), psk)
-        envelope = opened.protect_response(Response(status=200, body=b"ok"))
-        return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=envelope)
+        reply = open_request(server, await request.aread(), psk).right.protect(200, body=b"ok")
+        return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=reply)
 
     loop = asyncio.new_event_loop()
     url = "https://api.example.test/protected"

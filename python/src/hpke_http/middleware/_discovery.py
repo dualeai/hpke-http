@@ -16,8 +16,9 @@ from hpke_http.protocol import (
     Limits,
     ProtocolError,
     RequestHead,
+    RequestWriter,
+    ResponseReader,
     ServerKey,
-    StreamRequestSealer,
     _as_bytes,  # pyright: ignore[reportPrivateUsage]
     _call,  # pyright: ignore[reportPrivateUsage]
     _native_limits,  # pyright: ignore[reportPrivateUsage]
@@ -76,14 +77,15 @@ async def start_request(
     lease: KeyLease,
     renew: Callable[[], Awaitable[tuple[Client, KeyLease]]],
     head: RequestHead,
-) -> tuple[StreamRequestSealer, bytes, KeyLease]:
-    """Write START. If the lease of the key ends first, get one more key."""
+) -> tuple[RequestWriter, ResponseReader, bytes, KeyLease]:
+    """Write the start of one request. If the lease of the key ends first, get one more key."""
     for last_try in (False, True):
         try:
-            sealer, first = await run_native(client.begin_stream, head)
+            writer, reader, first = await run_native(client.begin, head)
             if lease.valid():
-                return sealer, first, lease
-            sealer.close()
+                return writer, reader, first, lease
+            writer.close()
+            reader.close()
         except ProtocolError as error:
             if error.code != "expired_key":
                 raise

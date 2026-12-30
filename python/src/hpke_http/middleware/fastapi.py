@@ -1,11 +1,11 @@
-"""ASGI middleware with checked live SSE response records. It runs on asyncio only, not on trio."""
+"""ASGI middleware for protected requests and live SSE replies. It runs on asyncio only, not on trio."""
 
 from __future__ import annotations
 
 import asyncio
 import inspect
 import tempfile
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
 from urllib.parse import unquote
 
@@ -17,15 +17,19 @@ from hpke_http.middleware._discovery import (
 )
 from hpke_http.middleware._native_async import INLINE_LEN, run_native
 from hpke_http.protocol import (
+    Admitted,
     Limits,
-    OpenedStreamRequest,
     ProtocolError,
+    RefusalError,
     RequestHead,
-    Response,
-    ResponseSealer,
+    RequestReader,
+    RequestStart,
+    ResponseRight,
+    ResponseWriter,
     Server,
     SseSplitter,
-    StreamResponseRight,
+    StartReader,
+    StateError,
     _as_bytes,  # pyright: ignore[reportPrivateUsage]
 )
 from hpke_http.transport import (
@@ -43,37 +47,42 @@ PSKResolver = Callable[[bytes, Scope], bytes | Awaitable[bytes]]
 ReplayAdmitter = Callable[[bytes, int, Scope], bool | Awaitable[bool]]
 
 _DEFAULT_LIMITS = Limits()
-_OK_STATUS = 200
 _METHOD_NOT_ALLOWED_STATUS = 405
+_NO_STORE = (b"cache-control", b"no-store")
+_KEY_HEADERS = [(b"content-type", KEY_MEDIA_TYPE.encode()), _NO_STORE]
+# Incremental asks a proxy to pass each part on at once. Source: https://www.rfc-editor.org/rfc/rfc10036.html
+_PROTECTED_HEADERS = [
+    (b"content-type", RESPONSE_MEDIA_TYPE.encode()),
+    (b"cache-control", b"no-store, no-transform"),
+    (b"incremental", b"?1"),
+]
 # A request body up to this size stays in memory.
 _SPOOL_MEMORY_LEN = 256 * 1024
+# The clear bytes that one worker job stores. A few body bytes can hold much clear data, and a cancel waits for the job.
+_STORE_LEN = 1024 * 1024
 
 
-def _seal_next_sse_block(
-    splitter: SseSplitter,
-    sealer: ResponseSealer,
-    chunk: bytes,
-    offset: int,
+def _seal_next_event(
+    splitter: SseSplitter, writer: ResponseWriter, chunk: bytes, offset: int
 ) -> tuple[int, bytes | None]:
-    used, block = splitter.feed(chunk, offset, 64 * 1024)
-    return used, None if block is None else sealer.seal_sse_block(block)
+    used, event = splitter.feed(chunk, offset, 64 * 1024)
+    return used, None if event is None else writer.seal_event(event)
 
 
-def _store_checked_records(
-    opened: OpenedStreamRequest,
-    source: bytes,
-    offset: int,
-    spool: tempfile.SpooledTemporaryFile[bytes],
-) -> int:
-    # Small records can hold much clear data. Stop after 1 MiB, so that a cancel does not wait long.
+async def _store_parts(parts: Iterator[bytes], spool: tempfile.SpooledTemporaryFile[bytes]) -> None:
+    while await run_native(_store_some, parts, spool):
+        pass
+
+
+def _store_some(parts: Iterator[bytes], spool: tempfile.SpooledTemporaryFile[bytes]) -> bool:
+    """Store about ``_STORE_LEN`` bytes. Return whether more parts can come."""
     stored = 0
-    while offset < len(source) and stored < 1024 * 1024:
-        used, record = opened.feed(source, offset)
-        offset += used
-        if record is not None and record[0] == "data":
-            spool.write(record[1])
-            stored += len(record[1])
-    return offset
+    for part in parts:
+        spool.write(part)
+        stored += len(part)
+        if stored >= _STORE_LEN:
+            return True
+    return False
 
 
 class HPKEMiddleware:
@@ -81,13 +90,13 @@ class HPKEMiddleware:
 
     ``replay_admitter`` must atomically reserve a replay ID if absent, retain it
     until the supplied exclusive Unix deadline, and return ``True`` only for
-    that first reservation. Errors and uncertain results fail closed. The
-    middleware never releases plaintext before this callback accepts the
+    that first reservation. An error gives 503, and each other result gives 409.
+    The middleware never releases plaintext before this callback accepts the
     request.
 
-    ``psk_resolver`` receives an untrusted public ID before START
-    authentication. It raises ``LookupError`` for an unknown ID. Other
-    resolver exceptions indicate an unavailable credential source.
+    ``psk_resolver`` receives a public ID that no check proved yet. It raises
+    ``LookupError`` for an unknown ID. Another exception says that the source
+    of the PSKs is not available, and gives 503.
 
     ``transport_path`` must match the full ASGI ``scope["path"]``, including any
     mount prefix. It serves the signed key record through GET and accepts a
@@ -102,9 +111,9 @@ class HPKEMiddleware:
 
     ``accepted_keys`` holds other pairs of a private key and its key record or
     public key. For a key switch, first make all workers advertise A and accept
-    B, then advertise B and accept A. Keep A accepted for its last lease, POST
-    START delivery bound, and clock margin before making all workers advertise
-    B alone.
+    B, then advertise B and accept A. Keep A accepted for its last lease, the
+    delivery time of a POST, and the clock margin before making all workers
+    advertise B alone.
 
     ``expected_authority`` fixes the authenticated authority accepted by this
     endpoint. Without it, the middleware compares the inner authority with the
@@ -113,12 +122,15 @@ class HPKEMiddleware:
     The middleware closes its native server after the application handled the ASGI
     ``lifespan.shutdown`` event. With a host or an application that has no
     lifespan support, construct this wrapper directly so the application can
-    retain it and call :meth:`close` during host shutdown. Rust checks each DATA tag before it
-    decodes raw or zstd bytes. This is not HTTP representation coding.
+    retain it and call :meth:`close` during host shutdown.
 
-    A protected request is checked through END and outer EOF before the app
-    starts. A body above 256 KiB moves to a temporary file, which holds clear
-    bytes, and then reaches the app through normal ASGI request events.
+    A protected request is checked to its last chunk and the end of the outer body
+    before the app starts. A body above 256 KiB moves to a temporary file, which
+    holds clear bytes, and then reaches the app through normal ASGI request events.
+
+    A refusal before the start of a request opens is a plain status with no body:
+    400, 405, 415, 422 or 503. Each later refusal is a protected reply, so the
+    client gets it as a reply of the app: 400, 409, 421, 500 or 503.
 
     A cancel of the call cancels the application task and waits until it ends. A
     task that the application starts must not use ``send`` or ``receive`` after
@@ -177,20 +189,23 @@ class HPKEMiddleware:
             return
         try:
             if scope.get("query_string"):
-                raise _HTTPBoundaryError(400, b"key endpoint does not accept a query")
+                raise _RefusedError(400)
             method = scope.get("method")
             if method not in ("GET", "POST"):
-                raise _HTTPBoundaryError(405, b"key endpoint accepts GET and POST")
+                raise _RefusedError(_METHOD_NOT_ALLOWED_STATUS)
             if self.closed:
-                raise _HTTPBoundaryError(503, b"key endpoint is closed")
+                raise _RefusedError(503)
             if method == "GET":
-                await _send_reply(send, 200, KEY_MEDIA_TYPE, self._key_record)
+                await _send_reply(send, 200, _KEY_HEADERS, self._key_record)
                 return
-            _validated_outer_headers(scope)
+            _check_outer_headers(scope)
             await self._run_request(scope, receive, send)
-        except _HTTPBoundaryError as failure:
-            await _send_reply(send, failure.status, "text/plain; charset=utf-8", failure.body)
-            return
+        except (_RefusedError, RefusalError) as refusal:
+            if refusal.reply is not None:
+                await _send_reply(send, 200, _PROTECTED_HEADERS, refusal.reply)
+            else:
+                allow = [(b"allow", b"GET, POST")] if refusal.status == _METHOD_NOT_ALLOWED_STATUS else []
+                await _send_reply(send, refusal.status, [_NO_STORE, *allow], b"")
 
     async def _run_lifespan(self, scope: Scope, receive: Receive, send: Send) -> None:
         # An app with no lifespan support raises or returns here, and the host continues to send requests.
@@ -211,91 +226,73 @@ class HPKEMiddleware:
                 self.close()
 
     async def _run_request(self, scope: Scope, receive: Receive, send: Send) -> None:
+        start, rest, more = await _read_start(receive)
+        admitted = await self._admit(start, scope)
         try:
-            pending, pending_offset, more = await _read_stream_start(self._server, receive)
-            preparsed = self._server.preparse_stream(pending[:pending_offset])
-        except (ProtocolError, ValueError) as error:
-            raise _HTTPBoundaryError(400, b"invalid protected request") from error
-        try:
-            try:
-                psk_result = self._psk_resolver(preparsed.psk_id, scope)
-                psk = await psk_result if inspect.isawaitable(psk_result) else psk_result
-            except LookupError as error:
-                raise _HTTPBoundaryError(400, b"invalid protected request") from error
-            except Exception as error:
-                raise _HTTPBoundaryError(503, b"credential resolution unavailable") from error
-            try:
-                authenticated = await run_native(preparsed.authenticate, psk)
-            except ProtocolError as error:
-                raise _authentication_failure(error) from error
+            await self._run_admitted(admitted, rest, scope, receive, send, more=more)
+        except _RefusedError as refusal:
+            # The start opened, so the client gets the refusal inside. But a task that the app started and did not
+            # wait for can use the right. Then the plain status is all that is left.
+            with suppress(StateError):
+                refusal.reply = admitted.right.protect(refusal.status)
+            raise
         finally:
-            preparsed.close()
+            admitted.reader.close()
+            admitted.right.close()
+
+    async def _admit(self, start: RequestStart, scope: Scope) -> Admitted:
+        """Find the PSK, authenticate the start, and reserve its replay ID."""
+        psk: bytes | None
+        try:
+            found = self._psk_resolver(start.psk_id, scope)
+            psk = await found if inspect.isawaitable(found) else found
+        except LookupError:
+            # The engine refuses it as a start that does not open, so the client cannot see which check failed.
+            psk = None
+        except Exception as error:
+            raise _RefusedError(503) from error
+        authenticated = await run_native(self._server.authenticate, start, psk)
         try:
             try:
-                admission_result = self._replay_admitter(
-                    authenticated.replay_id, authenticated.retain_until_exclusive, scope
-                )
-                accepted = await admission_result if inspect.isawaitable(admission_result) else admission_result
+                answer = self._replay_admitter(authenticated.replay_id, authenticated.retain_until, scope)
+                accepted = await answer if inspect.isawaitable(answer) else answer
             except Exception as error:
-                raise _HTTPBoundaryError(503, b"replay admission unavailable") from error
-            if accepted is not True:
-                raise _HTTPBoundaryError(409, b"protected request replay rejected")
-            try:
-                opened = authenticated.admit(accepted=True)
-            except ProtocolError as error:
-                # A slow replay store can let the replay deadline pass. The engine then refuses the request time.
-                raise _authentication_failure(error) from error
+                raise _RefusedError(503, authenticated.refuse(503)) from error
+            return authenticated.admit(accepted=accepted is True)
         finally:
             authenticated.close()
-        try:
-            await self._run_checked_application(opened, pending, pending_offset, scope, receive, send, more=more)
-        finally:
-            opened.close()
 
-    async def _run_checked_application(
-        self,
-        opened: OpenedStreamRequest,
-        pending: bytes,
-        pending_offset: int,
-        scope: Scope,
-        receive: Receive,
-        send: Send,
-        *,
-        more: bool,
+    async def _run_admitted(
+        self, admitted: Admitted, rest: bytes, scope: Scope, receive: Receive, send: Send, *, more: bool
     ) -> None:
         try:
-            allowed = _target_is_allowed(scope, opened.head.authority, self._expected_authority)
+            allowed = _target_is_allowed(scope, admitted.head.authority, self._expected_authority)
         except (UnicodeError, ValueError, TransportError):
             allowed = False
         if not allowed:
-            raise _HTTPBoundaryError(421, b"authenticated target does not match this endpoint")
+            raise _RefusedError(421)
+        inner_scope = _inner_scope(scope, admitted.head)
         try:
             with tempfile.SpooledTemporaryFile(max_size=_SPOOL_MEMORY_LEN, mode="w+b") as spool:
-                response_right = await _copy_checked_request(
-                    opened, receive, pending, pending_offset, more=more, spool=spool
+                await _store_request(admitted.reader, receive, rest, more=more, spool=spool)
+                # Only a file on disk needs a worker thread.
+                in_memory = spool.tell() <= _SPOOL_MEMORY_LEN
+                if in_memory:
+                    spool.seek(0)
+                else:
+                    await run_native(spool.seek, 0)
+                await self._run_application(
+                    inner_scope, admitted.right, receive, send, spooled_body=spool, in_memory=in_memory
                 )
-                try:
-                    # Only a file on disk needs a worker thread.
-                    in_memory = spool.tell() <= _SPOOL_MEMORY_LEN
-                    if in_memory:
-                        spool.seek(0)
-                    else:
-                        await run_native(spool.seek, 0)
-                    await self._run_application(
-                        opened.head, response_right, scope, receive, send, spooled_body=spool, in_memory=in_memory
-                    )
-                finally:
-                    response_right.close()
-        except (ProtocolError, ValueError) as error:
-            raise _HTTPBoundaryError(400, b"invalid protected request") from error
+        except ProtocolError as error:
+            raise _RefusedError(400) from error
         except OSError as error:
-            raise _HTTPBoundaryError(503, b"request storage unavailable") from error
+            raise _RefusedError(503) from error
 
     async def _run_application(
         self,
-        request: RequestHead,
-        opened: StreamResponseRight,
-        scope: Scope,
+        inner_scope: Scope,
+        right: ResponseRight,
         receive: Receive,
         send: Send,
         *,
@@ -304,11 +301,7 @@ class HPKEMiddleware:
     ) -> None:
         # The outer peer left, or the reply is complete.
         ended = asyncio.Event()
-        sink = _ResponseSink(opened, send, self._max_response_body_len, request.method.value, ended)
-        try:
-            inner_scope = _inner_scope(scope, request)
-        except TransportError as error:
-            raise _HTTPBoundaryError(400, b"unsupported authenticated request content coding") from error
+        sink = _ResponseSink(right, send, self._max_response_body_len, inner_scope["method"], ended)
         watcher = asyncio.create_task(_watch_disconnect(receive, ended))
         app = asyncio.ensure_future(
             self.app(inner_scope, _spooled_receive(spooled_body, ended, in_memory=in_memory), sink.send)
@@ -354,19 +347,13 @@ async def _await_application(
     except Exception as error:
         if sink.outer_start_attempted:
             await sink.abort()
-            raise RuntimeError("protected response ended without END") from error
-        if isinstance(error, TransportError) and error.code == "inner_content_encoding":
-            raise _HTTPBoundaryError(500, b"application returned unsupported content coding") from error
-        if isinstance(error, _ResponseCaptureError) and str(error) == "application returned a forbidden response body":
-            raise _HTTPBoundaryError(500, b"application returned a forbidden response body") from error
-        raise _HTTPBoundaryError(500, b"application returned an invalid ASGI response") from error
+            raise RuntimeError("protected response ended before its last chunk") from error
+        raise _RefusedError(500) from error
 
 
 class _ResponseSink:
-    def __init__(
-        self, opened: StreamResponseRight, outer_send: Send, maximum: int, method: str, ended: asyncio.Event
-    ) -> None:
-        self._opened = opened
+    def __init__(self, right: ResponseRight, outer_send: Send, maximum: int, method: str, ended: asyncio.Event) -> None:
+        self._right = right
         self._outer_send = outer_send
         self._maximum = maximum
         self._method = method
@@ -374,13 +361,13 @@ class _ResponseSink:
         self._status: int | None = None
         self._headers: list[tuple[str, str]] = []
         self._body = bytearray()
-        self._sse: tuple[SseSplitter, ResponseSealer] | None = None
-        # Bytes that the splitter holds for the next SSE block.
+        self._sse: tuple[SseSplitter, ResponseWriter] | None = None
+        # Bytes that the splitter holds for the next event.
         self._sse_held = 0
         self._lock = asyncio.Lock()
         self._closed = False
         self._broken = False
-        # False from the start of a seal until its frame reached the host. Only then can a cancel lose a record.
+        # False from the start of a seal until its bytes reached the host. Only then can a cancel lose a chunk.
         self._resumable = False
         self.complete = False
         self.outer_start_attempted = False
@@ -395,9 +382,9 @@ class _ResponseSink:
             try:
                 await self._send(message)
             except asyncio.CancelledError:
-                # A cancel can stop a send after the sealer used a record number, and that record never goes out.
-                # A later record would not open at the client, so this reply cannot continue. It ends without END.
-                # A cancel in the host send also ends it: the host can stop before or after it writes the frame.
+                # A cancel can stop a send after the writer sealed a chunk, and that chunk never goes out.
+                # A later chunk would not open at the client, so this reply cannot continue. It has no last chunk.
+                # A cancel in the host send also ends it: the host can stop before or after it writes the bytes.
                 if not self._resumable:
                     self._broken = True
                 raise
@@ -434,61 +421,54 @@ class _ResponseSink:
         except UnicodeError as error:
             raise _ResponseCaptureError("application emitted non-ASCII response headers") from error
         filtered = filter_response_headers(self._headers)
-        content_types = [field.value for field in filtered if field.name == "content-type"]
-        if len(content_types) > 1:
-            raise _ResponseCaptureError("duplicate content type")
-        if content_types and media_type(content_types[0]) == "text/event-stream":
-            if self._method == "HEAD" or self._status != _OK_STATUS:
-                raise _ResponseCaptureError("SSE requires a body and status 200")
-            filtered = tuple(field for field in filtered if field.name not in {"content-length", "content-encoding"})
-            sealer, first = await run_native(self._opened.into_sealer, self._status, filtered)
-            # The call ended during the worker call. Nobody else gets this sealer, so close it. Then _send_outer raises.
+        if any(field.name == "content-type" and media_type(field.value) == "text/event-stream" for field in filtered):
+            filtered = tuple(field for field in filtered if field.name != "content-length")
+            writer, first = await run_native(self._right.begin, self._status, filtered)
+            # The call ended during the worker call. Nobody else gets this writer, so close it. Then _send_outer raises.
             if self._closed:
-                sealer.close()
-            self._sse = SseSplitter(self._maximum), sealer
+                writer.close()
+            self._sse = SseSplitter(self._maximum), writer
             await self._send_outer(first, more_body=True)
 
     async def _send_sse_body(
-        self, splitter: SseSplitter, sealer: ResponseSealer, chunk: bytes, *, more_body: bool
+        self, splitter: SseSplitter, writer: ResponseWriter, chunk: bytes, *, more_body: bool
     ) -> None:
         offset = 0
         while offset < len(chunk):
-            # Nothing of this message went to the host yet, and the next seal has not started. After the first block, a
+            # Nothing of this message went to the host yet, and the next seal has not started. After the first event, a
             # cancel would lose the rest of the message, or join its held part to the next message.
             self._resumable = offset == 0
             if self._sse_held + len(chunk) - offset <= INLINE_LEN:
-                # Let other tasks run between blocks, as the wait for a worker thread did.
+                # Let other tasks run between events, as the wait for a worker thread did.
                 await asyncio.sleep(0)
-                used, frame = self._seal_block(splitter, sealer, chunk, offset)
+                used, sealed = self._seal_event(splitter, writer, chunk, offset)
             else:
                 # A job that has not started when a cancel comes never runs, so the reply can go on.
-                used, frame = await run_native(self._seal_block, splitter, sealer, chunk, offset)
+                used, sealed = await run_native(self._seal_event, splitter, writer, chunk, offset)
             offset += used
-            self._sse_held = 0 if frame is not None else self._sse_held + used
-            if frame is not None:
-                await self._send_outer(frame, more_body=True)
+            self._sse_held = 0 if sealed is not None else self._sse_held + used
+            if sealed is not None:
+                await self._send_outer(sealed, more_body=True)
         if not more_body:
             self._resumable = False
-            splitter.finish()
-            await self._send_outer(await run_native(sealer.finish), more_body=False)
+            # An event that is not complete goes away, as in each event stream.
+            await self._send_outer(writer.finish(), more_body=False)
             self.complete = True
             self._ended.set()
 
-    def _seal_block(
-        self, splitter: SseSplitter, sealer: ResponseSealer, chunk: bytes, offset: int
+    def _seal_event(
+        self, splitter: SseSplitter, writer: ResponseWriter, chunk: bytes, offset: int
     ) -> tuple[int, bytes | None]:
         # This runs in the task or in a worker thread. run_native waits for a worker that started, so the task reads
         # the flag only after the worker wrote it.
         self._resumable = False
-        return _seal_next_sse_block(splitter, sealer, chunk, offset)
+        return _seal_next_event(splitter, writer, chunk, offset)
 
     async def _send_finite_body(self, status: int, chunk: bytes, *, more_body: bool) -> None:
         if len(self._body) + len(chunk) > self._maximum:
             raise _ResponseCaptureError("application response exceeds the configured body limit")
         self._body.extend(chunk)
         if not more_body:
-            if self._method != "HEAD" and status in {204, 205, 304} and self._body:
-                raise _ResponseCaptureError("application returned a forbidden response body")
             if self._method == "HEAD":
                 body = b""
             elif len(chunk) == len(self._body):
@@ -497,12 +477,12 @@ class _ResponseSink:
             else:
                 body = bytes(self._body)
             self._body = bytearray()
-            response = Response(status=status, headers=filter_response_headers(self._headers), body=body)
+            reply = status, filter_response_headers(self._headers), body
             if len(body) <= INLINE_LEN:
-                envelope = self._opened.protect_response(response)
+                sealed = self._right.protect(*reply)
             else:
-                envelope = await run_native(self._opened.protect_response, response)
-            await self._send_outer(envelope, more_body=False)
+                sealed = await run_native(self._right.protect, *reply)
+            await self._send_outer(sealed, more_body=False)
             self.complete = True
             self._ended.set()
 
@@ -510,12 +490,8 @@ class _ResponseSink:
         # A worker call or an outer send can suspend, and the call can end in that time. Nothing goes out after it.
         if not self.outer_start_attempted:
             self.outer_start_attempted = True
-            headers = [
-                (b"content-type", RESPONSE_MEDIA_TYPE.encode()),
-                (b"cache-control", b"no-store, no-transform"),
-            ]
             self._check_open()
-            await self._outer_send({"type": "http.response.start", "status": 200, "headers": headers})
+            await self._outer_send({"type": "http.response.start", "status": 200, "headers": _PROTECTED_HEADERS})
         self._check_open()
         # After this attempt, the host can hold the last body part even if the send raises. Never send a second one.
         self.end_attempted = not more_body
@@ -529,49 +505,41 @@ class _ResponseSink:
     def close(self) -> None:
         self._closed = True
         if self._sse is not None:
-            splitter, sealer = self._sse
-            sealer.close()
+            splitter, writer = self._sse
+            writer.close()
             splitter.close()
 
 
-async def _read_stream_start(server: Server, receive: Receive) -> tuple[bytes, int, bool]:
-    """Return the first received bytes, the length of the prefix and START in them, and whether more bytes come."""
-    data = bytearray()
-    length: int | None = None
+async def _read_start(receive: Receive) -> tuple[RequestStart, bytes, bool]:
+    """Return the start of the request, the body bytes after it, and whether more bytes come."""
+    reader = StartReader()
     more = True
-    while length is None or len(data) < length:
-        if not more:
-            raise ValueError("protected START is incomplete")
-        message = await receive()
-        if message["type"] != "http.request":
-            raise ValueError("client disconnected before START")
-        data += bytes(message.get("body", b""))
-        more = bool(message.get("more_body", False))
-        if length is None:
-            length = server.stream_start_length(bytes(data))
-    return bytes(data), length, more
+    while more:
+        data, more = await _receive_body(receive)
+        used, start = reader.feed(data)
+        if start is not None:
+            return start, data[used:], more
+    return reader.finish(), b"", False
 
 
-async def _copy_checked_request(
-    opened: OpenedStreamRequest,
-    receive: Receive,
-    pending: bytes,
-    offset: int,
-    *,
-    more: bool,
-    spool: tempfile.SpooledTemporaryFile[bytes],
-) -> StreamResponseRight:
+async def _store_request(
+    reader: RequestReader, receive: Receive, data: bytes, *, more: bool, spool: tempfile.SpooledTemporaryFile[bytes]
+) -> None:
+    """Check the whole request and store its clear body."""
     while True:
-        while offset < len(pending):
-            offset = await run_native(_store_checked_records, opened, pending, offset, spool)
+        await _store_parts(reader.feed(data), spool)
         if not more:
-            return opened.finish_eof()
-        message = await receive()
-        if message["type"] != "http.request":
-            raise ValueError("client disconnected during upload")
-        pending = bytes(message.get("body", b""))
-        offset = 0
-        more = bool(message.get("more_body", False))
+            break
+        data, more = await _receive_body(receive)
+    await _store_parts(reader.finish(), spool)
+
+
+async def _receive_body(receive: Receive) -> tuple[bytes, bool]:
+    message = await receive()
+    if message["type"] != "http.request":
+        # The client left. Nobody reads this refusal.
+        raise _RefusedError(400)
+    return bytes(message.get("body", b"")), bool(message.get("more_body", False))
 
 
 class _ResponseCaptureError(RuntimeError):
@@ -582,37 +550,28 @@ class _ResponseClosedError(OSError):
     """A task that the application started called send() after the protected response closed."""
 
 
-class _HTTPBoundaryError(RuntimeError):
-    def __init__(self, status: int, body: bytes) -> None:
-        super().__init__(body.decode("ascii"))
+class _RefusedError(RuntimeError):
+    """The middleware refuses the request: with a plain status, or with a protected reply."""
+
+    def __init__(self, status: int, reply: bytes | None = None) -> None:
+        super().__init__(f"request refused with status {status}")
         self.status = status
-        self.body = body
-
-
-def _authentication_failure(error: ProtocolError) -> _HTTPBoundaryError:
-    if error.code == "clock_unavailable":
-        return _HTTPBoundaryError(503, b"trusted clock unavailable")
-    if error.code == "invalid_request_time":
-        return _HTTPBoundaryError(409, b"protected request time rejected")
-    return _HTTPBoundaryError(400, b"invalid protected request")
+        self.reply = reply
 
 
 def _scope_headers(scope: Scope) -> list[tuple[str, str]]:
     return _decode_headers(scope.get("headers", []))
 
 
-def _validated_outer_headers(scope: Scope) -> list[tuple[str, str]]:
+def _check_outer_headers(scope: Scope) -> None:
     try:
         headers = _scope_headers(scope)
         content_type = _single_header(headers, "content-type")
         content_encoding = _single_header(headers, "content-encoding")
     except (UnicodeError, ValueError) as error:
-        raise _HTTPBoundaryError(400, b"ambiguous protected request headers") from error
-    if media_type(content_type) != REQUEST_MEDIA_TYPE:
-        raise _HTTPBoundaryError(415, b"unsupported protected request media type")
-    if (content_encoding or "identity").lower() != "identity":
-        raise _HTTPBoundaryError(415, b"protected envelope must not use content encoding")
-    return headers
+        raise _RefusedError(400) from error
+    if media_type(content_type) != REQUEST_MEDIA_TYPE or (content_encoding or "identity").lower() != "identity":
+        raise _RefusedError(415)
 
 
 def _decode_headers(fields: Iterable[tuple[bytes, bytes]]) -> list[tuple[str, str]]:
@@ -645,7 +604,7 @@ def _inner_scope(scope: Scope, request: RequestHead) -> Scope:
         {
             "method": request.method.value,
             "scheme": "https",
-            "path": unquote(raw_path, errors="strict"),
+            "path": unquote(raw_path, errors="strict"),  # The engine lets only UTF-8 through.
             "raw_path": raw_path.encode("ascii"),
             "query_string": query.encode("ascii") if separator else b"",
             "headers": fields,
@@ -706,14 +665,8 @@ async def _watch_disconnect(outer_receive: Receive, ended: asyncio.Event) -> Non
     ended.set()
 
 
-async def _send_reply(send: Send, status: int, content_type: str, body: bytes) -> None:
-    headers = [
-        (b"content-type", content_type.encode()),
-        (b"cache-control", b"no-store"),
-        (b"content-length", str(len(body)).encode()),
-    ]
-    if status == _METHOD_NOT_ALLOWED_STATUS:
-        headers.append((b"allow", b"GET, POST"))
+async def _send_reply(send: Send, status: int, fields: list[tuple[bytes, bytes]], body: bytes) -> None:
+    headers = [*fields, (b"content-length", str(len(body)).encode())]
     await send({"type": "http.response.start", "status": status, "headers": headers})
     await send({"type": "http.response.body", "body": body, "more_body": False})
 

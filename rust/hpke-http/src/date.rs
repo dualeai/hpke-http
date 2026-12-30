@@ -1,12 +1,19 @@
-//! The `date` field of a request (PROTOCOL.md, "The HTTP message inside"). The crate `httpdate`
+//! The clock, and the `date` field of a request (PROTOCOL.md, "The HTTP message inside"). The crate `httpdate`
 //! reads and writes it.
 
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::Error;
 
 /// The first second of the year 10000: an HTTP date has a year of four digits.
 const END: u64 = 253_402_300_800;
+
+pub(crate) fn unix_time_seconds() -> Result<u64, Error> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::ClockUnavailable)
+        .map(|duration| duration.as_secs())
+}
 
 /// The IMF-fixdate form of a Unix time.
 pub(crate) fn write(unix_s: u64) -> Result<String, Error> {

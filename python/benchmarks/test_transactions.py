@@ -7,9 +7,9 @@ from typing import Any
 
 import pytest
 
-from hpke_http import Client, Header, Method, Request, RequestHead, Response, Server, ServerKey, SseSplitter
+from hpke_http import Client, Header, Method, RequestHead, ResponseHead, Server, ServerKey, SseSplitter
 from hpke_http.testing import make_local_keys
-from tests.stream_request import open_stream_request
+from tests.exchange import open_request, read_reply
 
 pytestmark = pytest.mark.benchmark
 
@@ -27,22 +27,18 @@ pytestmark = pytest.mark.benchmark
     ids=["empty", "1KiB", "1MiB", "8MiB", "1MiB-random", "8MiB-random"],
 )
 def test_roundtrip(benchmark: Any, size: int, data_kind: str) -> None:
-    keys = make_local_keys(b"benchmark-key")
+    keys = make_local_keys()
     psk = b"a 32-byte minimum benchmark credential"
     client = Client(ServerKey.pinned(keys.server_public_key), psk, b"benchmark-tenant")
     server = Server(keys.server_private_key, keys.key_record)
-    request = Request(
-        method=Method.POST,
-        authority="api.example.test",
-        path="/benchmark",
-        body=os.urandom(size) if data_kind == "random" else b"B" * size,
-    )
-    response = Response(status=200, body=os.urandom(size) if data_kind == "random" else b"C" * size)
+    head = RequestHead(Method.POST, "api.example.test", "/benchmark")
+    body = os.urandom(size) if data_kind == "random" else b"B" * size
+    reply = os.urandom(size) if data_kind == "random" else b"C" * size
 
     def roundtrip() -> bytes:
-        protected = client.protect(request)
-        opened = open_stream_request(server, protected.envelope, psk)
-        return protected.open_response(opened.protect_response(response)).body
+        wire, reader = client.protect(head, body)
+        opened = open_request(server, wire, psk)
+        return read_reply(reader, opened.right.protect(200, body=reply)).body
 
     try:
         result = benchmark(roundtrip)
@@ -55,25 +51,20 @@ def test_roundtrip(benchmark: Any, size: int, data_kind: str) -> None:
 
 @pytest.mark.parametrize("data_kind", ["repeated", "random"])
 def test_upload_stream_1_mib(benchmark: Any, data_kind: str) -> None:
-    keys = make_local_keys(b"benchmark-key")
+    keys = make_local_keys()
     client = Client(
         ServerKey.pinned(keys.server_public_key), b"a 32-byte minimum benchmark credential", b"benchmark-tenant"
     )
-    head = RequestHead(method=Method.POST, authority="api.example.test", path="/upload")
+    head = RequestHead(Method.POST, "api.example.test", "/upload")
     body = os.urandom(1024 * 1024) if data_kind == "random" else b"B" * (1024 * 1024)
 
     def upload() -> int:
-        writer, first = client.begin_stream(head)
+        writer, reader, first = client.begin(head)
         wire_bytes = len(first)
-        offset = 0
-        while offset < len(body):
-            used, frame = writer.push(body[offset : offset + 64 * 1024])
-            offset += used
-            if frame is not None:
-                wire_bytes += len(frame)
-        end, right = writer.finish()
-        right.close()
-        return wire_bytes + len(end)
+        for offset in range(0, len(body), 64 * 1024):
+            wire_bytes += len(writer.push(body[offset : offset + 64 * 1024]))
+        reader.close()
+        return wire_bytes + len(writer.finish())
 
     try:
         if benchmark(upload) <= 0:
@@ -94,7 +85,7 @@ def test_sse_joined_split(benchmark: Any) -> None:
             used, block = splitter.feed(joined, offset, 64 * 1024)
             offset += used
             count += block is not None
-        splitter.finish()
+        splitter.close()
         return count
 
     if benchmark(split) != block_count:
@@ -102,37 +93,28 @@ def test_sse_joined_split(benchmark: Any) -> None:
 
 
 def test_sse_100_small_blocks(benchmark: Any) -> None:
-    keys = make_local_keys(b"benchmark-key")
+    keys = make_local_keys()
     psk = b"a 32-byte minimum benchmark credential"
     client = Client(ServerKey.pinned(keys.server_public_key), psk, b"benchmark-tenant")
     server = Server(keys.server_private_key, keys.key_record)
-    request = Request(method=Method.GET, authority="api.example.test", path="/events")
+    head = RequestHead(Method.GET, "api.example.test", "/events")
     headers = (Header("content-type", "text/event-stream"),)
     block = b"data:x\n\n"
 
     def roundtrip() -> int:
-        protected = client.protect(request)
-        opened = open_stream_request(server, protected.envelope, psk)
-        writer, start = opened.into_sealer(200, headers)
-        reader = protected.into_opener()
-        try:
-            first = reader.feed(start)[1]
-            if first is None or first.kind != "start":
-                raise AssertionError("benchmark response START is missing")
-            total = 0
-            for _ in range(100):
-                record = reader.feed(writer.seal_sse_block(block))[1]
-                if record is None or record.kind != "data":
-                    raise AssertionError("benchmark SSE DATA is missing")
-                total += len(record.block)
-            end = reader.feed(writer.finish())[1]
-            if end is None or end.kind != "end":
-                raise AssertionError("benchmark response END is missing")
-            reader.finish_eof()
-            return total
-        finally:
-            reader.close()
-            writer.close()
+        wire, reader = client.protect(head)
+        writer, first = open_request(server, wire, psk).right.begin(200, headers)
+        if list(reader.feed(first)) != [ResponseHead(200, headers)]:
+            raise AssertionError("benchmark response head is missing")
+        total = 0
+        for _ in range(100):
+            for part in reader.feed(writer.seal_event(block)):
+                if not isinstance(part, bytes):
+                    raise AssertionError("benchmark SSE part is not bytes")
+                total += len(part)
+        if [*reader.feed(writer.finish()), *reader.finish()]:
+            raise AssertionError("benchmark response has a part after its last event")
+        return total
 
     try:
         if benchmark(roundtrip) != len(block) * 100:

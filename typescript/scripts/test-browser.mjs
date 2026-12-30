@@ -128,7 +128,7 @@ async function serve(request, response) {
     const first = Buffer.from(parts.first);
     const middle = parts.middle === undefined ? undefined : Buffer.from(parts.middle);
     const last = Buffer.from(parts.last);
-    response.writeHead(200, { "content-type": "message/hpke-http-response", "cache-control": "no-store" });
+    response.writeHead(200, { "content-type": "message/vnd.dualeai.hpke-http-res", "cache-control": "no-store" });
     response.write(first);
     pendingRelay = { response, middle, last };
     response.once("close", () => {
@@ -158,7 +158,7 @@ async function serve(request, response) {
     pathname === "/test/whole-request.mjs" ||
     pathname.startsWith("/dist/") ||
     pathname.startsWith("/_wasm/browser/");
-  const path = pathname === "/vectors/key-discovery-v3.json"
+  const path = pathname === "/vectors/key-discovery-v4.json"
     ? join(repositoryRoot, "rust/hpke-http/tests", pathname)
     : resolve(packageRoot, `.${pathname}`);
   if (!path.startsWith(`${repositoryRoot}${sep}rust${sep}`) && (!allowed || !path.startsWith(`${packageRoot}${sep}`))) {

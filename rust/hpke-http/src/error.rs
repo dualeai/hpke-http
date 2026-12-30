@@ -14,20 +14,16 @@ pub enum Error {
     #[error("invalid configuration")]
     InvalidConfiguration,
     /// A value from the caller or from the peer is larger than a limit, or one key
-    /// reached its limit of records or bytes.
+    /// reached its limit of chunks or bytes.
     #[error("limit exceeded")]
     LimitExceeded,
-    /// An envelope or key record is truncated, has trailing data, or has an invalid field.
+    /// A protected body or a key record is cut, has bytes after its end, or has an invalid field.
     #[error("malformed envelope")]
     MalformedEnvelope,
-    /// The request has a protocol version that this implementation does not support.
-    /// A reply with another version gives [`Error::MalformedEnvelope`].
-    #[error("unsupported protocol version")]
-    UnsupportedVersion,
-    /// The envelope names a cryptographic suite outside protocol version 4.
+    /// The request names another cryptographic suite.
     #[error("unsupported cryptographic suite")]
     UnsupportedSuite,
-    /// The request uses an HTTP method outside protocol version 4.
+    /// The request uses another HTTP method than those of [`crate::Method`].
     #[error("unsupported HTTP method")]
     UnsupportedMethod,
     /// The request names a server key ID that this server does not have.
@@ -46,9 +42,6 @@ pub enum Error {
     /// decision came at or after its deadline.
     #[error("invalid request time")]
     InvalidRequestTime,
-    /// A replay decision was created for another authenticated request.
-    #[error("replay decision does not match request")]
-    ReplayDecisionMismatch,
     /// The platform could not provide a usable Unix time.
     #[error("system clock unavailable")]
     ClockUnavailable,
@@ -77,7 +70,6 @@ impl Error {
             Self::InvalidConfiguration => "invalid_configuration",
             Self::LimitExceeded => "limit_exceeded",
             Self::MalformedEnvelope => "malformed_envelope",
-            Self::UnsupportedVersion => "unsupported_version",
             Self::UnsupportedSuite => "unsupported_suite",
             Self::UnsupportedMethod => "unsupported_method",
             Self::UnknownRecipientKey => "unknown_recipient_key",
@@ -85,7 +77,6 @@ impl Error {
             Self::AuthenticationFailed => "authentication_failed",
             Self::ReplayRejected => "replay_rejected",
             Self::InvalidRequestTime => "invalid_request_time",
-            Self::ReplayDecisionMismatch => "replay_decision_mismatch",
             Self::ClockUnavailable => "clock_unavailable",
             Self::EntropyUnavailable => "entropy_unavailable",
             Self::UntrustedKey => "untrusted_key",

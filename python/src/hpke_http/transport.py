@@ -24,7 +24,7 @@ class TransportError(RuntimeError):
 
     Key GET failures use ``discovery_network``, ``discovery_status``,
     ``discovery_response``, or ``discovery_expired``. The last code means a
-    lease ended before POST START was sent. A key record that no trusted root
+    lease ended before the POST started. A key record that no trusted root
     signed gives ``untrusted_key``. Other record faults are ``expired_key`` and
     ``unsupported_key_record``. A field of the app request that the engine
     refuses, such as a path with ``%2F``, gives ``ProtocolError`` with the
@@ -43,7 +43,7 @@ class TransportError(RuntimeError):
 
 def filter_request_headers(fields: Iterable[tuple[str, str]]) -> tuple[Header, ...]:
     """Drop transport fields and ``Accept-Encoding``. Keep the order of the other fields."""
-    # The HTTP library sets Accept-Encoding, but a logical reply has no content coding.
+    # The HTTP library sets Accept-Encoding, but the engine selects the coding of a reply.
     return _filter_headers(fields, _CONNECTION_FIELDS | {"accept-encoding"})
 
 
@@ -58,7 +58,7 @@ def _filter_headers(fields: Iterable[tuple[str, str]], denied: frozenset[str]) -
         if name == "content-encoding" and any(coding.strip().lower() != "identity" for coding in value.split(",")):
             raise TransportError(
                 "inner_content_encoding",
-                "logical HTTP messages support only identity content coding",
+                "the app body of a protected message must have no content coding",
             )
     connection_options = {
         option.strip().lower()
@@ -67,7 +67,8 @@ def _filter_headers(fields: Iterable[tuple[str, str]], denied: frozenset[str]) -
         for option in value.split(",")
         if option.strip()
     }
-    excluded = denied | connection_options
+    # The engine writes Content-Encoding itself. Here it can only be "identity", which says nothing.
+    excluded = denied | connection_options | {"content-encoding"}
     return tuple(Header(name, value) for name, value in normalized if name not in excluded)
 
 
@@ -83,7 +84,7 @@ def validate_outer_response(
     content_types: Sequence[str],
     content_encodings: Sequence[str],
 ) -> None:
-    """Check the outer reply before reading protected response records."""
+    """Check the outer reply before its body is read."""
     if status_code != _OUTER_OK_STATUS:
         raise TransportError(
             "outer_status",

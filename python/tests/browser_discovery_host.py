@@ -21,7 +21,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from hpke_http.middleware.fastapi import HPKEMiddleware
 from hpke_http.testing import make_local_keys
 
-KEY_ID = b"browser-key"
+KEY_ID = 7
 PSK = b"a 32-byte minimum browser credential"
 PSK_ID = b"browser-tenant"
 

@@ -1,14 +1,14 @@
-//! Boundary, mutation, and cross-context rejection tests for protocol version 4.
+//! The public API: round trips, changed bytes, values at each limit, and bad values.
 
 mod support;
 
 use hpke_http::{
     Client, Error, HARD_MAX_BODY_LEN, HARD_MAX_HEADER_BYTES, HARD_MAX_HEADER_COUNT,
-    HARD_MAX_REQUEST_BYTES, HARD_MAX_TARGET_LEN, HeaderField, Limits, Method, Request, Response,
-    ResponseToken, Server, ServerKey, generate_key_pair,
+    HARD_MAX_REQUEST_BYTES, HARD_MAX_TARGET_LEN, HeaderField, Limits, Method, RequestHead,
+    Response, ResponseReader, Server, ServerKey, generate_key_pair,
 };
 
-const KEY_ID: &[u8] = b"primary-2026-09";
+const KEY_ID: u8 = 26;
 const PSK: &[u8] = b"a 32-byte minimum test credential!";
 const PSK_ID: &[u8] = b"tenant-42";
 
@@ -25,8 +25,8 @@ fn engines_with_limits(limits: Limits) -> Result<(Client, Server), Error> {
     ))
 }
 
-fn request(method: Method, body: &[u8]) -> Request {
-    Request {
+fn head(method: Method) -> RequestHead {
+    RequestHead {
         method,
         authority: b"api.example.test".to_vec(),
         path: b"/items?limit=2".to_vec(),
@@ -34,7 +34,6 @@ fn request(method: Method, body: &[u8]) -> Request {
             name: b"content-type".to_vec(),
             value: b"application/octet-stream".to_vec(),
         }],
-        body: body.to_vec(),
     }
 }
 
@@ -53,14 +52,14 @@ fn protect_response(
     client: &Client,
     server: &Server,
     status: u16,
-) -> Result<(ResponseToken, Vec<u8>), Error> {
-    let protected = client.protect(&request(Method::Post, b"request"))?;
-    let (envelope, response_token) = protected.into_parts();
-    let preparsed = support::preparse(server, &envelope)?;
-    let authenticated = preparsed.authenticate(server, PSK)?;
-    let opened = authenticated.admit(true)?;
-    let envelope = opened.response.protect_finite(&response(status))?;
-    Ok((response_token, envelope))
+) -> Result<(ResponseReader, Vec<u8>), Error> {
+    let (wire, reader) = client.protect(&head(Method::Post), b"request")?;
+    let (_, _, right) = support::open(server, &wire, PSK)?;
+    let reply = response(status);
+    Ok((
+        reader,
+        right.protect(reply.status, &reply.headers, &reply.body)?,
+    ))
 }
 
 /// Run `check` for each case in `0..count` on four threads, because a case can
@@ -74,194 +73,118 @@ fn each_case(count: usize, check: impl Fn(usize) + Sync) {
     });
 }
 
-fn request_is_rejected(server: &Server, envelope: &[u8]) -> bool {
-    match support::preparse(server, envelope) {
-        Ok(preparsed) => match preparsed.authenticate(server, PSK) {
-            Ok(authenticated) => authenticated.admit(true).is_err(),
-            Err(_) => true,
-        },
-        Err(_) => true,
-    }
-}
-
 #[test]
-fn every_supported_method_and_status_boundary_round_trips() -> Result<(), Error> {
+fn every_method_and_status_boundary_round_trips() -> Result<(), Error> {
     let (client, server) = engines_with_limits(Limits::default())?;
-    let methods = [
-        Method::Get,
-        Method::Post,
-        Method::Put,
-        Method::Patch,
-        Method::Delete,
-        Method::Head,
-        Method::Options,
-    ];
-    let statuses = [200, 204, 299, 300, 399, 400, 499, 500, 599];
+    let statuses = [200, 299, 300, 399, 400, 599, 500];
+    for (index, (method, status)) in Method::ALL.into_iter().zip(statuses).enumerate() {
+        let sent = (head(method), vec![u8::try_from(index).unwrap_or_default()]);
+        let (wire, reader) = client.protect(&sent.0, &sent.1)?;
+        let (mut got, body, right) = support::open(&server, &wire, PSK)?;
+        // The library puts its date in front.
+        assert_eq!(got.headers.remove(0).name, b"date");
+        assert_eq!((got, body), sent);
 
-    for (index, method) in methods.into_iter().enumerate() {
-        let expected_request = request(method, &[u8::try_from(index).unwrap_or_default()]);
-        let protected = client.protect(&expected_request)?;
-        let (envelope, response_token) = protected.into_parts();
-        let preparsed = support::preparse(&server, &envelope)?;
-        let authenticated = preparsed.authenticate(&server, PSK)?;
-        let opened = authenticated.admit(true)?;
-        assert_eq!(opened.request, expected_request);
-
-        let mut expected_response = response(statuses[index]);
-        if method == Method::Head || matches!(expected_response.status, 204 | 205 | 304) {
-            expected_response.body.clear();
+        let mut reply = response(status);
+        if method == Method::Head {
+            reply.body.clear();
         }
-        let envelope = opened.response.protect_finite(&expected_response)?;
-        assert_eq!(response_token.open_finite(&envelope)?, expected_response);
+        let wire = right.protect(reply.status, &reply.headers, &reply.body)?;
+        assert_eq!(support::read_finite(reader, &wire)?, reply);
     }
     Ok(())
 }
 
+/// Two servers can open the same request, so each one draws its own nonce.
 #[test]
-fn bodyless_http_responses_are_rejected_in_the_shared_engine() -> Result<(), Error> {
+fn each_reply_has_a_new_nonce() -> Result<(), Error> {
     let (client, server) = engines_with_limits(Limits::default())?;
-    for (method, status) in [
-        (Method::Head, 200),
-        (Method::Get, 204),
-        (Method::Get, 205),
-        (Method::Get, 304),
-    ] {
-        let protected = client.protect(&request(method, b"request"))?;
-        let preparsed = support::preparse(&server, protected.envelope())?;
-        let authenticated = preparsed.authenticate(&server, PSK)?;
-        let opened = authenticated.admit(true)?;
-        assert_eq!(
-            opened.response.protect_finite(&response(status)).err(),
-            Some(Error::InvalidConfiguration)
-        );
-    }
+    let (wire, _) = client.protect(&head(Method::Get), b"")?;
+    let reply = || -> Result<Vec<u8>, Error> {
+        let (_, _, right) = support::open(&server, &wire, PSK)?;
+        Ok(right.protect(204, &[], b"")?)
+    };
+    let (first, second) = (reply()?, reply()?);
+    assert_ne!(first[..32], second[..32]);
+    assert_eq!(first.len(), second.len());
     Ok(())
 }
 
 #[test]
-fn request_prefix_errors_are_classified_before_credentials() -> Result<(), Error> {
+fn every_cut_and_every_changed_byte_of_a_request_is_refused() -> Result<(), Error> {
     let (client, server) = engines_with_limits(Limits::default())?;
-    let envelope = client
-        .protect(&request(Method::Post, b"body"))?
-        .envelope()
-        .to_vec();
-    let cases = [
-        (0, Error::MalformedEnvelope),
-        (4, Error::UnsupportedVersion),
-        (7, Error::UnsupportedSuite),
-        (9, Error::UnsupportedSuite),
-        (11, Error::UnsupportedSuite),
-    ];
-    for (offset, expected) in cases {
-        let mut mutated = envelope.clone();
-        mutated[offset] ^= 1;
-        assert_eq!(support::preparse(&server, &mutated).err(), Some(expected));
-    }
-
-    for offset in [5, 6] {
-        let mut empty_id = envelope.clone();
-        empty_id[offset] = 0;
-        assert_eq!(
-            support::preparse(&server, &empty_id).err(),
-            Some(Error::MalformedEnvelope)
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn every_request_truncation_and_single_byte_mutation_is_rejected() -> Result<(), Error> {
-    let (client, server) = engines_with_limits(Limits::default())?;
-    let envelope = client
-        .protect(&request(Method::Post, b"sensitive body"))?
-        .envelope()
-        .to_vec();
-
-    each_case(envelope.len(), |length| {
-        assert!(
-            request_is_rejected(&server, &envelope[..length]),
-            "cut to {length} bytes"
-        );
-    });
-    each_case(envelope.len(), |offset| {
-        let mut mutated = envelope.clone();
-        mutated[offset] ^= 1;
-        assert!(
-            request_is_rejected(&server, &mutated),
-            "change at byte {offset}"
-        );
+    let (wire, _) = client.protect(&head(Method::Post), b"sensitive body")?;
+    let opens = |wire: &[u8]| support::open(&server, wire, PSK).is_ok();
+    assert!(opens(&wire));
+    each_case(wire.len(), |at| {
+        assert!(!opens(&wire[..at]), "cut to {at} bytes");
+        let mut changed = wire.clone();
+        changed[at] ^= 1;
+        assert!(!opens(&changed), "change at byte {at}");
     });
     Ok(())
 }
 
-/// A bad point and a bad tag give the same error, so that the error does not tell which part failed.
+/// A bad point and a bad tag give the same answer, so that it does not tell which part failed.
 #[test]
-fn every_bad_part_of_the_encapsulated_key_gives_one_error() -> Result<(), Error> {
+fn every_bad_part_of_the_encapsulated_key_gives_one_answer() -> Result<(), Error> {
     let (client, server) = engines_with_limits(Limits::default())?;
-    let (envelope, _) = client
-        .protect(&request(Method::Post, b"request"))?
-        .into_parts();
-    let enc = 21 + KEY_ID.len() + PSK_ID.len();
-    let start = server
-        .stream_start_length(&envelope)?
-        .ok_or(Error::MalformedEnvelope)?;
+    let (wire, _) = client.protect(&head(Method::Post), b"request")?;
+    // The key ID, the suite, and the PSK ID with its length.
+    let enc = 1 + 6 + 1 + PSK_ID.len();
     for (name, at, change) in [
+        ("key ID", 0, 1),
+        ("KEM ID", 2, 1),
+        ("PSK ID", 9, 1),
         ("ML-KEM part", enc + 9, 1),
         ("form of the point", enc + 1568, 6),
         ("point not on the curve", enc + 1664, 1),
-        ("tag of START", start - 1, 1),
+        ("tag of chunk 0", wire.len() - 1, 1),
     ] {
-        let mut changed = envelope.clone();
+        let mut changed = wire.clone();
         changed[at] ^= change;
-        let result = support::preparse(&server, &changed)
-            .and_then(|request| request.authenticate(&server, PSK));
-        assert_eq!(result.err(), Some(Error::AuthenticationFailed), "{name}");
+        let (start, _) = support::start(&changed)?;
+        let refusal = server.authenticate(start, Some(PSK)).err();
+        assert!(
+            refusal.is_some_and(|refusal| refusal.status == 422 && refusal.reply.is_none()),
+            "{name}"
+        );
     }
-    // A later record fails when the server reads it, after replay admission.
-    let mut changed = envelope.clone();
-    changed[envelope.len() - 1] ^= 1;
-    assert_eq!(
-        support::open(&server, &changed, PSK).err(),
-        Some(Error::AuthenticationFailed)
-    );
     Ok(())
 }
 
 #[test]
-fn every_response_truncation_and_single_byte_mutation_is_rejected() -> Result<(), Error> {
+fn every_cut_and_every_changed_byte_of_a_reply_is_refused() -> Result<(), Error> {
     let (client, server) = engines_with_limits(Limits::default())?;
-    let (_, reference) = protect_response(&client, &server, 200)?;
-
-    each_case(reference.len(), |length| {
-        let rejected = protect_response(&client, &server, 200).map(|(token, envelope)| {
-            envelope.len() == reference.len() && token.open_finite(&envelope[..length]).is_err()
-        });
-        assert_eq!(rejected, Ok(true), "cut to {length} bytes");
-    });
-    each_case(reference.len(), |offset| {
-        let rejected = protect_response(&client, &server, 200).map(|(token, mut envelope)| {
-            envelope[offset] ^= 1;
-            token.open_finite(&envelope).is_err()
-        });
-        assert_eq!(rejected, Ok(true), "change at byte {offset}");
+    let (reader, wire) = protect_response(&client, &server, 200)?;
+    assert_eq!(support::read_finite(reader, &wire)?, response(200));
+    each_case(wire.len(), |at| {
+        for change in [false, true] {
+            let refused = protect_response(&client, &server, 200).map(|(reader, mut wire)| {
+                if change {
+                    wire[at] ^= 1;
+                } else {
+                    wire.truncate(at);
+                }
+                support::read_finite(reader, &wire).is_err()
+            });
+            assert_eq!(refused, Ok(true), "byte {at}");
+        }
     });
     Ok(())
 }
 
 #[test]
-fn response_tokens_reject_cross_request_envelopes() -> Result<(), Error> {
+fn a_reply_to_another_request_is_refused() -> Result<(), Error> {
     let (client, server) = engines_with_limits(Limits::default())?;
-    let (first_token, first_envelope) = protect_response(&client, &server, 200)?;
-    let (second_token, second_envelope) = protect_response(&client, &server, 201)?;
-
-    assert_eq!(
-        first_token.open_finite(&second_envelope).err(),
-        Some(Error::AuthenticationFailed)
-    );
-    assert_eq!(
-        second_token.open_finite(&first_envelope).err(),
-        Some(Error::AuthenticationFailed)
-    );
+    let (first, for_first) = protect_response(&client, &server, 200)?;
+    let (second, for_second) = protect_response(&client, &server, 201)?;
+    for (reader, wire) in [(first, for_second), (second, for_first)] {
+        assert_eq!(
+            support::read_finite(reader, &wire).err(),
+            Some(Error::AuthenticationFailed)
+        );
+    }
     Ok(())
 }
 
@@ -269,13 +192,14 @@ fn response_tokens_reject_cross_request_envelopes() -> Result<(), Error> {
 fn configured_limits_apply_at_exact_boundaries() -> Result<(), Error> {
     let limits = Limits {
         max_body_len: 3,
-        max_header_bytes: 7,
-        max_header_count: 1,
+        // The date field of the library, 33 bytes, and 7 bytes.
+        max_header_bytes: 40,
+        max_header_count: 2,
         max_target_len: 5,
         max_request_bytes: 3,
     };
     let (client, _) = engines_with_limits(limits)?;
-    let accepted = Request {
+    let accepted = RequestHead {
         method: Method::Options,
         authority: b"a.io".to_vec(),
         path: b"*".to_vec(),
@@ -283,25 +207,23 @@ fn configured_limits_apply_at_exact_boundaries() -> Result<(), Error> {
             name: b"x".to_vec(),
             value: b"123456".to_vec(),
         }],
-        body: b"123".to_vec(),
     };
-    let _ = client.protect(&accepted)?;
+    let result = |head: &RequestHead, body: &[u8]| client.protect(head, body).err();
+    assert_eq!(result(&accepted, b"123"), None);
+    assert_eq!(result(&accepted, b"1234"), Some(Error::LimitExceeded));
 
     let mut too_large = accepted.clone();
-    too_large.body.push(4);
-    assert_eq!(client.protect(&too_large).err(), Some(Error::LimitExceeded));
-    too_large = accepted.clone();
     too_large.headers[0].value.push(b'7');
-    assert_eq!(client.protect(&too_large).err(), Some(Error::LimitExceeded));
+    assert_eq!(result(&too_large, b"123"), Some(Error::LimitExceeded));
     too_large = accepted.clone();
     too_large.headers.push(HeaderField {
         name: b"y".to_vec(),
         value: Vec::new(),
     });
-    assert_eq!(client.protect(&too_large).err(), Some(Error::LimitExceeded));
+    assert_eq!(result(&too_large, b"123"), Some(Error::LimitExceeded));
     too_large = accepted;
     too_large.path = b"/x".to_vec();
-    assert_eq!(client.protect(&too_large).err(), Some(Error::LimitExceeded));
+    assert_eq!(result(&too_large, b"123"), Some(Error::LimitExceeded));
     Ok(())
 }
 
@@ -338,11 +260,9 @@ fn invalid_configuration_is_rejected_before_protection() -> Result<(), Error> {
             .is_err()
         );
     }
-    for key_id in [&[][..], &[0; 256]] {
-        assert_eq!(
-            generate_key_pair(key_id).err(),
-            Some(Error::InvalidConfiguration)
-        );
+    for psk_id in [0, 256] {
+        let client = Client::new(key.clone(), PSK.into(), vec![0; psk_id], Limits::default());
+        assert_eq!(client.err(), Some(Error::InvalidConfiguration));
     }
     Ok(())
 }
@@ -350,7 +270,7 @@ fn invalid_configuration_is_rejected_before_protection() -> Result<(), Error> {
 #[test]
 fn authority_syntax_is_validated_without_normalization() -> Result<(), Error> {
     let (client, _) = engines_with_limits(Limits::default())?;
-    let mut invalid = request(Method::Post, b"body");
+    let mut invalid = head(Method::Post);
     for authority in [
         b"".as_slice(),
         b"user@example.test",
@@ -368,7 +288,7 @@ fn authority_syntax_is_validated_without_normalization() -> Result<(), Error> {
     ] {
         invalid.authority = authority.to_vec();
         assert_eq!(
-            client.protect(&invalid).err(),
+            client.protect(&invalid, b"body").err(),
             Some(Error::InvalidConfiguration)
         );
     }
@@ -382,9 +302,9 @@ fn authority_syntax_is_validated_without_normalization() -> Result<(), Error> {
         b"[2001:db8::1]:443",
         b"[v1.fe80]",
     ] {
-        let mut valid = request(Method::Get, b"");
+        let mut valid = head(Method::Get);
         valid.authority = authority.to_vec();
-        let _ = client.protect(&valid)?;
+        let _ = client.protect(&valid, b"")?;
     }
 
     Ok(())
@@ -407,13 +327,13 @@ fn every_profile_forbidden_field_is_rejected() -> Result<(), Error> {
         b"transfer-encoding",
         b"upgrade",
     ] {
-        let mut invalid = request(Method::Post, b"body");
+        let mut invalid = head(Method::Post);
         invalid.headers = vec![HeaderField {
             name: name.to_vec(),
             value: b"field-value".to_vec(),
         }];
         assert_eq!(
-            client.protect(&invalid).err(),
+            client.protect(&invalid, b"body").err(),
             Some(Error::InvalidConfiguration),
             "{name:?} must not cross the whole-message boundary"
         );
@@ -423,8 +343,8 @@ fn every_profile_forbidden_field_is_rejected() -> Result<(), Error> {
 
 #[test]
 fn invalid_http_values_are_rejected() -> Result<(), Error> {
-    let (client, server) = engines_with_limits(Limits::default())?;
-    let mut invalid = request(Method::Post, b"body");
+    let (client, _) = engines_with_limits(Limits::default())?;
+    let mut invalid = head(Method::Post);
 
     for path in [
         b"relative".as_slice(),
@@ -442,32 +362,32 @@ fn invalid_http_values_are_rejected() -> Result<(), Error> {
     ] {
         invalid.path = path.to_vec();
         assert_eq!(
-            client.protect(&invalid).err(),
+            client.protect(&invalid, b"body").err(),
             Some(Error::InvalidConfiguration)
         );
     }
 
-    invalid = request(Method::Post, b"body");
+    invalid = head(Method::Post);
     invalid.path = b"/caf%C3%A9?next=%2Fitems".to_vec();
-    let _ = client.protect(&invalid)?;
+    let _ = client.protect(&invalid, b"body")?;
 
     invalid.path = b"/literal/%252e".to_vec();
-    let _ = client.protect(&invalid)?;
+    let _ = client.protect(&invalid, b"body")?;
 
-    invalid = request(Method::Get, b"body");
+    invalid = head(Method::Get);
     invalid.path = b"*".to_vec();
     assert_eq!(
-        client.protect(&invalid).err(),
+        client.protect(&invalid, b"body").err(),
         Some(Error::InvalidConfiguration)
     );
 
-    invalid = request(Method::Post, b"body");
+    invalid = head(Method::Post);
     invalid.headers = vec![HeaderField {
         name: b"x-test".to_vec(),
         value: b"unsafe\r\nvalue".to_vec(),
     }];
     assert_eq!(
-        client.protect(&invalid).err(),
+        client.protect(&invalid, b"body").err(),
         Some(Error::InvalidConfiguration)
     );
 
@@ -481,23 +401,14 @@ fn invalid_http_values_are_rejected() -> Result<(), Error> {
             value: "snowman: ☃".as_bytes().to_vec(),
         }],
     ] {
-        invalid = request(Method::Post, b"body");
+        invalid = head(Method::Post);
         invalid.headers = headers;
         assert_eq!(
-            client.protect(&invalid).err(),
+            client.protect(&invalid, b"body").err(),
             Some(Error::InvalidConfiguration)
         );
     }
 
-    let protected = client.protect(&request(Method::Post, b"body"))?;
-    let (envelope, _) = protected.into_parts();
-    let preparsed = support::preparse(&server, &envelope)?;
-    let authenticated = preparsed.authenticate(&server, PSK)?;
-    let opened = authenticated.admit(true)?;
-    assert_eq!(
-        opened.response.protect_finite(&response(199)).err(),
-        Some(Error::InvalidConfiguration)
-    );
     Ok(())
 }
 
@@ -516,7 +427,9 @@ fn debug_output_redacts_private_keys_and_credentials() -> Result<(), Error> {
         Limits::default(),
     )?;
     let server = Server::new(&private_key, &public_key, Limits::default())?;
-    assert!(!format!("{client:?}").contains("minimum test credential"));
-    assert!(format!("{server:?}").contains("[REDACTED]"));
+    assert_eq!(
+        format!("{client:?} {server:?}"),
+        "Client { .. } Server { .. }"
+    );
     Ok(())
 }

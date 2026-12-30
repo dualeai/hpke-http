@@ -1,4 +1,4 @@
-"""HTTPX uses one v4 request stream for each logical body shape."""
+"""HTTPX uses one protected POST for each shape of the app body."""
 
 from __future__ import annotations
 
@@ -10,14 +10,14 @@ from typing import cast
 import httpx
 import pytest
 
-from hpke_http import Response, Server
+from hpke_http import Server
 from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE
+from tests.exchange import open_request
 from tests.local_keys import record_body
-from tests.stream_request import open_stream_request
 
-KEY_ID = b"primary-2026-09"
+KEY_ID = 7
 PSK = b"a 32-byte minimum test credential!"
 PSK_ID = b"tenant-42"
 ENDPOINT = "https://api.example.test/protected"
@@ -67,12 +67,12 @@ async def test_pinned_key_uses_one_post_for_each_body_shape() -> None:
         calls.append(request.method)
         assert request.method == "POST"
         assert request.headers["content-type"] == REQUEST_MEDIA_TYPE
-        opened = open_stream_request(server, await request.aread(), PSK)
-        bodies.append(opened.request.body)
+        opened = open_request(server, await request.aread(), PSK)
+        bodies.append(opened.body)
         return httpx.Response(
             200,
             headers={"content-type": RESPONSE_MEDIA_TYPE},
-            content=opened.protect_response(Response(status=200, body=b"ok")),
+            content=opened.right.protect(200, (), b"ok"),
         )
 
     try:
@@ -116,12 +116,12 @@ async def test_discovery_reads_key_before_one_use_source() -> None:
                 headers={"content-type": "application/octet-stream"},
                 content=record_body(keys),
             )
-        opened = open_stream_request(server, await request.aread(), PSK)
-        assert opened.request.body == b"body"
+        opened = open_request(server, await request.aread(), PSK)
+        assert opened.body == b"body"
         return httpx.Response(
             200,
             headers={"content-type": RESPONSE_MEDIA_TYPE},
-            content=opened.protect_response(Response(status=200, body=b"ok")),
+            content=opened.right.protect(200, (), b"ok"),
         )
 
     try:

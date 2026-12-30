@@ -2,7 +2,7 @@
 
 use crate::Error;
 
-/// Splits an event stream into blocks for [`crate::ResponseSealer::seal_sse_block`].
+/// Splits an event stream into events for [`crate::ResponseWriter::seal_event`].
 /// It changes CR and CRLF to LF.
 #[derive(Debug)]
 pub struct SseSplitter {

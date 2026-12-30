@@ -1,30 +1,34 @@
-//! Server keys, trusted roots and HHKD v3 key records.
+//! Server keys, trusted roots and HHKD v4 key records.
 use std::{fmt, sync::Arc};
 
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, HARD_MAX_ID_LEN,
-    codec::KEM_ID,
+    Error,
     crypto::{Active, random},
-    engine::unix_time_seconds,
+    date::unix_time_seconds,
+    envelope::SUITE,
     hpke::{self, PUBLIC_KEY_LEN, SEED_LEN},
     pem::{self, KeyFileKind},
     signature::{MAX_SIGNATURE_LEN, RootPublic, has_exact_size},
 };
 
 const MAGIC: &[u8; 4] = b"HHKD";
-const VERSION: u8 = 3;
-/// Magic, version, KEM ID and key ID length.
-const FIXED_LEN: usize = 8;
+const VERSION: u8 = 4;
+/// Magic and version.
+const FIXED_LEN: usize = 5;
+/// The KEM ID, then the KDF and AEAD IDs.
+const SUITE_PARTS: (&[u8], &[u8]) = SUITE.split_at(2);
+const KEM_ID: &[u8] = SUITE_PARTS.0;
+/// Key ID, KEM ID, public key, size of the suite list, and one suite (RFC 9458, section 3.1).
+const KEY_CONFIG_LEN: usize = 1 + 2 + PUBLIC_KEY_LEN + 2 + 4;
 /// `expires_at` and `use_for_s`.
 const LIFE_LEN: usize = 8 + 4;
 /// The application context of the signature (RFC 10073, section 2.2). It keeps
 /// other uses of the same root key apart.
-pub(crate) const RECORD_CONTEXT: &[u8] = b"hpke-http/4 key record";
+pub(crate) const RECORD_CONTEXT: &[u8] = b"hpke-http/6 key record";
 /// Largest key record in bytes. A client stops a key GET body at this size.
-pub const MAX_KEY_RECORD_LEN: usize =
-    FIXED_LEN + HARD_MAX_ID_LEN + PUBLIC_KEY_LEN + LIFE_LEN + MAX_SIGNATURE_LEN;
+pub const MAX_KEY_RECORD_LEN: usize = FIXED_LEN + KEY_CONFIG_LEN + LIFE_LEN + MAX_SIGNATURE_LEN;
 
 /// SPKI bytes in front of a root public key (OID 1.3.6.1.5.5.7.6.49).
 pub(crate) const SPKI_PREFIX: &[u8] =
@@ -70,22 +74,20 @@ impl KeyPair {
 
 /// Generate a server key pair. The public key file also holds `key_id`.
 ///
-/// Use a new key ID for each key. The ID is public, and each request shows it.
+/// The ID is public, and each request shows it. Use each ID for one key at a time: give it to a new
+/// key only after the old private key with this ID is deleted.
 ///
 /// # Errors
 ///
-/// - [`Error::InvalidConfiguration`]: the ID does not have 1 to 255 bytes.
 /// - [`Error::EntropyUnavailable`]: the random source fails.
 /// - [`Error::CryptoFailure`]: the crypto library fails.
-pub fn generate_key_pair(key_id: &[u8]) -> Result<KeyPair, Error> {
-    let mut public = public_prefix(key_id)?;
+pub fn generate_key_pair(key_id: u8) -> Result<KeyPair, Error> {
     let seed = random::<SEED_LEN>()?;
     let (_, key) = hpke::key_pair::<Active>(&seed)?;
-    public.extend_from_slice(&key);
-    let private = Zeroizing::new([&KEM_ID.to_be_bytes(), seed.as_slice()].concat());
+    let private = Zeroizing::new([KEM_ID, seed.as_slice()].concat());
     Ok(KeyPair::new(
         pem::encode(KeyFileKind::ServerPrivate, &private),
-        pem::encode(KeyFileKind::ServerPublic, &public).to_string(),
+        public_file(key_id, &key),
     ))
 }
 
@@ -94,80 +96,71 @@ pub fn generate_key_pair(key_id: &[u8]) -> Result<KeyPair, Error> {
 /// A server private key file holds no key ID. So give the ID of this key: the
 /// ID in its public key file or key record. With that ID, the result is the
 /// public key file that [`generate_key_pair`] gave for this key. Another ID
-/// gives a file for the same key, not a new key. Use a new key ID for each key.
+/// gives a file for the same key, not a new key.
 ///
 /// The call needs no root key. It uses no random source, so the same key and
 /// ID always give the same text.
 ///
 /// ```
-/// let (private_key, public_key) = hpke_http::generate_key_pair(b"api-2026")?.into_parts();
-/// assert_eq!(hpke_http::public_key_from_private(&private_key, b"api-2026")?, public_key);
+/// let (private_key, public_key) = hpke_http::generate_key_pair(26)?.into_parts();
+/// assert_eq!(hpke_http::public_key_from_private(&private_key, 26)?, public_key);
 /// # Ok::<(), hpke_http::Error>(())
 /// ```
 ///
 /// # Errors
 ///
 /// Returns [`Error::InvalidConfiguration`] if the text is not one valid server
-/// private key file, or if the ID does not have 1 to 255 bytes.
-pub fn public_key_from_private(private_key: &str, key_id: &[u8]) -> Result<String, Error> {
-    let mut public = public_prefix(key_id)?;
-    public.extend_from_slice(&load_private(private_key)?.1);
-    Ok(pem::encode(KeyFileKind::ServerPublic, &public).to_string())
+/// private key file.
+pub fn public_key_from_private(private_key: &str, key_id: u8) -> Result<String, Error> {
+    Ok(public_file(key_id, &load_private(private_key)?.1))
 }
 
-/// Fields 1 to 5 of a key record.
-fn public_prefix(key_id: &[u8]) -> Result<Vec<u8>, Error> {
-    let length = u8::try_from(key_id.len())
-        .ok()
-        .filter(|length| *length > 0)
-        .ok_or(Error::InvalidConfiguration)?;
-    Ok([
-        &MAGIC[..],
-        &[VERSION],
-        &KEM_ID.to_be_bytes(),
-        &[length],
-        key_id,
+/// The key configuration as PEM text.
+fn public_file(key_id: u8, public_key: &[u8]) -> String {
+    let size = u16::try_from(SUITE_PARTS.1.len()).unwrap_or_default();
+    let config = [
+        &[key_id],
+        KEM_ID,
+        public_key,
+        &size.to_be_bytes(),
+        SUITE_PARTS.1,
     ]
-    .concat())
+    .concat();
+    pem::encode(KeyFileKind::ServerPublic, &config).to_string()
 }
 
-/// Fields 1 to 6: the content of a server public key file and the start of a key record.
-pub(crate) struct PublicFields<'a> {
-    pub(crate) key_id: &'a [u8],
+/// The key configuration of RFC 9458, section 3.1, with the one suite of this format.
+pub(crate) struct KeyConfig<'a> {
+    pub(crate) key_id: u8,
     pub(crate) key: &'a [u8],
-    pub(crate) rest: &'a [u8],
 }
 
-impl<'a> PublicFields<'a> {
-    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
-        let rest = bytes.strip_prefix(MAGIC).ok_or(Error::MalformedEnvelope)?;
-        let (&version, rest) = rest.split_first().ok_or(Error::MalformedEnvelope)?;
-        if version != VERSION {
+impl<'a> KeyConfig<'a> {
+    fn parse(config: &'a [u8; KEY_CONFIG_LEN]) -> Result<Self, Error> {
+        let (ids, rest) = config.split_at(3);
+        let (key, suites) = rest.split_at(PUBLIC_KEY_LEN);
+        if &ids[1..] != KEM_ID || suites[..2] != [0, 4] || &suites[2..] != SUITE_PARTS.1 {
             return Err(Error::UnsupportedKeyRecord);
         }
-        let (key_type, rest) = rest
-            .split_first_chunk::<2>()
-            .ok_or(Error::MalformedEnvelope)?;
-        if u16::from_be_bytes(*key_type) != KEM_ID {
-            return Err(Error::UnsupportedKeyRecord);
-        }
-        let (&length, rest) = rest.split_first().ok_or(Error::MalformedEnvelope)?;
-        if length == 0 {
-            return Err(Error::MalformedEnvelope);
-        }
-        let (key_id, rest) = rest
-            .split_at_checked(usize::from(length))
-            .ok_or(Error::MalformedEnvelope)?;
-        let (key, rest) = rest
-            .split_at_checked(PUBLIC_KEY_LEN)
-            .ok_or(Error::MalformedEnvelope)?;
-        Ok(Self { key_id, key, rest })
+        Ok(Self {
+            key_id: ids[0],
+            key,
+        })
+    }
+
+    /// The content of a server public key file.
+    pub(crate) fn from_file(bytes: &'a [u8]) -> Result<Self, Error> {
+        bytes
+            .try_into()
+            .ok()
+            .and_then(|config| Self::parse(config).ok())
+            .ok_or(Error::InvalidConfiguration)
     }
 }
 
 /// All fields of a key record. The signature is **not** checked here.
 pub(crate) struct RecordFields<'a> {
-    pub(crate) public: PublicFields<'a>,
+    pub(crate) config: KeyConfig<'a>,
     pub(crate) expires_at: u64,
     pub(crate) use_for_s: u32,
     signed: &'a [u8],
@@ -176,26 +169,46 @@ pub(crate) struct RecordFields<'a> {
 
 impl<'a> RecordFields<'a> {
     pub(crate) fn parse(record: &'a [u8]) -> Result<Self, Error> {
-        let public = PublicFields::parse(record)?;
-        let (expires_at, rest) = public
-            .rest
-            .split_first_chunk::<8>()
-            .ok_or(Error::MalformedEnvelope)?;
-        let (use_for_s, signature) = rest
-            .split_first_chunk::<4>()
-            .ok_or(Error::MalformedEnvelope)?;
+        let cut = Error::MalformedEnvelope;
+        let rest = record.strip_prefix(MAGIC).ok_or(cut)?;
+        let (&version, rest) = rest.split_first().ok_or(cut)?;
+        if version != VERSION {
+            return Err(Error::UnsupportedKeyRecord);
+        }
+        let (config, rest) = rest.split_first_chunk().ok_or(cut)?;
+        let config = KeyConfig::parse(config)?;
+        let (expires_at, rest) = rest.split_first_chunk::<8>().ok_or(cut)?;
+        let (use_for_s, signature) = rest.split_first_chunk::<4>().ok_or(cut)?;
         let use_for_s = u32::from_be_bytes(*use_for_s);
         if use_for_s == 0 || !has_exact_size(signature) {
-            return Err(Error::MalformedEnvelope);
+            return Err(cut);
         }
         Ok(Self {
+            config,
             expires_at: u64::from_be_bytes(*expires_at),
             use_for_s,
             signed: &record[..record.len() - signature.len()],
             signature,
-            public,
         })
     }
+}
+
+/// Fields 1 to 5 of a key record, which the root key signs. `public_key` is a server public key file.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn signed_fields(
+    public_key: &str,
+    expires_at: u64,
+    use_for_s: u32,
+) -> Result<Vec<u8>, Error> {
+    let config = server_public_bytes(public_key)?;
+    Ok([
+        &MAGIC[..],
+        &[VERSION],
+        &config,
+        &expires_at.to_be_bytes(),
+        &use_for_s.to_be_bytes(),
+    ]
+    .concat())
 }
 
 /// The root public keys that a client trusts. The list is never empty.
@@ -263,12 +276,12 @@ fn root_public(block: &pem::Block) -> Result<RootPublic, Error> {
 /// use hpke_http::{Client, Limits};
 ///
 /// let from_network: Vec<u8> = Vec::new();
-/// let client = Client::new(from_network, vec![1; 32], b"tenant-1".to_vec(), Limits::default());
+/// let client = Client::new(from_network, vec![1; 48], b"tenant-1".to_vec(), Limits::default());
 /// ```
 #[derive(Clone)]
 pub struct ServerKey {
     pub(crate) key: Arc<hpke::PublicKey<Active>>,
-    pub(crate) key_id: Vec<u8>,
+    pub(crate) key_id: u8,
     life: Option<Life>,
 }
 
@@ -283,7 +296,7 @@ impl fmt::Debug for ServerKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ServerKey")
-            .field("key_id_len", &self.key_id.len())
+            .field("key_id", &self.key_id)
             .field("expires_at", &self.expires_at())
             .finish_non_exhaustive()
     }
@@ -329,7 +342,7 @@ impl ServerKey {
         if now_unix_s >= fields.expires_at {
             return Err(Error::ExpiredKey);
         }
-        let mut key = Self::from_fields(&fields.public).map_err(|_| Error::MalformedEnvelope)?;
+        let mut key = Self::from_config(&fields.config).map_err(|_| Error::MalformedEnvelope)?;
         key.life = Some(Life {
             use_for_s: fields.use_for_s,
             expires_at: fields.expires_at,
@@ -351,27 +364,23 @@ impl ServerKey {
         let block = pem::decode_one(public_key)
             .filter(|block| block.label == KeyFileKind::ServerPublic)
             .ok_or(Error::InvalidConfiguration)?;
-        let fields = PublicFields::parse(&block.bytes).map_err(|_| Error::InvalidConfiguration)?;
-        if !fields.rest.is_empty() {
-            return Err(Error::InvalidConfiguration);
-        }
-        Self::from_fields(&fields)
+        Self::from_config(&KeyConfig::from_file(&block.bytes)?)
     }
 
-    fn from_fields(fields: &PublicFields<'_>) -> Result<Self, Error> {
+    fn from_config(config: &KeyConfig<'_>) -> Result<Self, Error> {
         let key =
-            hpke::PublicKey::from_bytes(fields.key).map_err(|_| Error::InvalidConfiguration)?;
+            hpke::PublicKey::from_bytes(config.key).map_err(|_| Error::InvalidConfiguration)?;
         Ok(Self {
             key: Arc::new(key),
-            key_id: fields.key_id.to_vec(),
+            key_id: config.key_id,
             life: None,
         })
     }
 
     /// Public ID of this key.
     #[must_use]
-    pub fn key_id(&self) -> &[u8] {
-        &self.key_id
+    pub const fn key_id(&self) -> u8 {
+        self.key_id
     }
 
     /// Seconds for which a client keeps this key before the next key GET.
@@ -405,7 +414,7 @@ impl ServerKey {
 /// A private key with its ID and, if the host has one, its signed record.
 pub(crate) struct ServerPrivate {
     pub(crate) key: hpke::PrivateKey<Active>,
-    pub(crate) key_id: Vec<u8>,
+    pub(crate) key_id: u8,
     pub(crate) record: Option<Vec<u8>>,
 }
 
@@ -414,21 +423,21 @@ impl ServerPrivate {
     pub(crate) fn load(private: &str, public: &str) -> Result<Self, Error> {
         let (key, expected) = load_private(private)?;
         let block = pem::decode_one(public).ok_or(Error::InvalidConfiguration)?;
-        let (fields, record) = match block.label {
-            KeyFileKind::ServerPublic => (PublicFields::parse(&block.bytes), None),
+        let (config, record) = match block.label {
+            KeyFileKind::ServerPublic => (KeyConfig::from_file(&block.bytes), None),
             KeyFileKind::KeyRecord => (
-                RecordFields::parse(&block.bytes).map(|record| record.public),
+                RecordFields::parse(&block.bytes).map(|record| record.config),
                 Some(block.bytes.to_vec()),
             ),
             _ => return Err(Error::InvalidConfiguration),
         };
-        let fields = fields.map_err(|_| Error::InvalidConfiguration)?;
-        if fields.key != expected || (record.is_none() && !fields.rest.is_empty()) {
+        let config = config.map_err(|_| Error::InvalidConfiguration)?;
+        if config.key != expected {
             return Err(Error::InvalidConfiguration);
         }
         Ok(Self {
             key,
-            key_id: fields.key_id.to_vec(),
+            key_id: config.key_id,
             record,
         })
     }
@@ -441,13 +450,13 @@ pub(crate) fn load_private(text: &str) -> Result<(hpke::PrivateKey<Active>, Vec<
         .ok_or(Error::InvalidConfiguration)?;
     let seed = block
         .bytes
-        .strip_prefix(&KEM_ID.to_be_bytes())
+        .strip_prefix(KEM_ID)
         .and_then(|seed| <&[u8; SEED_LEN]>::try_from(seed).ok())
         .ok_or(Error::InvalidConfiguration)?;
     hpke::key_pair(seed).map_err(|_| Error::InvalidConfiguration)
 }
 
-/// Read a server public key file and return its bytes.
+/// Read a server public key file. Gives the key configuration.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn server_public_bytes(text: &str) -> Result<Vec<u8>, Error> {
     ServerKey::pinned(text)?;

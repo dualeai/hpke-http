@@ -10,6 +10,7 @@ import tempfile
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any, Literal, NoReturn, cast
 
 import anyio
@@ -17,31 +18,32 @@ import pytest
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from hpke_http import (
-    AuthenticatedStreamRequest,
-    CheckedRecord,
+    Authenticated,
     Client,
     Header,
     Method,
-    PreparsedStreamRequest,
-    ProtectedRequest,
-    ProtocolError,
-    Request,
+    RequestHead,
     Response,
-    ResponseSealer,
+    ResponseHead,
+    ResponseReader,
+    ResponseRight,
+    ResponseWriter,
+    Server,
     ServerKey,
     SseSplitter,
-    StreamResponseRight,
 )
 from hpke_http.middleware import fastapi as fastapi_middleware
 from hpke_http.middleware.fastapi import HPKEMiddleware, PSKResolver, ReplayAdmitter
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE
+from tests.exchange import read_reply
 from tests.worker_gate import WorkerGate
 
-KEY_ID = b"primary-2026-09"
+KEY_ID = 7
 PSK = b"a 32-byte minimum test credential!"
 PSK_ID = b"tenant-42"
-_GET = Request(method=Method.GET, authority="api.example.test", path="/items")
+_GET = RequestHead(Method.GET, "api.example.test", "/items")
+_POST = RequestHead(Method.POST, "api.example.test", "/items")
 
 
 async def _resolve_psk(psk_id: bytes, _scope: Scope) -> bytes:
@@ -50,9 +52,9 @@ async def _resolve_psk(psk_id: bytes, _scope: Scope) -> bytes:
 
 
 @pytest.mark.asyncio
-async def test_unknown_recipient_stops_before_credentials_replay_and_app() -> None:
+async def test_unknown_recipient_stops_before_replay_and_app() -> None:
     active = make_local_keys(KEY_ID)
-    unknown = make_local_keys(b"unknown-key")
+    unknown = make_local_keys(KEY_ID + 1)
     client = Client(ServerKey.pinned(unknown.server_public_key), PSK, PSK_ID)
     calls: list[str] = []
 
@@ -70,27 +72,25 @@ async def test_unknown_recipient_stops_before_credentials_replay_and_app() -> No
     middleware = HPKEMiddleware(
         app, active.server_private_key, active.key_record, resolve, admit, transport_path="/protected"
     )
-    protected = client.protect(_GET)
     try:
-        response = await _invoke(middleware, protected.envelope)
-        assert response[0]["status"] == 400
-        assert calls == []
+        response = await _invoke(middleware, client.protect(_GET)[0])
+        assert (response[0]["status"], response[1]["body"]) == (422, b"")
+        assert calls == ["psk"]
     finally:
-        protected.close()
-        client.close()
         middleware.close()
 
 
 @contextmanager
 def _exchange(
     app: ASGIApp,
-    request: Request = _GET,
+    head: RequestHead = _GET,
+    body: bytes = b"",
     *,
     resolve: PSKResolver = _resolve_psk,
     admit: ReplayAdmitter | None = None,
     expected_authority: str | None = None,
-) -> Generator[tuple[HPKEMiddleware, ProtectedRequest], None, None]:
-    """Give one middleware and one protected request for it."""
+) -> Generator[tuple[HPKEMiddleware, bytes, ResponseReader], None, None]:
+    """Give one middleware, one protected request for it, and the reader of the reply."""
     keys = make_local_keys(KEY_ID)
     middleware = HPKEMiddleware(
         app,
@@ -102,11 +102,10 @@ def _exchange(
         expected_authority=expected_authority,
     )
     with Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID) as client:
-        protected = client.protect(request)
+        wire, reader = client.protect(head, body)
     try:
-        yield middleware, protected
+        yield middleware, wire, reader
     finally:
-        protected.close()
         middleware.close()
 
 
@@ -129,7 +128,7 @@ async def test_asgi_middleware_round_trip_with_canonical_ascii_headers() -> None
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         assert scope["method"] == "POST"
         assert (b"x-name", b"Ada") in scope["headers"]
-        assert scope["headers"].count((b"content-length", str(len(request_body)).encode())) == 1
+        assert (b"incremental", b"?1") not in scope["headers"]
         request = await receive()
         assert request["body"] == request_body
         assert await receive() == {"type": "http.request", "body": b"", "more_body": False}
@@ -139,7 +138,6 @@ async def test_asgi_middleware_round_trip_with_canonical_ascii_headers() -> None
                 "status": 201,
                 "headers": [
                     (b"content-type", b"application/json"),
-                    (b"content-length", str(len(response_body)).encode()),
                     (b"set-cookie", b"first=1; Path=/"),
                     (b"set-cookie", b"second=2; Path=/"),
                     (b"connection", b"x-hop"),
@@ -154,26 +152,20 @@ async def test_asgi_middleware_round_trip_with_canonical_ascii_headers() -> None
 
     with _exchange(
         app,
-        Request(
-            method=Method.POST,
-            authority="api.example.test",
-            path="/items",
-            headers=(Header("x-name", "Ada"), Header("content-length", str(len(request_body)))),
-            body=request_body,
-        ),
+        replace(_POST, headers=(Header("x-name", "Ada"),)),
+        request_body,
         admit=replay_store.admit,
-    ) as (middleware, protected):
+    ) as (middleware, wire, reader):
         before_admission = int(time.time())
-        messages = await _invoke(middleware, protected.envelope)
+        messages = await _invoke(middleware, wire)
         assert messages[0]["status"] == 200
         assert (b"content-type", RESPONSE_MEDIA_TYPE.encode()) in messages[0]["headers"]
-        assert (b"x-content-type-options", b"nosniff") not in messages[0]["headers"]
-        response = protected.open_response(cast(bytes, messages[1]["body"]))
+        assert (b"incremental", b"?1") in messages[0]["headers"]
+        response = read_reply(reader, messages[1]["body"])
         assert response == Response(
             status=201,
             headers=(
                 Header("content-type", "application/json"),
-                Header("content-length", str(len(response_body))),
                 Header("set-cookie", "first=1; Path=/"),
                 Header("set-cookie", "second=2; Path=/"),
                 Header("x-greeting", "hello"),
@@ -185,7 +177,7 @@ async def test_asgi_middleware_round_trip_with_canonical_ascii_headers() -> None
 
 
 @pytest.mark.asyncio
-async def test_asgi_sends_each_complete_normalized_block_and_drops_tail() -> None:
+async def test_asgi_sends_each_whole_normalized_event_and_drops_the_tail() -> None:
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
         await send(
             {
@@ -204,25 +196,19 @@ async def test_asgi_sends_each_complete_normalized_block_and_drops_tail() -> Non
         await send({"type": "http.response.body", "body": b"\n\r", "more_body": True})
         await send({"type": "http.response.body", "body": b"\nid: 7\n\n: control\n\npartial", "more_body": False})
 
-    with _exchange(app) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
+    with _exchange(app) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
         assert messages[0]["status"] == 200
         assert (b"content-length", b"999") not in messages[0]["headers"]
         assert (b"cache-control", b"no-store, no-transform") in messages[0]["headers"]
-        reader = protected.into_opener()
-        checked: list[CheckedRecord] = []
-        for message in messages[1:]:
-            part = cast(bytes, message["body"])
-            offset = 0
-            while offset < len(part):
-                used, record = reader.feed(part[offset:])
-                offset += used
-                if record is not None:
-                    checked.append(record)
-        assert [record.kind for record in checked] == ["start", "data", "data", "data", "end"]
-        assert checked[0].headers == (Header("content-type", "text/event-stream; charset=utf-8"),)
-        assert [record.block for record in checked[1:4]] == [b": keepalive\n\n", b"id: 7\n\n", b": control\n\n"]
-        assert reader.finish_eof() is None
+        parts = [part for message in messages[1:] for part in reader.feed(message["body"])]
+        assert parts == [
+            ResponseHead(200, (Header("content-type", "text/event-stream; charset=utf-8"),)),
+            b": keepalive\n\n",
+            b"id: 7\n\n",
+            b": control\n\n",
+        ]
+        assert list(reader.finish()) == []
 
 
 @pytest.mark.parametrize("mode", ["finite", "sse"])
@@ -237,21 +223,12 @@ async def test_asgi_seals_a_body_over_1_kib_sent_in_two_messages(mode: Literal["
         await send({"type": "http.response.body", "body": body[:1000], "more_body": True})
         await send({"type": "http.response.body", "body": body[1000:], "more_body": False})
 
-    with _exchange(app) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
-        wire = b"".join(cast(bytes, message["body"]) for message in messages[1:])
-        if mode == "finite":
-            assert protected.open_response(wire).body == body
-            return
-        reader = protected.into_opener()
-        blocks: list[bytes | None] = []
-        offset = 0
-        while offset < len(wire):
-            used, record = reader.feed(wire[offset:])
-            offset += used
-            if record is not None and record.kind == "data":
-                blocks.append(record.block)
-        assert blocks == [body]
+    with _exchange(app) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
+        if mode == "sse":
+            assert _events(reader, messages) == [body]
+        else:
+            assert read_reply(reader, messages[1]["body"]) == Response(200, (), body)
 
 
 @pytest.mark.asyncio
@@ -264,10 +241,8 @@ async def test_asgi_middleware_forwards_disconnect_after_the_logical_body() -> N
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
-    with _exchange(
-        app, Request(method=Method.POST, authority="api.example.test", path="/items", body=b"logical body")
-    ) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope, disconnect_after_body=True)
+    with _exchange(app, _POST, b"logical body") as (middleware, wire, _reader):
+        messages = await _invoke(middleware, wire, disconnect_after_body=True)
     assert received == [
         {"type": "http.request", "body": b"logical body", "more_body": True},
         {"type": "http.request", "body": b"", "more_body": False},
@@ -290,8 +265,8 @@ async def test_asgi_receive_finishes_after_final_response_body(mode: Literal["fi
         assert (await receive())["type"] == "http.disconnect"
         resumed.set()
 
-    with _exchange(app) as (middleware, protected):
-        messages = await asyncio.wait_for(_invoke(middleware, protected.envelope), 2)
+    with _exchange(app) as (middleware, wire, _reader):
+        messages = await asyncio.wait_for(_invoke(middleware, wire), 2)
         assert resumed.is_set()
         assert messages[0]["status"] == 200
         assert messages[-1]["more_body"] is False
@@ -306,9 +281,8 @@ async def test_asgi_task_that_outlives_the_call_cannot_send_or_read() -> None:
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"data: one\n\n", "more_body": False})
 
-    request = Request(method=Method.POST, authority="api.example.test", path="/items", body=b"x" * 4096)
-    with _exchange(app, request) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
+    with _exchange(app, _POST, b"x" * 4096) as (middleware, wire, _reader):
+        messages = await _invoke(middleware, wire)
         sent = len(messages)
         receive, send = kept[0]
         with pytest.raises(OSError, match="protected response is closed"):
@@ -337,11 +311,11 @@ _BIG_SSE = (b"data: " + b"y" * (16 * 1024 - 8) + b"\n\n") * 32
 
 # Each site holds another worker call. One site is enough for the anyio cancel, which repeats on each loop turn.
 @pytest.mark.parametrize(
-    ("site", "cancel_kind"), [("sse", "anyio"), ("finite", "task"), ("into_sealer", "task"), ("spool", "task")]
+    ("site", "cancel_kind"), [("sse", "anyio"), ("finite", "task"), ("begin", "task"), ("spool", "task")]
 )
 @pytest.mark.asyncio
 async def test_cancelled_call_waits_for_the_app_task_before_any_close(
-    site: Literal["sse", "finite", "into_sealer", "spool"],
+    site: Literal["sse", "finite", "begin", "spool"],
     cancel_kind: Literal["task", "anyio"],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -350,17 +324,17 @@ async def test_cancelled_call_waits_for_the_app_task_before_any_close(
     # loop turn, as BaseHTTPMiddleware and anyio.fail_after do.
     gate = WorkerGate()
     held: dict[str, tuple[Any, str]] = {
-        "sse": (ResponseSealer, "seal_sse_block"),
-        "finite": (StreamResponseRight, "protect_response"),
-        "into_sealer": (StreamResponseRight, "into_sealer"),
+        "sse": (ResponseWriter, "seal_event"),
+        "finite": (ResponseRight, "protect"),
+        "begin": (ResponseRight, "begin"),
         "spool": (tempfile.SpooledTemporaryFile, "read"),
     }
     owner, name = held[site]
     monkeypatch.setattr(owner, name, gate.hold(getattr(owner, name)))
     for cls, method in (
-        (ResponseSealer, "close"),
+        (ResponseWriter, "close"),
         (SseSplitter, "close"),
-        (StreamResponseRight, "close"),
+        (ResponseRight, "close"),
         (tempfile.SpooledTemporaryFile, "__exit__"),
         (tempfile.SpooledTemporaryFile, "close"),
         (fastapi_middleware._ResponseSink, "close"),  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
@@ -375,7 +349,7 @@ async def test_cancelled_call_waits_for_the_app_task_before_any_close(
         if site == "spool":
             while (await receive()).get("more_body", False):
                 pass
-        sse = site in {"sse", "into_sealer"}
+        sse = site in {"sse", "begin"}
         headers = [(b"content-type", b"text/event-stream")] if sse else []
         await send({"type": "http.response.start", "status": 200, "headers": headers})
         if not sse:
@@ -386,17 +360,16 @@ async def test_cancelled_call_waits_for_the_app_task_before_any_close(
 
     # Over 256 KiB, the request body goes to a file on disk, which needs a worker thread.
     body = os.urandom(1024 * 1024) if site == "spool" else b""
-    request = Request(method=Method.POST, authority="api.example.test", path="/items", body=body)
     app_running_at_end: list[bool] = []
     scopes: list[anyio.CancelScope] = []
 
-    with _exchange(app, request) as (middleware, protected):
+    with _exchange(app, _POST, body) as (middleware, wire, _reader):
 
         async def call() -> None:
             try:
                 with anyio.CancelScope() as scope:
                     scopes.append(scope)
-                    await _invoke(middleware, protected.envelope)
+                    await _invoke(middleware, wire)
             finally:
                 app_running_at_end.append(any(not task.done() for task in app_tasks))
 
@@ -426,7 +399,7 @@ async def test_cancelled_call_waits_for_the_app_task_before_any_close(
     assert app_running_at_end == [False]  # so no app task can seal or send after the call
 
 
-@pytest.mark.parametrize("site", ["into_sealer", "sse_finish", "outer_send"])
+@pytest.mark.parametrize("site", ["begin", "outer_send"])
 @pytest.mark.asyncio
 async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
     site: str, monkeypatch: pytest.MonkeyPatch
@@ -434,21 +407,18 @@ async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
     # A task that the app starts can outlive the app and the call. Its worker call, or its outer send, ends after
     # the call ended. The next outer send must raise OSError, and nothing may go out after the end.
     gate = WorkerGate()
-    held: dict[str, tuple[Any, str]] = {
-        "into_sealer": (StreamResponseRight, "into_sealer"),
-        "sse_finish": (ResponseSealer, "finish"),
-    }
-    if site in held:
-        owner, name = held[site]
-        monkeypatch.setattr(owner, name, gate.hold_after(getattr(owner, name)))
-    monkeypatch.setattr(ResponseSealer, "close", gate.watch("ResponseSealer.close", ResponseSealer.close))
+    if site == "begin":
+        monkeypatch.setattr(ResponseRight, "begin", gate.hold_after(ResponseRight.begin))
+    monkeypatch.setattr(ResponseWriter, "close", gate.watch("ResponseWriter.close", ResponseWriter.close))
     outer_held = asyncio.Event()
     outer_release = asyncio.Event()
     call_ended = False
+    outer: list[Message] = []
     late: list[str] = []
     children: list[asyncio.Future[Any]] = []
 
     async def outer_send(message: Message) -> None:
+        outer.append(message)
         if call_ended:
             late.append(message["type"])
         if site == "outer_send" and message["type"] == "http.response.start":
@@ -457,8 +427,6 @@ async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
 
     async def child(send: Send) -> None:
         await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
-        if site == "sse_finish":
-            await send({"type": "http.response.body", "body": b"data: x\n\n", "more_body": False})
 
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
         children.append(asyncio.ensure_future(child(send)))
@@ -468,10 +436,10 @@ async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
         else:
             assert await asyncio.to_thread(gate.inside.wait, 5)
 
-    with _exchange(app) as (middleware, protected):
+    with _exchange(app) as (middleware, wire, _reader):
         try:
-            with contextlib.suppress(RuntimeError):  # "protected response ended without END"
-                await _invoke(middleware, protected.envelope, send=outer_send)
+            with contextlib.suppress(RuntimeError):  # "protected response ended before its last chunk"
+                await _invoke(middleware, wire, send=outer_send)
             call_ended = True
         finally:
             gate.release.set()
@@ -480,18 +448,20 @@ async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
     assert isinstance(outcome, OSError), repr(outcome)
     assert str(outcome) == "protected response is closed"
     assert late == []
-    if site == "into_sealer":
-        sealer = cast(tuple[ResponseSealer, bytes], gate.results[0])[0]
-        assert sealer in gate.closed
+    if site == "begin":
+        # The task used the reply right up, so the call could send a plain status only.
+        assert [message.get("status") for message in outer] == [500, None]
+        writer, _ = cast("tuple[ResponseWriter, bytes]", gate.results[0])
+        assert writer in gate.closed
 
 
 @pytest.mark.asyncio
 async def test_a_cancelled_sse_send_ends_the_reply_and_the_next_send_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The app cancels one send during the seal of an SSE block, and goes on. The sealer used a record number that
-    # never goes out, so the next send must fail, and the reply must end without END.
+    # The app cancels one send during the seal of an event, and goes on. The writer sealed a chunk that never
+    # goes out, so the next send must fail, and the reply must have no last chunk.
     gate = WorkerGate()
-    seal = fastapi_middleware._seal_next_sse_block  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-    monkeypatch.setattr(fastapi_middleware, "_seal_next_sse_block", gate.hold_after(seal))
+    seal = fastapi_middleware._seal_next_event  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(fastapi_middleware, "_seal_next_event", gate.hold_after(seal))
     log: list[str] = []
     outer: list[Message] = []
 
@@ -502,7 +472,7 @@ async def test_a_cancelled_sse_send_ends_the_reply_and_the_next_send_fails(monke
         task = asyncio.ensure_future(send({"type": "http.response.body", "body": large, "more_body": True}))
         assert await asyncio.to_thread(gate.inside.wait, 5)
         task.cancel()
-        # The worker call ends after the cancel, as a real seal does. Its frame never goes out.
+        # The worker call ends after the cancel, as a real seal does. Its bytes never go out.
         gate.release.set()
         with contextlib.suppress(asyncio.CancelledError):
             await task
@@ -515,30 +485,24 @@ async def test_a_cancelled_sse_send_ends_the_reply_and_the_next_send_fails(monke
     async def outer_send(message: Message) -> None:
         outer.append(message)
 
-    with _exchange(app) as (middleware, protected):
-        with pytest.raises(RuntimeError, match="protected response ended without END"):
-            await _invoke(middleware, protected.envelope, send=outer_send)
+    with _exchange(app) as (middleware, wire, _reader):
+        with pytest.raises(RuntimeError, match="protected response ended before its last chunk"):
+            await _invoke(middleware, wire, send=outer_send)
     assert log == ["send cancelled", "protected response is closed"]
     assert outer[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
 
 
-def _sse_records(protected: Any, messages: list[Message]) -> list[tuple[str, bytes | None]]:
-    reader = protected.into_opener()
-    records: list[tuple[str, bytes | None]] = []
-    wire = b"".join(cast(bytes, message["body"]) for message in messages[1:])
-    offset = 0
-    while offset < len(wire):
-        used, record = reader.feed(wire[offset:])
-        offset += used
-        if record is not None:
-            records.append((record.kind, record.block))
-    assert reader.finish_eof() is None
-    return records
+def _events(reader: ResponseReader, messages: list[Message]) -> list[Any]:
+    """Read one whole SSE reply. Return what comes after its head."""
+    head, *events = reader.feed(b"".join(message["body"] for message in messages[1:]))
+    assert isinstance(head, ResponseHead)
+    assert list(reader.finish()) == []
+    return events
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_before_the_seal_of_an_sse_block_keeps_the_reply() -> None:
-    # The cancel comes before the seal of the block starts, so no record number is lost and the reply goes on.
+async def test_a_cancel_before_the_seal_of_an_event_keeps_the_reply() -> None:
+    # The cancel comes before the seal of the event starts, so no chunk is lost and the reply goes on.
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
         await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
         task = asyncio.ensure_future(send({"type": "http.response.body", "body": b"data: two\n\n", "more_body": True}))
@@ -549,15 +513,15 @@ async def test_a_cancel_before_the_seal_of_an_sse_block_keeps_the_reply() -> Non
             await task
         await send({"type": "http.response.body", "body": b"data: three\n\n", "more_body": False})
 
-    with _exchange(app) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
-        assert _sse_records(protected, messages)[1:] == [("data", b"data: three\n\n"), ("end", b"")]
+    with _exchange(app) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
+        assert _events(reader, messages) == [b"data: three\n\n"]
 
 
 @pytest.mark.asyncio
 async def test_a_cancel_in_the_host_send_of_the_last_part_sends_no_second_last_part() -> None:
     # The host takes the last part and then waits, as a host that writes before it drains. The cancel comes in that
-    # wait. The client has END, so the call ends with no error, and nothing follows the last part.
+    # wait. The client has the last chunk, so the call ends with no error, and nothing follows the last part.
     took_last = asyncio.Event()
     outer: list[Message] = []
 
@@ -575,16 +539,16 @@ async def test_a_cancel_in_the_host_send_of_the_last_part_sends_no_second_last_p
             took_last.set()
             await asyncio.sleep(10)
 
-    with _exchange(app) as (middleware, protected):
-        await _invoke(middleware, protected.envelope, send=outer_send)
+    with _exchange(app) as (middleware, wire, reader):
+        await _invoke(middleware, wire, send=outer_send)
         assert [message.get("more_body") for message in outer[1:]] == [True, True, False]
-        assert _sse_records(protected, outer)[1:] == [("data", b"data: two\n\n"), ("end", b"")]
+        assert _events(reader, outer) == [b"data: two\n\n"]
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_between_two_blocks_of_one_message_breaks_the_reply() -> None:
+async def test_a_cancel_between_two_events_of_one_message_breaks_the_reply() -> None:
     # One send holds two events. The cancel comes after the first event reached the host and before the second seal.
-    # The rest of the message is lost, so the reply must break: the client must not get a valid END.
+    # The rest of the message is lost, so the reply must break: the client must not get a valid end.
     log: list[str] = []
     outer: list[Message] = []
     deadline: list[asyncio.Timeout] = []
@@ -604,13 +568,13 @@ async def test_a_cancel_between_two_blocks_of_one_message_breaks_the_reply() -> 
 
     async def outer_send(message: Message) -> None:
         outer.append(message)
-        # The start, the START record, then the frame of the first event.
+        # The outer start, the protected head, then the first event.
         if len(outer) == 3:
             deadline[0].reschedule(asyncio.get_running_loop().time())
 
-    with _exchange(app) as (middleware, protected):
-        with pytest.raises(RuntimeError, match="protected response ended without END"):
-            await _invoke(middleware, protected.envelope, send=outer_send)
+    with _exchange(app) as (middleware, wire, _reader):
+        with pytest.raises(RuntimeError, match="protected response ended before its last chunk"):
+            await _invoke(middleware, wire, send=outer_send)
     assert log == ["send timed out", "protected response is closed"]
     assert outer[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
 
@@ -638,9 +602,9 @@ async def test_an_app_error_after_a_cancel_of_the_last_send_sends_no_second_last
             took_last.set()
             await asyncio.sleep(10)
 
-    with _exchange(app) as (middleware, protected):
-        with pytest.raises(RuntimeError, match="protected response ended without END"):
-            await _invoke(middleware, protected.envelope, send=outer_send)
+    with _exchange(app) as (middleware, wire, _reader):
+        with pytest.raises(RuntimeError, match="protected response ended before its last chunk"):
+            await _invoke(middleware, wire, send=outer_send)
     assert [message.get("more_body") for message in outer[1:]] == [True, True, False]
 
 
@@ -649,14 +613,14 @@ async def test_a_cancel_closes_the_result_of_a_finished_worker_call(monkeypatch:
     # The worker call ended, but its result is not delivered yet when the cancel comes. The result holds key
     # material (an authenticated request), and nobody gets it: it must be closed.
     gate = WorkerGate()
-    monkeypatch.setattr(PreparsedStreamRequest, "authenticate", gate.hold_after(PreparsedStreamRequest.authenticate))
-    monkeypatch.setattr(AuthenticatedStreamRequest, "close", gate.watch("close", AuthenticatedStreamRequest.close))
+    monkeypatch.setattr(Server, "authenticate", gate.hold_after(Server.authenticate))
+    monkeypatch.setattr(Authenticated, "close", gate.watch("close", Authenticated.close))
 
     async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
         raise AssertionError("the cancel comes before the app starts")
 
-    with _exchange(app) as (middleware, protected):
-        task = asyncio.ensure_future(_invoke(middleware, protected.envelope))
+    with _exchange(app) as (middleware, wire, _reader):
+        task = asyncio.ensure_future(_invoke(middleware, wire))
         try:
             assert await asyncio.to_thread(gate.inside.wait, 5)
             task.cancel()
@@ -666,7 +630,7 @@ async def test_a_cancel_closes_the_result_of_a_finished_worker_call(monkeypatch:
             gate.release.set()
         outcome = await _result_within(task)
     assert isinstance(outcome, asyncio.CancelledError), repr(outcome)
-    assert isinstance(gate.results[0], AuthenticatedStreamRequest)
+    assert isinstance(gate.results[0], Authenticated)
     assert gate.results[0] in gate.closed
 
 
@@ -688,8 +652,8 @@ async def test_an_app_error_on_the_cancel_is_dropped_and_not_logged() -> None:
     previous = loop.get_exception_handler()
     loop.set_exception_handler(lambda _loop, context: logged.append(context))
     try:
-        with _exchange(app) as (middleware, protected):
-            task = asyncio.ensure_future(_invoke(middleware, protected.envelope))
+        with _exchange(app) as (middleware, wire, _reader):
+            task = asyncio.ensure_future(_invoke(middleware, wire))
             await asyncio.wait_for(started.wait(), 2)
             task.cancel()
             outcome = await _result_within(task)
@@ -738,22 +702,21 @@ async def test_a_cancel_during_the_final_wait_reaches_a_caller_that_handles_a_ca
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"done", "more_body": False})
 
-    with _exchange(app) as (middleware, protected):
-        envelope = protected.envelope
+    with _exchange(app) as (middleware, wire, _reader):
         delivered = False
 
         async def receive() -> Message:
             nonlocal delivered
             if not delivered:
                 delivered = True
-                return {"type": "http.request", "body": envelope, "more_body": False}
+                return {"type": "http.request", "body": wire, "more_body": False}
             return await watcher.wait()
 
         async def call() -> str:
             try:
                 raise asyncio.CancelledError("handled by the caller")
             except asyncio.CancelledError:
-                return await _outcome_of(_invoke(middleware, envelope, receive=receive))
+                return await _outcome_of(_invoke(middleware, wire, receive=receive))
 
         task = asyncio.ensure_future(call())
         try:
@@ -776,8 +739,8 @@ async def test_a_cancel_in_flight_keeps_its_message_over_a_cancel_during_the_wai
     async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
         await app_end.wait()
 
-    with _exchange(app) as (middleware, protected):
-        task = asyncio.ensure_future(_outcome_of(_invoke(middleware, protected.envelope)))
+    with _exchange(app) as (middleware, wire, _reader):
+        task = asyncio.ensure_future(_outcome_of(_invoke(middleware, wire)))
         try:
             await asyncio.wait_for(app_end.started.wait(), 2)
             task.cancel("first")
@@ -800,19 +763,18 @@ async def test_a_cancel_while_the_disconnect_path_waits_for_the_app_stays_a_canc
     async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
         await app_end.wait()
 
-    with _exchange(app) as (middleware, protected):
-        envelope = protected.envelope
+    with _exchange(app) as (middleware, wire, _reader):
         delivered = False
 
         async def receive() -> Message:
             nonlocal delivered
             if not delivered:
                 delivered = True
-                return {"type": "http.request", "body": envelope, "more_body": False}
+                return {"type": "http.request", "body": wire, "more_body": False}
             await leave.wait()
             return {"type": "http.disconnect"}
 
-        task = asyncio.ensure_future(_outcome_of(_invoke(middleware, envelope, receive=receive)))
+        task = asyncio.ensure_future(_outcome_of(_invoke(middleware, wire, receive=receive)))
         try:
             await asyncio.wait_for(app_end.started.wait(), 2)
             leave.set()
@@ -846,8 +808,8 @@ async def test_a_peer_that_leaves_ends_the_call_with_no_error(started: bool) -> 
     async def outer_send(message: Message) -> None:
         sent.append(message)
 
-    with _exchange(app) as (middleware, protected):
-        parts = iter([{"type": "http.request", "body": protected.envelope, "more_body": False}])
+    with _exchange(app) as (middleware, wire, _reader):
+        parts = iter([{"type": "http.request", "body": wire, "more_body": False}])
 
         async def receive() -> Message:
             if (part := next(parts, None)) is not None:
@@ -855,7 +817,7 @@ async def test_a_peer_that_leaves_ends_the_call_with_no_error(started: bool) -> 
             await waiting.wait()
             return {"type": "http.disconnect"}
 
-        await asyncio.wait_for(_invoke(middleware, protected.envelope, receive=receive, send=outer_send), 5)
+        await asyncio.wait_for(_invoke(middleware, wire, receive=receive, send=outer_send), 5)
     assert stopped.is_set()
     assert [message["type"] for message in sent] == (["http.response.start", "http.response.body"] if started else [])
 
@@ -873,13 +835,9 @@ async def test_asgi_middleware_discards_head_body_and_preserves_length_metadata(
         )
         await send({"type": "http.response.body", "body": b"ignored", "more_body": False})
 
-    with _exchange(app, Request(method=Method.HEAD, authority="api.example.test", path="/items")) as (
-        middleware,
-        protected,
-    ):
-        messages = await _invoke(middleware, protected.envelope)
-        response = protected.open_response(cast(bytes, messages[1]["body"]))
-        assert response == Response(status=200, headers=(Header("content-length", "7"),), body=b"")
+    with _exchange(app, RequestHead(Method.HEAD, "api.example.test", "/items")) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
+        assert read_reply(reader, messages[1]["body"]) == Response(200, (Header("content-length", "7"),))
 
 
 @pytest.mark.asyncio
@@ -889,10 +847,9 @@ async def test_asgi_middleware_rejects_nonempty_bodyless_statuses(status: int) -
         await send({"type": "http.response.start", "status": status, "headers": []})
         await send({"type": "http.response.body", "body": b"invalid", "more_body": False})
 
-    with _exchange(app) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
-        assert messages[0]["status"] == 500
-        assert messages[1]["body"] == b"application returned a forbidden response body"
+    with _exchange(app) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
+        assert read_reply(reader, messages[1]["body"]) == Response(500)
 
 
 @pytest.mark.asyncio
@@ -903,10 +860,9 @@ async def test_asgi_middleware_refuses_an_app_body_that_is_not_bytes(body: objec
         # bytes(5) would give the client five zero bytes with status 200.
         await send({"type": "http.response.body", "body": body, "more_body": False})
 
-    with _exchange(app) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
-        assert messages[0]["status"] == 500
-        assert messages[1]["body"] == b"application returned an invalid ASGI response"
+    with _exchange(app) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
+        assert read_reply(reader, messages[1]["body"]) == Response(500)
 
 
 @pytest.mark.asyncio
@@ -915,7 +871,7 @@ async def test_a_request_in_single_bytes_opens_and_a_bad_start_stops_at_once() -
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok"})
 
-    with _exchange(app) as (middleware, protected):
+    with _exchange(app) as (middleware, wire, reader):
         reads = 0
 
         def bytes_of(data: bytes) -> Receive:
@@ -928,13 +884,13 @@ async def test_a_request_in_single_bytes_opens_and_a_bad_start_stops_at_once() -
 
             return receive
 
-        # The first bytes give the format: the server does not read on.
-        messages = await _invoke(middleware, b"", receive=bytes_of(b"XXXX" + protected.envelope[4:]))
-        assert (messages[0]["status"], reads) == (400, 4)
+        # A PSK ID has at least one byte, and its length is byte 8: the server does not read on.
+        messages = await _invoke(middleware, b"", receive=bytes_of(wire[:7] + bytes(2000)))
+        assert (messages[0]["status"], reads) == (400, 8)
         reads = 0
-        messages = await _invoke(middleware, b"", receive=bytes_of(protected.envelope))
-        assert reads == len(protected.envelope)
-        assert protected.open_response(cast(bytes, messages[1]["body"])).body == b"ok"
+        messages = await _invoke(middleware, b"", receive=bytes_of(wire))
+        assert reads == len(wire)
+        assert read_reply(reader, messages[1]["body"]).body == b"ok"
 
 
 @pytest.mark.asyncio
@@ -943,10 +899,10 @@ async def test_asgi_middleware_accepts_none_raw_path() -> None:
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
-    with _exchange(app) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope, raw_path=None)
+    with _exchange(app) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire, raw_path=None)
         assert messages[0]["status"] == 200
-        assert protected.open_response(cast(bytes, messages[1]["body"])) == Response(status=200)
+        assert read_reply(reader, messages[1]["body"]) == Response(status=200)
 
 
 @pytest.mark.asyncio
@@ -960,10 +916,9 @@ async def test_asgi_middleware_fails_closed_when_replay_store_errors() -> None:
     async def unavailable_store(_replay_id: bytes, _deadline: int, _scope: Scope) -> bool:
         raise RuntimeError("store unavailable")
 
-    with _exchange(app, admit=unavailable_store) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
-        assert messages[0]["status"] == 503
-        assert messages[1]["body"] == b"replay admission unavailable"
+    with _exchange(app, admit=unavailable_store) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
+        assert read_reply(reader, messages[1]["body"]) == Response(503)
         assert not application_called
 
 
@@ -976,9 +931,9 @@ async def test_asgi_middleware_admits_only_true(answer: object) -> None:
     async def admit(_replay_id: bytes, _deadline: int, _scope: Scope) -> bool:
         return cast(bool, answer)
 
-    with _exchange(app, admit=admit) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
-        assert messages[0]["status"] == 409
+    with _exchange(app, admit=admit) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
+        assert read_reply(reader, messages[1]["body"]) == Response(409)
 
 
 @pytest.mark.asyncio
@@ -991,12 +946,11 @@ async def test_asgi_middleware_rejects_a_duplicate_without_dispatch() -> None:
         await send({"type": "http.response.start", "status": 204, "headers": []})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
-    with _exchange(app) as (middleware, protected):
-        first = await _invoke(middleware, protected.envelope)
-        duplicate = await _invoke(middleware, protected.envelope)
+    with _exchange(app) as (middleware, wire, reader):
+        first = await _invoke(middleware, wire)
+        duplicate = await _invoke(middleware, wire)
         assert first[0]["status"] == 200
-        assert duplicate[0]["status"] == 409
-        assert duplicate[1]["body"] == b"protected request replay rejected"
+        assert read_reply(reader, duplicate[1]["body"]) == Response(409)
         assert application_calls == 1
 
 
@@ -1008,10 +962,9 @@ async def test_asgi_middleware_hides_unknown_psk_ids() -> None:
     def missing_psk(_psk_id: bytes, _scope: Scope) -> bytes:
         raise KeyError("private credential lookup detail")
 
-    with _exchange(app, resolve=missing_psk) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
-        assert messages[0]["status"] == 400
-        assert messages[1]["body"] == b"invalid protected request"
+    with _exchange(app, resolve=missing_psk) as (middleware, wire, _reader):
+        messages = await _invoke(middleware, wire)
+        assert (messages[0]["status"], messages[1]["body"]) == (422, b"")
 
 
 @pytest.mark.asyncio
@@ -1022,77 +975,34 @@ async def test_asgi_middleware_maps_psk_resolver_outages_to_503() -> None:
     async def unavailable_psk(_psk_id: bytes, _scope: Scope) -> bytes:
         raise RuntimeError("private resolver outage detail")
 
-    with _exchange(app, resolve=unavailable_psk) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
-        assert messages[0]["status"] == 503
-        assert messages[1]["body"] == b"credential resolution unavailable"
+    with _exchange(app, resolve=unavailable_psk) as (middleware, wire, _reader):
+        messages = await _invoke(middleware, wire)
+        assert (messages[0]["status"], messages[1]["body"]) == (503, b"")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("code", "expected_status", "expected_body"),
-    [
-        ("invalid_request_time", 409, b"protected request time rejected"),
-        ("clock_unavailable", 503, b"trusted clock unavailable"),
-        ("authentication_failed", 400, b"invalid protected request"),
-    ],
-)
-async def test_asgi_middleware_maps_authentication_failures(
-    monkeypatch: pytest.MonkeyPatch, code: str, expected_status: int, expected_body: bytes
-) -> None:
+@pytest.mark.parametrize(("psk", "status"), [(b"another credential with 32 bytes!!", 422), (b"too short", 503)])
+async def test_a_wrong_psk_gives_a_plain_status_with_no_body(psk: bytes, status: int) -> None:
     async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
         pytest.fail("application must not receive an unauthenticated request")
 
-    def fail_authenticate(_stage: PreparsedStreamRequest, _psk: bytes) -> NoReturn:
-        raise ProtocolError(code, "injected authentication failure")
-
-    monkeypatch.setattr(PreparsedStreamRequest, "authenticate", fail_authenticate)
-
-    with _exchange(app) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
-        assert messages[0]["status"] == expected_status
-        assert messages[1]["body"] == expected_body
+    with _exchange(app, resolve=lambda _id, _scope: psk) as (middleware, wire, _reader):
+        messages = await _invoke(middleware, wire)
+        assert (messages[0]["status"], messages[1]["body"]) == (status, b"")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("code", "expected_status", "expected_body"),
+    ("failure", "expected_status"),
     [
-        ("invalid_request_time", 409, b"protected request time rejected"),
-        ("clock_unavailable", 503, b"trusted clock unavailable"),
+        ("duplicate_host", 421),
+        ("encoded_response", 500),
+        ("invalid_header", 500),
+        ("invalid_sequence", 500),
     ],
 )
-async def test_a_slow_replay_store_gives_the_time_status_and_not_500(
-    monkeypatch: pytest.MonkeyPatch, code: str, expected_status: int, expected_body: bytes
-) -> None:
-    # The engine checks the replay deadline again in admit. A slow store lets the deadline pass.
-    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
-        pytest.fail("application must not receive a request after its replay deadline")
-
-    def late_admit(_stage: AuthenticatedStreamRequest, *, accepted: bool) -> NoReturn:
-        assert accepted is True
-        raise ProtocolError(code, "injected late admission")
-
-    monkeypatch.setattr(AuthenticatedStreamRequest, "admit", late_admit)
-
-    with _exchange(app) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
-        assert messages[0]["status"] == expected_status
-        assert messages[1]["body"] == expected_body
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("failure", "expected_status", "expected_body"),
-    [
-        ("duplicate_host", 421, b"authenticated target does not match this endpoint"),
-        ("encoded_response", 500, b"application returned unsupported content coding"),
-        ("invalid_header", 500, b"application returned an invalid ASGI response"),
-        ("invalid_sequence", 500, b"application returned an invalid ASGI response"),
-    ],
-)
-async def test_asgi_middleware_turns_boundary_failures_into_controlled_outer_errors(
-    failure: str, expected_status: int, expected_body: bytes
+async def test_asgi_middleware_turns_boundary_failures_into_protected_replies(
+    failure: str, expected_status: int
 ) -> None:
     application_called = False
 
@@ -1119,25 +1029,25 @@ async def test_asgi_middleware_turns_boundary_failures_into_controlled_outer_err
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
-    with _exchange(app) as (middleware, protected):
+    with _exchange(app) as (middleware, wire, reader):
         extra_headers = ((b"host", b"other.example.test"),) if failure == "duplicate_host" else ()
-        messages = await _invoke(middleware, protected.envelope, extra_headers=extra_headers)
-        assert messages[0]["status"] == expected_status
-        assert messages[1]["body"] == expected_body
+        messages = await _invoke(middleware, wire, extra_headers=extra_headers)
+        assert messages[0]["status"] == 200
+        assert read_reply(reader, messages[1]["body"]) == Response(expected_status)
         assert messages[1]["more_body"] is False
         assert application_called is (failure != "duplicate_host")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("authority", "outer_status", "expected_calls"),
+    ("authority", "status", "expected_calls"),
     [
         ("other.example.test", 421, 0),
-        ("API.example.test:443", 200, 1),
+        ("API.example.test:443", 204, 1),
     ],
 )
 async def test_explicit_authority_checks_the_authenticated_target(
-    authority: str, outer_status: int, expected_calls: int
+    authority: str, status: int, expected_calls: int
 ) -> None:
     calls = 0
 
@@ -1147,37 +1057,14 @@ async def test_explicit_authority_checks_the_authenticated_target(
         await send({"type": "http.response.start", "status": 204, "headers": []})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
-    with _exchange(
-        app, Request(method=Method.GET, authority=authority, path="/items"), expected_authority="api.example.test"
-    ) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
-        assert messages[0]["status"] == outer_status
+    with _exchange(app, replace(_GET, authority=authority), expected_authority="api.example.test") as (
+        middleware,
+        wire,
+        reader,
+    ):
+        messages = await _invoke(middleware, wire)
+        assert read_reply(reader, messages[1]["body"]) == Response(status)
         assert calls == expected_calls
-        if expected_calls:
-            assert protected.open_response(cast(bytes, messages[1]["body"])).status == 204
-
-
-@pytest.mark.asyncio
-async def test_asgi_middleware_rejects_nonidentity_authenticated_request_content() -> None:
-    application_called = False
-
-    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
-        nonlocal application_called
-        application_called = True
-
-    with _exchange(
-        app,
-        Request(
-            method=Method.POST,
-            authority="api.example.test",
-            path="/items",
-            headers=(Header("content-encoding", "gzip"),),
-            body=b"compressed",
-        ),
-    ) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
-        assert messages[0]["status"] == 400
-        assert not application_called
 
 
 @pytest.mark.asyncio
@@ -1231,10 +1118,10 @@ async def test_an_app_reply_loses_each_field_that_the_engine_refuses(name: str) 
         await send({"type": "http.response.start", "status": 200, "headers": headers})
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
-    with _exchange(app) as (middleware, protected):
-        messages = await _invoke(middleware, protected.envelope)
+    with _exchange(app) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
         assert messages[0]["status"] == 200
-        response = protected.open_response(cast(bytes, messages[1]["body"]))
+        response = read_reply(reader, messages[1]["body"])
         assert response == Response(status=200, headers=(Header("x-logical", "yes"),), body=b"ok")
 
 
@@ -1259,16 +1146,16 @@ async def test_an_app_with_no_lifespan_support_keeps_the_middleware_open(ending:
     async def send(_message: Message) -> None:
         raise AssertionError("the app sends no lifespan message")
 
-    with _exchange(app) as (middleware, protected):
+    with _exchange(app) as (middleware, wire, reader):
         with contextlib.nullcontext() if ending == "return" else pytest.raises(ValueError, match="no lifespan support"):
             await middleware({"type": "lifespan"}, receive, send)
-        messages = await _invoke(middleware, protected.envelope)
-        assert protected.open_response(cast(bytes, messages[1]["body"])).status == 204
+        messages = await _invoke(middleware, wire)
+        assert read_reply(reader, messages[1]["body"]).status == 204
 
 
 async def _invoke(
     middleware: HPKEMiddleware,
-    envelope: bytes,
+    wire: bytes,
     *,
     extra_headers: tuple[tuple[bytes, bytes], ...] = (),
     raw_path: bytes | None = b"/protected",
@@ -1292,7 +1179,7 @@ async def _invoke(
             "headers": [
                 (b"host", b"api.example.test"),
                 (b"content-type", REQUEST_MEDIA_TYPE.encode()),
-                (b"content-length", str(len(envelope)).encode()),
+                (b"content-length", str(len(wire)).encode()),
                 *extra_headers,
             ],
             "server": ("api.example.test", 443),
@@ -1300,7 +1187,7 @@ async def _invoke(
         },
     )
     received: asyncio.Queue[Message] = asyncio.Queue()
-    received.put_nowait({"type": "http.request", "body": envelope, "more_body": False})
+    received.put_nowait({"type": "http.request", "body": wire, "more_body": False})
     if disconnect_after_body:
         received.put_nowait({"type": "http.disconnect"})
 

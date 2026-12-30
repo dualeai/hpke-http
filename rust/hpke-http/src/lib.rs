@@ -8,13 +8,11 @@
 //! A server must also follow the
 //! [server duties](https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties).
 //!
-//! A protected message has three kinds of records: START holds the method or the
-//! status, and the headers; DATA holds the body; END is the last one. The writer
-//! compresses DATA with zstd when that makes it shorter, so the encrypted size depends
+//! A protected message is Oblivious HTTP (RFC 9458) in the chunked form, with HPKE in PSK mode. The
+//! writer compresses the content with zstd when that makes it shorter, so the encrypted size depends
 //! on the content: see the
 //! [protection limits](https://github.com/dualeai/hpke-http/blob/main/README.md#protection-limits).
-//! The PSK ID is public and untrusted until START passes its checks. An admitted request gives one
-//! **response right**: an object that can encrypt one reply.
+//! The PSK ID is public, and nothing proves it until [`Server::authenticate`] returns.
 //!
 //! # Keys
 //!
@@ -28,102 +26,96 @@
 //! [`public_key_from_private`] makes the public key file from a server private
 //! key file and the ID of this key.
 //!
-//! # Body source
+//! # Steps
 //!
-//! Choose the API for your body source:
+//! The client:
 //!
-//! - `Client::protect` seals a complete request in memory; `Client::begin_stream`
-//!   seals an upload in parts.
-//! - The server has one path for both: `Server::stream_start_length` and
-//!   `preparse_stream`, then `authenticate_stream` and `admit`. Then feed the rest to
-//!   the reader, or call `StreamRequestOpener::read_to_end` for a body in memory.
+//! 1. [`Client::protect`] protects a whole request. [`Client::begin`] starts an upload in parts. Both
+//!    give a [`ResponseReader`] for the one reply.
+//! 2. Give the bytes of the reply to [`ResponseReader::feed`], and call [`ResponseReader::finish`] at the
+//!    end of the outer body. For server-sent events (SSE), the reader gives the head and then the clear
+//!    bytes of each chunk as it arrives. For a finite reply (any other reply), it gives the whole reply
+//!    only at the end.
 //!
-//! The server checks replay after START and keeps clear request data from the app
-//! until the host admits replay. The host reports actual HTTP body EOF to `ResponseOpener`
-//! after END. For server-sent events (SSE), the opener returns each checked block
-//! as it arrives. For a finite reply (any other response), it returns the complete
-//! reply only after EOF.
+//! The server:
 //!
-//! In a browser build the standard clock does not work. Use the calls that end
-//! with `_at` and give the time.
+//! 1. [`StartReader`] reads the start of the request from body parts of any size.
+//! 2. [`Server::authenticate`] checks it with the PSK that you find with [`RequestStart::psk_id`].
+//! 3. Reserve [`Authenticated::replay_id`] in your replay store, and give the answer to
+//!    [`Authenticated::admit`]. No clear byte leaves the engine before.
+//! 4. Compare [`RequestHead::authority`] with your policy.
+//! 5. [`RequestReader`] reads the body. Give the request to the app only after its end.
+//! 6. [`ResponseRight`] protects one reply: a whole one, or SSE event by event.
+//!
+//! Steps 1 to 3 can end with a [`Refusal`]. It has what you send: a plain status, or a protected reply.
+//! To refuse the request in a later step, protect a reply with a status and nothing more.
+//!
+//! In a browser build the standard clock does not work. Use the methods whose names end in `_at`, such
+//! as [`Client::protect_at`], and give the time.
 //!
 //! # Complete transaction
 //!
 //! This example passes the bytes directly, in place of HTTP bodies. The fixed PSK
-//! and `decision(true)` are example data: use a PSK with at least 32 bytes of
+//! and `admit(true)` are example data: use a PSK with at least 32 bytes of
 //! entropy, and the answer of your replay store. After a lost reply, follow the
 //! [retry rules](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety).
 //!
 //! ```
 //! use hpke_http::{
-//!     Client, Error, Limits, Method, Request, Response, Server, ServerKey, generate_key_pair,
+//!     Client, Limits, Method, RequestHead, ResponsePart, Server, ServerKey, StartReader,
+//!     generate_key_pair,
 //! };
 //!
 //! fn main() -> Result<(), hpke_http::Error> {
-//!     let (private_key, public_key) = generate_key_pair(b"key-1")?.into_parts();
-//!     let psk = b"example pre-shared key with 32 bytes!!";
-//!     let client = Client::new(
-//!         ServerKey::pinned(&public_key)?, psk.to_vec(), b"tenant-1".to_vec(), Limits::default(),
-//!     )?;
+//!     let (private_key, public_key) = generate_key_pair(26)?.into_parts();
+//!     let psk = b"example pre-shared key with 48 bytes, not random!";
+//!     let key = ServerKey::pinned(&public_key)?;
+//!     let client = Client::new(key, psk.to_vec(), b"tenant-1".to_vec(), Limits::default())?;
 //!     let server = Server::new(&private_key, &public_key, Limits::default())?;
-//!     let request = Request {
+//!
+//!     let head = RequestHead {
 //!         method: Method::Post,
 //!         authority: b"api.example.test".to_vec(),
 //!         path: b"/items".to_vec(),
 //!         headers: Vec::new(),
-//!         body: b"hello".to_vec(),
 //!     };
-//!     let (request_bytes, response_right) = client.protect(&request)?.into_parts();
-//!     // The server reads START, finds the PSK by its ID, and reserves the replay ID.
-//!     let start = server.stream_start_length(&request_bytes)?.ok_or(Error::MalformedEnvelope)?;
-//!     let (start, rest) = request_bytes.split_at_checked(start).ok_or(Error::MalformedEnvelope)?;
-//!     let parsed = server.preparse_stream(start)?;
-//!     let authenticated = server.authenticate_stream(parsed.token, psk)?;
-//!     let opened = authenticated.token.admit(authenticated.replay.decision(true))?;
-//!     let (body, response) = opened.reader.read_to_end(rest)?;
-//!     assert_eq!((opened.head.path, body), (request.path, request.body));
-//!     let reply = Response { status: 200, headers: Vec::new(), body: b"ok".to_vec() };
-//!     let reply_bytes = response.protect_finite(&reply)?;
-//!     assert_eq!(response_right.open_finite(&reply_bytes)?, reply);
+//!     let (request_body, mut reply) = client.protect(&head, b"hello")?;
+//!
+//!     // The server gives each part of the body to `feed`. This small request ends in its first chunk.
+//!     let (mut start, mut rest) = (StartReader::default(), &request_body[..]);
+//!     let start = match start.feed(&mut rest)? {
+//!         Some(start) => start,
+//!         None => start.finish()?,
+//!     };
+//!     assert_eq!(start.psk_id(), b"tenant-1");
+//!     let admitted = server.authenticate(start, Some(psk))?.admit(true)?;
+//!     assert_eq!(admitted.head.path, head.path);
+//!     assert_eq!(admitted.reader.read_to_end(rest)?, b"hello");
+//!     let reply_body = admitted.right.protect(200, &[], b"ok")?;
+//!
+//!     assert_eq!(reply.feed(&mut &reply_body[..])?, None);
+//!     let Some(ResponsePart::Finite(response)) = reply.finish()? else {
+//!         return Err(hpke_http::Error::MalformedEnvelope);
+//!     };
+//!     assert_eq!((response.status, response.body), (200, b"ok".to_vec()));
 //!     Ok(())
 //! }
 //! ```
 //!
-//! # Streamed upload
+//! # Upload and server-sent events
 //!
-//! Send the request in this order:
-//!
-//! 1. Send the bytes from `begin_stream`.
-//! 2. Send each record from `push`.
-//! 3. Send the bytes from `finish`, then end the outer HTTP body.
-//!
-//! On the server, hold checked DATA until the HTTP body ends and `finish_eof`
-//! checks END. This example passes bytes directly between client and server
-//! in place of an HTTP transport. It accepts one replay decision.
-//! The fixed PSK is example data. A host must provision a secret PSK and use
-//! a shared atomic replay store:
+//! The first bytes of an upload hold the whole head, so the server can answer before the upload ends.
+//! `clear` holds the checked parts until `finish` says that the request is whole:
 //!
 //! ```
 //! use hpke_http::{
-//!     Client, Error, Limits, Method, RequestHead, Server, ServerKey,
-//!     StreamRequestOpener, StreamRequestRecord, generate_key_pair,
+//!     Client, Error, HeaderField, Limits, Method, RequestHead, ResponsePart, Server, ServerKey,
+//!     StartReader, generate_key_pair,
 //! };
 //!
-//! fn feed(reader: &mut StreamRequestOpener, bytes: &[u8], body: &mut Vec<u8>) -> Result<(), Error> {
-//!     let mut remaining = bytes;
-//!     while !remaining.is_empty() {
-//!         let (used, record) = reader.feed(remaining)?;
-//!         remaining = &remaining[used..];
-//!         if let Some(StreamRequestRecord::Data(part)) = record {
-//!             body.extend_from_slice(&part);
-//!         }
-//!     }
-//!     Ok(())
-//! }
-//!
 //! fn main() -> Result<(), Error> {
-//!     let (private_key, public_key) = generate_key_pair(b"key-1")?.into_parts();
-//!     let psk = b"example pre-shared key with 32 bytes!!";
+//!     let (private_key, public_key) = generate_key_pair(26)?.into_parts();
+//!     let psk = b"example pre-shared key with 48 bytes, not random!";
 //!     let key = ServerKey::pinned(&public_key)?;
 //!     let client = Client::new(key, psk.to_vec(), b"tenant-1".to_vec(), Limits::default())?;
 //!     let server = Server::new(&private_key, &public_key, Limits::default())?;
@@ -133,26 +125,34 @@
 //!         path: b"/upload".to_vec(),
 //!         headers: Vec::new(),
 //!     };
-//!     let (mut writer, first) = client.begin_stream(&head)?;
-//!     let parsed = server.preparse_stream(&first)?;
-//!     let authenticated = server.authenticate_stream(parsed.token, psk)?;
-//!     let opened = authenticated.token.admit(authenticated.replay.decision(true))?;
-//!     let mut reader = opened.reader;
-//!     let mut body = Vec::new();
-//!     for part in [b"hello".as_slice(), b" world".as_slice()] {
-//!         let mut remaining = part;
-//!         while !remaining.is_empty() {
-//!             let (used, record) = writer.push(remaining)?;
-//!             remaining = &remaining[used..];
-//!             if let Some(record) = record {
-//!                 feed(&mut reader, &record, &mut body)?;
-//!             }
+//!     let (mut writer, mut reply, first) = client.begin(&head)?;
+//!
+//!     let start = StartReader::default().feed(&mut &first[..])?;
+//!     let start = start.ok_or(Error::MalformedEnvelope)?;
+//!     let mut admitted = server.authenticate(start, Some(psk))?.admit(true)?;
+//!     let mut clear = Vec::new();
+//!     for part in [writer.push(b"hello")?, writer.push(b" world")?, writer.finish()?] {
+//!         let mut part = &part[..];
+//!         while let Some(checked) = admitted.reader.feed(&mut part)? {
+//!             clear.extend(checked);
 //!         }
 //!     }
-//!     let (end, _response_right) = writer.finish()?;
-//!     feed(&mut reader, &end, &mut body)?;
-//!     let _server_response_right = reader.finish_eof()?;
-//!     assert_eq!(body.as_slice(), b"hello world");
+//!     while let Some(checked) = admitted.reader.finish()? {
+//!         clear.extend(checked);
+//!     }
+//!     assert_eq!(clear, b"hello world");
+//!
+//!     let headers = [HeaderField {
+//!         name: b"content-type".to_vec(),
+//!         value: b"text/event-stream".to_vec(),
+//!     }];
+//!     let (mut events, first) = admitted.right.begin(200, &headers)?;
+//!     assert!(matches!(reply.feed(&mut &first[..])?, Some(ResponsePart::Head(_))));
+//!     let event = events.seal_event(b"data: one\n\n")?;
+//!     let part = reply.feed(&mut &event[..])?;
+//!     assert_eq!(part, Some(ResponsePart::Sse(b"data: one\n\n".to_vec())));
+//!     assert_eq!(reply.feed(&mut &events.finish()?[..])?, None);
+//!     assert_eq!(reply.finish()?, None);
 //!     Ok(())
 //! }
 //! ```
@@ -170,25 +170,24 @@
 //! is not affected.
 #![forbid(unsafe_code)]
 
-#[cfg_attr(not(test), allow(dead_code))]
+/// `Debug` with the name alone, because the content can be secret.
+macro_rules! opaque_debug {
+    ($($name:ident),+) => {$(
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        }
+    )+};
+}
+
 mod bhttp;
-#[cfg_attr(not(test), allow(dead_code))]
 mod chunk;
-#[cfg_attr(not(test), allow(dead_code))]
 mod client;
-mod codec;
-#[cfg_attr(not(test), allow(dead_code))]
 mod coding;
-mod compression;
-#[cfg_attr(not(test), allow(dead_code))]
 mod content;
-#[cfg(test)]
-mod corpus_tests;
 mod crypto;
-#[cfg_attr(not(test), allow(dead_code))]
 mod date;
-mod engine;
-#[cfg_attr(not(test), allow(dead_code))]
 mod envelope;
 mod error;
 #[cfg(test)]
@@ -199,22 +198,16 @@ mod limits;
 mod message;
 mod method;
 mod pem;
-mod record;
-mod response;
-#[cfg_attr(not(test), allow(dead_code))]
 mod server;
 mod signature;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod signing;
 mod sse;
 mod varint;
+#[cfg(test)]
+mod vectors;
 
-pub use engine::{
-    AuthenticatedStreamRequest, Client, CredentialRequest, OpenedStreamRequest,
-    PreparsedStreamRequest, ProtectedRequest, ReplayDecision, ReplayRequest, ResponseCapability,
-    ResponseToken, STREAM_DATA_LEN, Server, StreamReplayToken, StreamRequestOpener,
-    StreamRequestRecord, StreamRequestSealer, StreamStartToken, check_client,
-};
+pub use client::{Client, RequestWriter, ResponseHead, ResponsePart, ResponseReader, check_client};
 pub use error::Error;
 pub use keys::{
     KeyPair, MAX_KEY_RECORD_LEN, ServerKey, TrustedRoots, generate_key_pair,
@@ -224,19 +217,22 @@ pub use limits::{
     HARD_MAX_BODY_LEN, HARD_MAX_HEADER_BYTES, HARD_MAX_HEADER_COUNT, HARD_MAX_ID_LEN,
     HARD_MAX_REQUEST_BYTES, HARD_MAX_TARGET_LEN, Limits,
 };
-pub use message::{CONNECTION_FIELDS, HeaderField, Request, RequestHead, Response};
+pub use message::{CONNECTION_FIELDS, HeaderField, RequestHead, Response};
 pub use method::Method;
-pub use response::{ResponseHead, ResponseMode, ResponseOpener, ResponseRecord, ResponseSealer};
+pub use server::{
+    Admitted, Authenticated, Refusal, RequestReader, RequestStart, ResponseRight, ResponseWriter,
+    Server, StartReader,
+};
 pub use sse::SseSplitter;
 
 /// Language-neutral protocol identifier.
-pub const PROTOCOL_ID: &str = "hpke-http/4";
+pub const PROTOCOL_ID: &str = "hpke-http/6";
 /// Version of this crate. Each binding refuses an engine of another version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `Content-Type` of the outer POST.
-pub const REQUEST_MEDIA_TYPE: &str = "message/hpke-http-request";
+pub const REQUEST_MEDIA_TYPE: &str = "message/vnd.dualeai.hpke-http-req";
 /// `Content-Type` of the outer reply.
-pub const RESPONSE_MEDIA_TYPE: &str = "message/hpke-http-response";
+pub const RESPONSE_MEDIA_TYPE: &str = "message/vnd.dualeai.hpke-http-res";
 /// `Content-Type` of a key record.
 pub const KEY_RECORD_MEDIA_TYPE: &str = "application/octet-stream";
 /// Life of a request in seconds (five minutes). The server adds [`CLOCK_SKEW_SECS`] to it.

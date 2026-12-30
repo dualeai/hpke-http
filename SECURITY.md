@@ -27,13 +27,14 @@ Only the latest published major version receives security fixes.
 
 | Release line | Status |
 | --- | --- |
-| 5.x | Supported current line |
-| 4.x and earlier | Unsupported |
+| 6.x | Supported current line |
+| 5.x and earlier | Unsupported |
 
 Security fixes ship as coordinated Rust, Python, and TypeScript releases
 from one source tag.
 
-Version 4 protects saved messages less. [Move to version 5](README.md#move-from-version-4).
+Version 6 cannot talk to an older version, and version 4 protects saved messages less:
+[move to version 6](README.md#move-from-an-older-version).
 
 ## What it protects
 

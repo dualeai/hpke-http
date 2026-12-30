@@ -5,9 +5,7 @@ from __future__ import annotations
 import importlib.machinery
 import os
 import runpy
-import sys
 import time
-import tracemalloc
 from array import array
 from collections.abc import Callable
 from dataclasses import replace
@@ -20,57 +18,58 @@ from hpke_http import (
     Header,
     Limits,
     Method,
-    OpenedStreamRequest,
-    PreparsedStreamRequest,
     ProtocolError,
-    Request,
+    RefusalError,
     RequestHead,
     Response,
-    ResponseOpener,
-    ResponseSealer,
+    ResponseHead,
     Server,
     ServerKey,
     SseSplitter,
+    StartReader,
     StateError,
-    StreamResponseRight,
     _native,
     generate_key_pair,
     public_key_from_private,
 )
 from hpke_http.keys import sign_key_record
-from hpke_http.protocol import StreamRequestSealer
 from hpke_http.testing import make_local_keys
+from tests.exchange import admit, open_request, read_reply, read_start
 from tests.local_keys import record_body
-from tests.stream_request import open_stream_request, preparse_whole, read_whole
-from tests.worker_gate import close_before_each_step, during_native_call
+from tests.worker_gate import NativeCall, during_native_call
 
-KEY_ID = b"primary-2026-09"
+KEY_ID = 7
 PSK = b"a 32-byte minimum test credential!"
 PSK_ID = b"tenant-42"
+HEAD = RequestHead(Method.POST, "api.example.test", "/items?limit=2", (Header("content-type", "application/json"),))
+SSE = (Header("content-type", "text/event-stream"),)
 
 
 def _engines(limits: Limits | None = None) -> tuple[Client, Server]:
-    key_pair = make_local_keys(KEY_ID)
+    keys = make_local_keys(KEY_ID)
     limits = limits or Limits()
     return (
-        Client(ServerKey.pinned(key_pair.server_public_key), PSK, PSK_ID, limits=limits),
-        Server(key_pair.server_private_key, key_pair.key_record, limits=limits),
-    )
-
-
-def _request(body: bytes = b'{"name":"Ada"}') -> Request:
-    return Request(
-        method=Method.POST,
-        authority="api.example.test",
-        path="/items?limit=2",
-        headers=(Header("content-type", "application/json"),),
-        body=body,
+        Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID, limits=limits),
+        Server(keys.server_private_key, keys.key_record, limits=limits),
     )
 
 
 def test_native_bootstrap_identity_and_extension_origin() -> None:
     assert _native.__file__ is not None
     assert any(_native.__file__.endswith(suffix) for suffix in importlib.machinery.EXTENSION_SUFFIXES)
+
+
+def test_engine_of_another_version_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_native, "VERSION", "different")
+    with pytest.raises(ImportError, match="engine of version different"):
+        runpy.run_module("hpke_http.protocol")
+
+
+def test_the_method_list_is_the_list_of_the_engine() -> None:
+    assert [method.value for method in Method] == _native.METHODS
+
+
+# Keys
 
 
 def test_server_gives_its_key_record_until_it_closes() -> None:
@@ -102,109 +101,34 @@ def test_wrong_key_files_have_stable_errors() -> None:
         with pytest.raises(ProtocolError) as captured:
             ServerKey.pinned(text)
         assert captured.value.code == "invalid_configuration"
-    with pytest.raises(ProtocolError) as captured:
-        generate_key_pair(b"")
-    assert captured.value.code == "invalid_configuration"
 
 
-@pytest.mark.parametrize("key_id", [5, True, "api", None, [1, 2]])
-def test_key_pair_refuses_a_key_id_that_is_not_bytes(key_id: object) -> None:
-    # bytes(5) would give the ID b"\x00" * 5 with no error.
-    with pytest.raises(TypeError, match="bytes-like object is required"):
-        generate_key_pair(key_id)  # pyright: ignore[reportArgumentType]
-
-
-class _Index(bytearray):
-    # As numpy.int64: a buffer and __index__. bytes(x) would read __index__ and give zero bytes.
-    def __index__(self) -> int:
-        return len(self)
-
-
-@pytest.mark.parametrize("key_id", [bytearray(b"api"), memoryview(b"api"), array("B", b"api"), _Index(b"api")])
-def test_key_pair_takes_each_bytes_type(key_id: object) -> None:
-    # The type says bytes. At run time, each bytes-like object still works, as before.
-    public_key = generate_key_pair(key_id).public_key  # pyright: ignore[reportArgumentType]
-    assert ServerKey.pinned(public_key).key_id == b"api"
-
-
-def test_a_body_over_the_limit_is_refused_before_any_copy() -> None:
-    client, server = _engines(Limits(max_body_len=1 << 20))
-    opened = open_stream_request(server, client.protect(_request()).envelope, PSK)
-    # 4 MiB in 1 Mi items of 4 bytes: the limit must count bytes, not items.
-    body = cast("bytes", memoryview(array("I", bytes(4 << 20))))
-    calls: list[Callable[[], object]] = [
-        lambda: client.protect(replace(_request(), body=body)),
-        lambda: opened.protect_response(Response(200, body=body)),
-    ]
-    # Only a memory trace sees a copy: bytes(memoryview(x)) calls no method of the body.
-    # PYTHONTRACEMALLOC can start the trace before the test. Then keep it on.
-    started = not tracemalloc.is_tracing()
-    if started:
-        tracemalloc.start()
-    try:
-        for call in calls:
-            before = tracemalloc.get_traced_memory()[0]
-            tracemalloc.reset_peak()
-            with pytest.raises(ProtocolError, match="limit exceeded"):
-                call()
-            assert tracemalloc.get_traced_memory()[1] - before < 1 << 20
-    finally:
-        if started:
-            tracemalloc.stop()
-    client.close()
-    server.close()
-
-
-NOT_BYTES = cast("bytes", 5)
-
-
-def test_each_bytes_argument_refuses_a_number_and_keeps_the_state() -> None:
-    client, server = _engines()
-
-    def refused(call: Callable[[], object]) -> None:
-        with pytest.raises(TypeError, match="bytes-like object is required"):
+@pytest.mark.parametrize("key_id", [-1, 256, 1.0, True, "1", b"\x01", None])
+def test_a_key_id_is_a_number_from_0_to_255(key_id: object) -> None:
+    for call in (
+        lambda: generate_key_pair(cast("int", key_id)),
+        lambda: public_key_from_private(make_local_keys().server_private_key, cast("int", key_id)),
+    ):
+        with pytest.raises(ProtocolError) as captured:
             call()
+        assert captured.value.code == "invalid_configuration"
 
-    keys = make_local_keys(KEY_ID)
-    server_key = ServerKey.pinned(keys.server_public_key)
-    # bytes(32) would give an all-zero 32-byte PSK with no error.
-    refused(lambda: Client(server_key, cast("bytes", 32), PSK_ID))
-    refused(lambda: Client(server_key, PSK, NOT_BYTES))
-    refused(lambda: public_key_from_private(keys.server_private_key, NOT_BYTES))
-    refused(lambda: ServerKey.from_record(NOT_BYTES, []))
-    refused(lambda: client.protect(replace(_request(), body=NOT_BYTES)))
-    refused(lambda: server.stream_start_length(NOT_BYTES))
-    refused(lambda: server.preparse_stream(NOT_BYTES))
-    refused(lambda: SseSplitter(64).feed(NOT_BYTES))
 
-    protected = client.protect(_request())
-    preparsed, rest = preparse_whole(server, protected.envelope)
-    refused(lambda: preparsed.authenticate(NOT_BYTES))
-    opened = read_whole(preparsed.authenticate(PSK).admit(accepted=True), rest)
-    refused(lambda: opened.protect_response(Response(200, body=NOT_BYTES)))
-    writer, start = opened.into_sealer(200, ())
-    refused(lambda: writer.seal_finite_body(NOT_BYTES))
-    data = writer.seal_finite_body(b"ok")
-    refused(lambda: protected.open_response(NOT_BYTES))
-    assert protected.open_response(start + (data or b"") + writer.finish()).body == b"ok"
+@pytest.mark.parametrize("key_id", [0, 255])
+def test_each_end_of_the_key_id_range_works(key_id: int) -> None:
+    pair = generate_key_pair(key_id)
+    assert ServerKey.pinned(pair.public_key).key_id == key_id
+    assert public_key_from_private(pair.private_key, key_id) == pair.public_key
 
-    sealer, first = client.begin_stream(RequestHead(Method.POST, "api.example.test", "/items"))
-    refused(lambda: sealer.push(NOT_BYTES))
-    end, request = sealer.finish()
-    stream = server.preparse_stream(first)
-    refused(lambda: stream.authenticate(NOT_BYTES))
-    opened_stream = stream.authenticate(PSK).admit(accepted=True)
-    refused(lambda: opened_stream.feed(NOT_BYTES))
-    refused(lambda: opened_stream.read_to_end(NOT_BYTES))
-    assert opened_stream.feed(end) == (len(end), ("end", b""))
-    events, sse_start = opened_stream.finish_eof().into_sealer(200, (Header("content-type", "text/event-stream"),))
-    refused(lambda: events.seal_sse_block(NOT_BYTES))
-    events.seal_sse_block(b"data: x\n\n")
-    reader = request.into_opener()
-    refused(lambda: reader.feed(NOT_BYTES))
-    assert reader.feed(sse_start)[0] > 0
-    client.close()
-    server.close()
+
+def test_server_key_states_its_trust() -> None:
+    keys = make_local_keys(KEY_ID, use_for_s=90)
+    checked = ServerKey.from_record(record_body(keys), [keys.root_public_key])
+    assert (checked.key_id, checked.use_for_s) == (KEY_ID, 90)
+    assert checked.expires_at is not None
+    pinned = ServerKey.pinned(keys.server_public_key)
+    assert (pinned.key_id, pinned.use_for_s, pinned.expires_at) == (KEY_ID, None, None)
+    assert "PRIVATE" not in repr(generate_key_pair(KEY_ID))
 
 
 def test_a_lone_surrogate_never_reaches_the_error() -> None:
@@ -224,482 +148,417 @@ def test_a_lone_surrogate_never_reaches_the_error() -> None:
         assert caught.value.code == "invalid_configuration"
         assert caught.value.__context__ is None
     # A path is not key text, but its query can hold a token.
-    client, server = _engines()
     with pytest.raises(ValueError, match="ASCII") as path_error:
-        client.protect(replace(_request(), path="/items?token=\udc80"))
+        _engines()[0].protect(replace(HEAD, path="/items?token=\udc80"))
     assert path_error.value.__context__ is None
-    client.close()
-    server.close()
 
 
-def test_server_key_states_its_trust() -> None:
-    keys = make_local_keys(KEY_ID, use_for_s=90)
-    checked = ServerKey.from_record(record_body(keys), [keys.root_public_key])
-    assert (checked.key_id, checked.use_for_s) == (KEY_ID, 90)
-    assert checked.expires_at is not None
-    pinned = ServerKey.pinned(keys.server_public_key)
-    assert (pinned.key_id, pinned.use_for_s, pinned.expires_at) == (KEY_ID, None, None)
-    assert "PRIVATE" not in repr(generate_key_pair(KEY_ID))
+# One exchange
 
 
-def test_engine_of_another_version_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_native, "VERSION", "different")
-    with pytest.raises(ImportError, match="engine of version different"):
-        runpy.run_module("hpke_http.protocol")
-
-
-def test_complete_python_transaction_and_one_shot_lifecycle() -> None:
+def test_one_whole_exchange() -> None:
     client, server = _engines()
-    protected = client.protect(_request())
-    preparsed, rest = preparse_whole(server, protected.envelope)
-    assert preparsed.psk_id == PSK_ID
-
-    authenticated = preparsed.authenticate(PSK)
+    wire, reader = client.protect(HEAD, b'{"name":"Ada"}')
+    start, rest = read_start(wire)
+    assert start.psk_id == PSK_ID
+    authenticated = server.authenticate(start, PSK)
     assert len(authenticated.replay_id) == 32
-    assert isinstance(authenticated.retain_until_exclusive, int)
-    assert authenticated.retain_until_exclusive > int(time.time())
-    opened = read_whole(authenticated.admit(accepted=True), rest)
-    assert opened.request == _request()
+    # 300 s of life and 30 s for a clock that is slow.
+    assert 0 <= authenticated.retain_until - int(time.time()) - 329 <= 1
+    head, body, right = authenticated.admit(accepted=True)
+    assert (head.headers[0].name, head.headers[1:]) == ("date", HEAD.headers)
+    assert replace(head, headers=HEAD.headers) == HEAD
+    assert body.read_to_end(rest) == b'{"name":"Ada"}'
+    expected = Response(201, (Header("content-type", "application/json"),), b'{"id":"item-1"}')
+    reply = right.protect(expected.status, expected.headers, expected.body)
+    assert read_reply(reader, reply) == expected
 
-    expected = Response(
-        status=201,
-        headers=(Header("content-type", "application/json"),),
-        body=b'{"id":"item-1"}',
-    )
-    encrypted_response = opened.protect_response(expected)
-    assert protected.open_response(encrypted_response) == expected
-
-    assert protected.consumed
-    assert opened.response_consumed
-    # Each stage is one use: a second call has no state.
-    with pytest.raises(StateError):
-        preparsed.authenticate(PSK)
-    with pytest.raises(StateError):
-        authenticated.admit(accepted=True)
-    with pytest.raises(StateError, match="continuation already consumed"):
-        protected.open_response(encrypted_response)
-
-
-def test_read_to_end_reads_a_whole_body_under_max_body_len() -> None:
-    pair = generate_key_pair(KEY_ID)
-    client = Client(ServerKey.pinned(pair.public_key), PSK, PSK_ID)
-    body = bytes(200_000)  # it compresses to a few bytes
-    envelope = client.protect(Request(Method.POST, "api.example.test", "/items", body=body)).envelope
-    for maximum, code in ((len(body), None), (len(body) - 1, "limit_exceeded")):
-        server = Server(pair.private_key, pair.public_key, limits=Limits(max_body_len=maximum))
-        start = server.stream_start_length(envelope)
-        assert start is not None
-        opened = server.preparse_stream(envelope[:start]).authenticate(PSK).admit(accepted=True)
-        if code is None:
-            read, right = opened.read_to_end(envelope, start)
-            assert read == body
-            right.close()
-        else:
-            with pytest.raises(ProtocolError) as raised:
-                opened.read_to_end(envelope, start)
-            assert raised.value.code == code
-        with pytest.raises(StateError):
-            opened.read_to_end(envelope, start)
-    server = Server(pair.private_key, pair.public_key)
-    opened = server.preparse_stream(envelope[:start]).authenticate(PSK).admit(accepted=True)
-    used, _ = opened.feed(envelope, start)
-    with pytest.raises(ProtocolError) as raised:
-        opened.read_to_end(envelope, start + used)
-    assert raised.value.code == "invalid_configuration"
+    # Each stage is for one use.
+    for again in (
+        lambda: server.authenticate(start, PSK),
+        lambda: authenticated.admit(accepted=True),
+        lambda: authenticated.refuse(503),
+        lambda: body.read_to_end(b""),
+        lambda: right.protect(200),
+    ):
+        with pytest.raises(StateError, match="continuation already consumed"):
+            again()
+    with pytest.raises(ProtocolError, match="malformed envelope"):
+        list(reader.feed(b"x"))
 
 
-def test_stream_completion_returns_response_right_without_request_body() -> None:
+@pytest.mark.parametrize("size", [1, 7, 4096])
+def test_an_upload_and_an_sse_reply_in_parts_of_any_size(size: int) -> None:
     client, server = _engines()
-    writer, first = client.begin_stream(RequestHead(Method.POST, "api.example.test", "/items"))
-    end, opener = writer.finish()
-    opened = server.preparse_stream(first).authenticate(PSK).admit(accepted=True)
-    used, record = opened.feed(end)
-    assert used == len(end)
-    assert record == ("end", b"")
-    response_right = opened.finish_eof()
-    assert isinstance(response_right, StreamResponseRight)
-    assert not hasattr(response_right, "request")
-    expected = Response(status=200, body=b"ok")
-    assert opener.open_response(response_right.protect_response(expected)) == expected
-    client.close()
-    server.close()
+    writer, reader, first = client.begin(HEAD)
+    parts = [b"one", b"", os.urandom(200_000), b"four" * 1000]
+    wire = first + b"".join(writer.push(part) for part in parts) + writer.finish()
+
+    starts, start, at = StartReader(), None, 0
+    while start is None:
+        used, start = starts.feed(wire[at : at + size])
+        at += used
+    _, body, right = server.authenticate(start, PSK).admit(accepted=True)
+    clear = bytearray()
+    for offset in range(at, len(wire), size):
+        for part in body.feed(wire[offset : offset + size]):
+            clear += part
+    for part in body.finish():
+        clear += part
+    assert clear == b"".join(parts)
+
+    events = [b"data: 1\n\n", b"data: " + b"x" * 200_000 + b"\n\n", b"data: 3\n\n"]
+    replies, reply = right.begin(200, SSE)
+    reply += b"".join(replies.seal_event(event) for event in events) + replies.finish()
+    got = [part for offset in range(0, len(reply), size) for part in reader.feed(reply[offset : offset + size])]
+    got += reader.finish()
+    assert got[0] == ResponseHead(200, SSE)
+    assert b"".join(cast("list[bytes]", got[1:])) == b"".join(events)
+    # The end stays the end.
+    assert list(reader.finish()) == []
 
 
-@pytest.mark.parametrize("body", [b"", b"finite body"])
-def test_low_level_finite_response_sealer(body: bytes) -> None:
+def test_a_cut_message_never_ends_well() -> None:
     client, server = _engines()
-    try:
-        protected = client.protect(_request())
-        opened = open_stream_request(server, protected.envelope, PSK)
-        headers = (Header("content-type", "text/plain"),)
-        writer, start = opened.into_sealer(200, headers)
-        data = writer.seal_finite_body(body)
-        assert (data is None) == (body == b"")
-        end = writer.finish()
-        assert protected.open_response(start + (data or b"") + end) == Response(200, headers, body)
-    finally:
-        client.close()
-        server.close()
+    wire, _ = client.protect(HEAD, os.urandom(100_000))
+    (_, body, _), rest = admit(server, wire, PSK)
+    list(body.feed(rest[:-1]))
+    with pytest.raises(ProtocolError):
+        list(body.finish())
+
+    wire, reader = client.protect(HEAD)
+    writer, reply = open_request(server, wire, PSK).right.begin(200, SSE)
+    reply += writer.seal_event(b"data: 1\n\n")
+    assert list(reader.feed(reply)) == [ResponseHead(200, SSE), b"data: 1\n\n"]
+    with pytest.raises(ProtocolError):
+        list(reader.finish())
 
 
-def test_native_body_coding_preserves_logical_http() -> None:
-    keys = make_local_keys(KEY_ID)
-    client = Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID)
-    server = Server(keys.server_private_key, keys.key_record)
+def test_a_changed_byte_closes_the_reader() -> None:
+    client, server = _engines()
+    wire, reader = client.protect(HEAD, b"body")
+    (_, body, right), rest = admit(server, wire, PSK)
+    with pytest.raises(ProtocolError) as captured:
+        body.read_to_end(rest + b"x")
+    assert captured.value.code == "malformed_envelope"
+    reply = bytearray(right.protect(200, (), b"reply"))
+    reply[-1] ^= 1
+    with pytest.raises(ProtocolError) as captured:
+        read_reply(reader, bytes(reply))
+    assert captured.value.code == "authentication_failed"
+    with pytest.raises(StateError):
+        list(reader.finish())
+
+
+def test_coding_does_not_change_the_app_message() -> None:
+    client, server = _engines()
     body = b"request-data-" * 1024
-    expected_request = Request(
-        method=Method.POST,
-        authority="api.example.test",
-        path="/compressed",
-        headers=(Header("content-length", str(len(body))),),
-        body=body,
-    )
-    protected = client.protect(expected_request)
-    assert len(protected.envelope) < len(body)
-    opened = open_stream_request(server, protected.envelope, PSK)
-    assert opened.request == expected_request
-    response_body = b"response-data-" * 1024
-    expected_response = Response(
-        status=200,
-        headers=(Header("content-length", str(len(response_body))),),
-        body=response_body,
-    )
-    encrypted = opened.protect_response(expected_response)
-    assert len(encrypted) < len(response_body)
-    assert protected.open_response(encrypted) == expected_response
-    client.close()
-    server.close()
+    head = replace(HEAD, headers=(Header("x-app", "1"),))
+    wire, reader = client.protect(head, body)
+    assert len(wire) < len(body)
+    opened = open_request(server, wire, PSK)
+    assert (opened.head.headers[1:], opened.body) == (head.headers, body)
+    expected = Response(200, (Header("x-app", "2"),), b"response-data-" * 1024)
+    reply = opened.right.protect(200, expected.headers, expected.body)
+    assert len(reply) < len(expected.body)
+    assert read_reply(reader, reply) == expected
+
+
+# Refusals
+
+
+def test_a_refusal_before_the_start_opens_has_no_reply() -> None:
+    client, server = _engines()
+    wire, _ = client.protect(HEAD)
+    other = make_local_keys(KEY_ID + 1)
+    unknown = Server(other.server_private_key, other.key_record)
+    calls: list[tuple[Callable[[], object], int, str]] = [
+        (lambda: StartReader().feed(b"\xff" * 5000), 400, "malformed_envelope"),
+        (lambda: StartReader().finish(), 400, "malformed_envelope"),
+        (lambda: server.authenticate(read_start(wire)[0], None), 422, "authentication_failed"),
+        (lambda: server.authenticate(read_start(wire)[0], b"another credential with 32 bytes!!"), 422, ""),
+        (lambda: unknown.authenticate(read_start(wire)[0], PSK), 422, "unknown_recipient_key"),
+        (lambda: server.authenticate(read_start(wire)[0], b"short"), 503, "invalid_credential"),
+    ]
+    for call, status, code in calls:
+        with pytest.raises(RefusalError) as refused:
+            call()
+        assert (refused.value.status, refused.value.reply) == (status, None)
+        assert not code or refused.value.code == code
+
+
+def test_a_later_refusal_is_a_reply_for_the_client() -> None:
+    client, server = _engines()
+
+    def replay(wire: bytes) -> bytes:
+        with pytest.raises(RefusalError) as refused:
+            server.authenticate(read_start(wire)[0], PSK).admit(accepted=False)
+        assert (refused.value.code, refused.value.status) == ("replay_rejected", 409)
+        assert refused.value.reply is not None
+        return refused.value.reply
+
+    def store_fails(wire: bytes) -> bytes:
+        return server.authenticate(read_start(wire)[0], PSK).refuse(503)
+
+    def wrong_host(wire: bytes) -> bytes:
+        # The body did not come yet.
+        return admit(server, wire, PSK)[0].right.protect(421)
+
+    for refuse, status in ((replay, 409), (store_fails, 503), (wrong_host, 421)):
+        writer, reader, first = client.begin(HEAD)
+        assert read_reply(reader, refuse(first)) == Response(status)
+        writer.close()
+
+
+# Arguments
+
+
+class _Index(bytearray):
+    # As numpy.int64: a buffer and __index__. bytes(x) would read __index__ and give zero bytes.
+    def __index__(self) -> int:
+        return len(self)
+
+
+@pytest.mark.parametrize("value", [bytearray(b"api"), memoryview(b"api"), array("B", b"api"), _Index(b"api")])
+def test_each_bytes_like_object_works(value: object) -> None:
+    # The type says bytes. At run time, each bytes-like object still works, as before.
+    client = Client(ServerKey.pinned(make_local_keys().server_public_key), PSK, cast("bytes", value))
+    assert read_start(client.protect(HEAD)[0])[0].psk_id == b"api"
+
+
+NOT_BYTES = cast("bytes", 5)
+
+
+def test_each_bytes_argument_refuses_a_number_and_keeps_the_state() -> None:
+    client, server = _engines()
+
+    def refused(call: Callable[[], object]) -> None:
+        with pytest.raises(TypeError, match="bytes-like object is required"):
+            call()
+
+    server_key = ServerKey.pinned(make_local_keys(KEY_ID).server_public_key)
+    # bytes(32) would give an all-zero 32-byte PSK with no error.
+    refused(lambda: Client(server_key, cast("bytes", 32), PSK_ID))
+    refused(lambda: Client(server_key, PSK, NOT_BYTES))
+    refused(lambda: ServerKey.from_record(NOT_BYTES, []))
+    refused(lambda: client.protect(HEAD, NOT_BYTES))
+    refused(lambda: SseSplitter(64).feed(NOT_BYTES))
+    refused(lambda: StartReader().feed(NOT_BYTES))
+
+    writer, reader, first = client.begin(HEAD)
+    refused(lambda: writer.push(NOT_BYTES))
+    end = writer.finish()
+    start, _ = read_start(first)
+    refused(lambda: server.authenticate(start, NOT_BYTES))
+    _, body, right = server.authenticate(start, PSK).admit(accepted=True)
+    refused(lambda: body.feed(NOT_BYTES))
+    refused(lambda: body.read_to_end(NOT_BYTES))
+    assert body.read_to_end(end) == b""
+    refused(lambda: right.protect(200, (), NOT_BYTES))
+    events, reply = right.begin(200, SSE)
+    refused(lambda: events.seal_event(NOT_BYTES))
+    refused(lambda: reader.feed(NOT_BYTES))
+    assert list(reader.feed(reply)) == [ResponseHead(200, SSE)]
 
 
 @pytest.mark.parametrize(
     "name", [None, "max_body_len", "max_header_bytes", "max_header_count", "max_target_len", "max_request_bytes"]
 )
 def test_each_limit_reaches_the_engine(name: str | None) -> None:
-    exact = Limits(max_body_len=2, max_header_bytes=3, max_header_count=1, max_target_len=5, max_request_bytes=2)
+    # The date field of the library counts too: 4 + 29 bytes.
+    exact = Limits(max_body_len=2, max_header_bytes=3 + 33, max_header_count=2, max_target_len=5, max_request_bytes=2)
     limits = exact if name is None else replace(exact, **{name: getattr(exact, name) - 1})
     client = Client(ServerKey.pinned(make_local_keys().server_public_key), PSK, PSK_ID, limits=limits)
-    request = Request(Method.POST, "a.io", "/", (Header("x", "12"),), b"ab")
+    head = RequestHead(Method.POST, "a.io", "/", (Header("x", "12"),))
     if name is None:
-        client.protect(request).close()
-    else:
-        with pytest.raises(ProtocolError) as captured:
-            client.protect(request)
-        assert captured.value.code == "limit_exceeded"
-    client.close()
-
-
-def test_binding_size_guards_preserve_one_shot_consumption() -> None:
-    keys = make_local_keys(KEY_ID)
-    limits = Limits(max_body_len=1, max_request_bytes=1)
-    client = Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID, limits=limits)
-    server = Server(keys.server_private_key, keys.key_record, limits=limits)
-    with pytest.raises(ProtocolError) as oversized_request:
-        client.protect(_request(b"ab"))
-    assert oversized_request.value.code == "limit_exceeded"
-
-    protected = client.protect(_request(b""))
-    opened = open_stream_request(server, protected.envelope, PSK)
-    with pytest.raises(ProtocolError) as oversized_response:
-        opened.protect_response(Response(status=200, body=b"ab"))
-    assert oversized_response.value.code == "limit_exceeded"
-    assert opened.response_consumed
-    large_server = Server(keys.server_private_key, keys.key_record)
-    large_opened = open_stream_request(large_server, protected.envelope, PSK)
-    valid_large_response = large_opened.protect_response(Response(status=200, body=b"ab"))
-    with pytest.raises(ProtocolError) as oversized_protected_response:
-        protected.open_response(valid_large_response)
-    assert oversized_protected_response.value.code == "limit_exceeded"
-    assert protected.consumed
-    client.close()
-    server.close()
-    large_server.close()
-
-
-def test_replay_rejection_never_releases_plaintext() -> None:
-    client, server = _engines()
-    protected = client.protect(_request(b"secret"))
-    authenticated = preparse_whole(server, protected.envelope)[0].authenticate(PSK)
+        client.protect(head, b"ab")
+        return
     with pytest.raises(ProtocolError) as captured:
-        authenticated.admit(accepted=False)
-    assert captured.value.code == "replay_rejected"
+        client.protect(head, b"ab")
+    assert captured.value.code == "limit_exceeded"
 
 
-def test_wrong_psk_and_invalid_headers_have_stable_errors() -> None:
-    client, server = _engines()
-    protected = client.protect(_request())
-    for psk, code in (
-        (b"wrong credential with enough bytes!!", "authentication_failed"),
-        (b"short", "invalid_credential"),
-    ):
-        with pytest.raises(ProtocolError) as wrong_psk:
-            preparse_whole(server, protected.envelope)[0].authenticate(psk)
-        assert wrong_psk.value.code == code
-    other = make_local_keys(b"another-key")
-    with pytest.raises(ProtocolError) as unknown_key:
-        preparse_whole(Server(other.server_private_key, other.key_record), protected.envelope)
-    assert unknown_key.value.code == "unknown_recipient_key"
+def test_each_side_limits_the_body_of_the_other_side() -> None:
+    keys = make_local_keys(KEY_ID)
+    client = Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID)
+    body = bytes(200_000)  # it compresses to a few bytes
+    wire, _ = client.protect(HEAD, body)
+    for maximum, code in ((len(body), None), (len(body) - 1, "limit_exceeded")):
+        server = Server(keys.server_private_key, keys.key_record, limits=Limits(max_body_len=maximum))
+        (_, reader, _), rest = admit(server, wire, PSK)
+        if code is None:
+            assert reader.read_to_end(rest) == body
+            continue
+        with pytest.raises(ProtocolError) as raised:
+            reader.read_to_end(rest)
+        assert raised.value.code == code
 
-    invalid = Request(
-        method=Method.GET,
-        authority="api.example.test",
-        path="/",
-        headers=(Header("Content-Type", "application/json"),),
-    )
-    with pytest.raises(ProtocolError) as bad_header:
-        client.protect(invalid)
-    assert bad_header.value.code == "invalid_configuration"
+    small = Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID, limits=Limits(max_body_len=1))
+    wire, replies = small.protect(HEAD)
+    opened = open_request(Server(keys.server_private_key, keys.key_record), wire, PSK)
+    with pytest.raises(ProtocolError) as raised:
+        read_reply(replies, opened.right.protect(200, (), b"ab"))
+    assert raised.value.code == "limit_exceeded"
 
 
 @pytest.mark.parametrize("value", [-1, 1.5, True, 64 * 1024 * 1024 + 1])
 def test_invalid_python_limit_values_have_stable_errors(value: object) -> None:
-    key_pair = make_local_keys(KEY_ID)
     with pytest.raises(ProtocolError) as captured:
-        Client(
-            ServerKey.pinned(key_pair.server_public_key),
-            PSK,
-            PSK_ID,
-            limits=Limits(max_body_len=cast(int, value)),
-        )
+        _engines(Limits(max_body_len=cast("int", value)))
     assert captured.value.code == "invalid_configuration"
 
 
-def test_an_sse_block_limit_over_the_hard_body_limit_is_refused() -> None:
-    # A splitter holds a block until its blank line, so a block limit over the hard limit lets one block fill memory.
+def test_an_sse_event_limit_over_the_hard_body_limit_is_refused() -> None:
+    # A splitter holds an event until its blank line, so a limit over the hard limit lets one event fill memory.
     SseSplitter(64 * 1024 * 1024).close()
     with pytest.raises(ProtocolError) as captured:
         SseSplitter(64 * 1024 * 1024 + 1)
     assert captured.value.code == "invalid_configuration"
 
 
-@pytest.mark.parametrize("status", [-1, 199, 1.5, True, 600, 70_000])
-def test_invalid_python_status_values_have_stable_errors(status: object) -> None:
-    client, server = _engines()
-    protected = client.protect(_request())
-    opened = open_stream_request(server, protected.envelope, PSK)
+def test_a_field_name_with_a_capital_letter_is_refused() -> None:
     with pytest.raises(ProtocolError) as captured:
-        opened.protect_response(Response(status=cast(int, status)))
+        _engines()[0].protect(replace(HEAD, headers=(Header("Content-Type", "text/plain"),)))
     assert captured.value.code == "invalid_configuration"
 
 
-def test_explicit_close_discards_each_live_continuation() -> None:
+def test_an_invalid_reply_keeps_the_right() -> None:
+    client, server = _engines(Limits(max_body_len=4))
+    wire, reader = client.protect(HEAD)
+    right = open_request(server, wire, PSK).right
+    calls: list[tuple[Callable[[], object], str]] = [
+        *(
+            (lambda status=status: right.protect(cast("int", status)), "")
+            for status in (-1, 199, 1.5, True, 600, 70_000)
+        ),
+        (lambda: right.protect(204, (), b"x"), "invalid_configuration"),
+        (lambda: right.protect(200, SSE), "invalid_configuration"),
+        (lambda: right.protect(200, (), b"12345"), "limit_exceeded"),
+        (lambda: right.begin(404, SSE), "invalid_configuration"),
+        (lambda: right.begin(200, ()), "invalid_configuration"),
+    ]
+    for call, code in calls:
+        with pytest.raises(ProtocolError) as captured:
+            call()
+        assert captured.value.code == (code or "invalid_configuration")
+    assert read_reply(reader, right.protect(500)) == Response(500)
+
+
+# Close and threads
+
+
+def test_client_and_server_close() -> None:
     client, server = _engines()
-    protected = client.protect(_request())
-    protected.close()
-    assert protected.consumed
-
-    protected = client.protect(_request())
-    preparsed = preparse_whole(server, protected.envelope)[0]
-    preparsed.close()
-    with pytest.raises(StateError):
-        preparsed.authenticate(PSK)
-
-    protected = client.protect(_request())
-    authenticated = preparse_whole(server, protected.envelope)[0].authenticate(PSK)
-    authenticated.close()
-    with pytest.raises(StateError):
-        authenticated.admit(accepted=True)
-
-    protected = client.protect(_request())
-    opened = open_stream_request(server, protected.envelope, PSK)
-    opened.close()
-    assert opened.response_consumed
-
-
-def test_client_and_server_close_release_native_handles() -> None:
-    client, server = _engines()
-    client.close()
-    client.close()
-    server.close()
-    server.close()
-    assert client.closed
-    assert server.closed
-
-    with pytest.raises(StateError):
-        client.protect(_request())
-    with pytest.raises(StateError):
-        server.preparse_stream(b"not an envelope")
-
-
-def test_server_close_revokes_pre_auth_but_not_authenticated_work() -> None:
-    client, server = _engines()
-    pending = preparse_whole(server, client.protect(_request()).envelope)[0]
-    server.close()
-    with pytest.raises(StateError, match="server is closed"):
-        pending.authenticate(PSK)
-
-    client, server = _engines()
-    protected = client.protect(_request())
-    preparsed, rest = preparse_whole(server, protected.envelope)
-    authenticated = preparsed.authenticate(PSK)
-    server.close()
-    opened = read_whole(authenticated.admit(accepted=True), rest)
-    response = Response(status=200, body=b"done")
-    assert protected.open_response(opened.protect_response(response)) == response
-
-
-def test_client_and_server_context_managers_close() -> None:
-    client, server = _engines()
-    with client as entered_client:
+    start, _ = read_start(client.protect(HEAD)[0])
+    with client as entered_client, server as entered_server:
         assert entered_client is client
-        assert not client.closed
-    with server as entered_server:
         assert entered_server is server
+        assert not client.closed
         assert not server.closed
+    client.close()
+    server.close()
     assert client.closed
     assert server.closed
+    for call in (lambda: client.protect(HEAD), lambda: client.begin(HEAD), lambda: server.authenticate(start, PSK)):
+        with pytest.raises(StateError, match="is closed"):
+            call()
 
 
-_STREAM_HEAD = RequestHead(Method.POST, "api.example.test", "/items")
-
-
-def _opened_after_end() -> OpenedStreamRequest:
+def test_a_closed_server_or_client_does_not_end_an_exchange() -> None:
     client, server = _engines()
-    writer, first = client.begin_stream(_STREAM_HEAD)
-    end, opener = writer.finish()
-    opener.close()
-    opened = server.preparse_stream(first).authenticate(PSK).admit(accepted=True)
-    opened.feed(end)
-    return opened
+    wire, reader = client.protect(HEAD, b"body")
+    client.close()
+    start, rest = read_start(wire)
+    authenticated = server.authenticate(start, PSK)
+    server.close()
+    _, body, right = authenticated.admit(accepted=True)
+    assert body.read_to_end(rest) == b"body"
+    assert read_reply(reader, right.protect(200, (), b"done")) == Response(200, (), b"done")
 
 
-def _stream_response_right() -> StreamResponseRight:
-    return _opened_after_end().finish_eof()
+def test_each_object_is_closed_after_its_close() -> None:
+    client, server = _engines()
+    writer, reader, first = client.begin(HEAD)
+    end = writer.finish()
+    authenticated = server.authenticate(read_start(first)[0], PSK)
+    _, body, right = server.authenticate(read_start(first)[0], PSK).admit(accepted=True)
+    events, _ = server.authenticate(read_start(first)[0], PSK).admit(accepted=True).right.begin(200, SSE)
+    splitter = SseSplitter(64)
+    writer = client.begin(HEAD)[0]
+    calls: list[tuple[Any, Callable[[], object]]] = [
+        (writer, lambda: writer.push(b"x")),
+        (reader, lambda: list(reader.finish())),
+        (authenticated, lambda: authenticated.admit(accepted=True)),
+        (body, lambda: list(body.feed(end))),
+        (right, lambda: right.protect(200)),
+        (events, events.finish),
+        (splitter, lambda: splitter.feed(b"data: 1\n\n")),
+    ]
+    for item, call in calls:
+        item.close()
+        item.close()
+        with pytest.raises(StateError):
+            call()
 
 
-def _push_case() -> tuple[Callable[[], object], Callable[[], object]]:
-    sealer, _first = _engines()[0].begin_stream(_STREAM_HEAD)
-    part = os.urandom(64 * 1024)  # fills one record, as a worker push of the adapters does
-    return lambda: sealer.push(part), sealer.close
+def _push() -> NativeCall:
+    writer, _, _ = _engines()[0].begin(HEAD)
+    part = os.urandom(4 * 1024 * 1024)
+    return NativeCall(writer, lambda: writer.push(part), lambda: writer.push(b"x"))
 
 
-def _seal_finite_body_case() -> tuple[Callable[[], object], Callable[[], object]]:
-    sealer, _start = _stream_response_right().into_sealer(200, ())
+def _read_to_end() -> NativeCall:
+    client, server = _engines()
+    (_, reader, _), rest = admit(server, client.protect(HEAD, os.urandom(4 * 1024 * 1024))[0], PSK)
+    return NativeCall(reader, lambda: reader.read_to_end(rest), lambda: list(reader.finish()))
+
+
+def _seal_event() -> NativeCall:
+    client, server = _engines()
+    writer, _ = open_request(server, client.protect(HEAD)[0], PSK).right.begin(200, SSE)
+    event = b"data: " + os.urandom(2 * 1024 * 1024).hex().encode() + b"\n\n"
+    return NativeCall(writer, lambda: writer.seal_event(event), writer.finish)
+
+
+def _protect() -> NativeCall:
+    client, server = _engines()
+    right = open_request(server, client.protect(HEAD)[0], PSK).right
     body = os.urandom(4 * 1024 * 1024)
-    return lambda: sealer.seal_finite_body(body), sealer.close
+    return NativeCall(right, lambda: right.protect(200, (), body), lambda: right.protect(500))
 
 
-def _seal_sse_block_case() -> tuple[Callable[[], object], Callable[[], object]]:
-    sealer, _start = _stream_response_right().into_sealer(200, (Header("content-type", "text/event-stream"),))
-    block = b"data: " + os.urandom(2 * 1024 * 1024).hex().encode() + b"\n\n"
-    return lambda: sealer.seal_sse_block(block), sealer.close
+def _read_reply() -> NativeCall:
+    client, server = _engines()
+    wire, reader = client.protect(HEAD)
+    reply = open_request(server, wire, PSK).right.protect(200, (), os.urandom(4 * 1024 * 1024))
+    return NativeCall(reader, lambda: read_reply(reader, reply), lambda: list(reader.finish()))
 
 
-def _protect_response_case() -> tuple[Callable[[], object], Callable[[], object], Callable[[], bool]]:
-    right = _stream_response_right()
-    response = Response(200, (), os.urandom(4 * 1024 * 1024))
-    # The facade has no check of its own here, so the native `consumed` state shows that the call has started.
-    return lambda: right.protect_response(response), right.close, lambda: right.response_consumed
+CASES = [_push, _read_to_end, _seal_event, _protect, _read_reply]
 
 
-def _finish_case() -> tuple[Callable[[], object], Callable[[], object]]:
-    sealer, _first = _engines()[0].begin_stream(_STREAM_HEAD)
-    assert sealer.push(os.urandom(64 * 1024 - 1)) == (64 * 1024 - 1, None)  # finish() then seals 64 KiB - 1
-    return sealer.finish, sealer.close
+def _second_call(case: NativeCall) -> str:
+    # The error text shows that the first call holds the object now.
+    with pytest.raises(StateError) as busy:
+        case.again()
+    return str(busy.value)
 
 
-@pytest.mark.parametrize(
-    "make", [_push_case, _seal_finite_body_case, _seal_sse_block_case, _protect_response_case, _finish_case]
-)
-def test_close_from_another_thread_during_a_native_call_does_not_raise(
-    make: Callable[[], tuple[Callable[[], object], Callable[[], object]]]
-    | Callable[[], tuple[Callable[[], object], Callable[[], object], Callable[[], bool]]],
-) -> None:
-    closed, outcome = during_native_call(make)
-    assert closed is None, f"close() during the call raised {closed!r}"
+@pytest.mark.parametrize("make", CASES)
+def test_a_second_call_at_the_same_time_does_not_harm_the_first(make: Callable[[], NativeCall]) -> None:
+    second, first = during_native_call(make, _second_call)
+    assert second == "object is in use by another call"
+    assert not isinstance(first, BaseException), repr(first)
+
+
+@pytest.mark.parametrize("make", CASES)
+def test_close_from_another_thread_during_a_native_call_does_not_raise(make: Callable[[], NativeCall]) -> None:
+    def close(case: NativeCall) -> str:
+        busy = _second_call(case)
+        case.item.close()
+        return busy
+
+    closed, outcome = during_native_call(make, close)
+    assert closed == "object is in use by another call"
     # The call in flight ends with the library's own error, and gives no output after close().
     assert isinstance(outcome, StateError), repr(outcome)
-
-
-def test_a_getter_during_a_native_call_does_not_raise() -> None:
-    def make() -> tuple[Callable[[], object], Callable[[], object]]:
-        right = _stream_response_right()
-        response = Response(200, (), os.urandom(4 * 1024 * 1024))
-        return lambda: right.protect_response(response), lambda: right.response_consumed
-
-    consumed, outcome = during_native_call(make)
-    assert consumed is True
-    assert isinstance(outcome, bytes)
-
-
-def test_a_second_call_during_a_native_call_is_a_state_error() -> None:
-    def make() -> tuple[Callable[[], object], Callable[[], object]]:
-        sealer, _first = _engines()[0].begin_stream(_STREAM_HEAD)
-        part = os.urandom(64 * 1024)
-        return lambda: sealer.push(part), lambda: sealer.push(b"x")
-
-    second, first = during_native_call(make)
-    assert isinstance(second, StateError), repr(second)
-    assert str(second) == "object is in use by another call"
-    # The error closed the writer, so the first push gives no record either.
-    assert isinstance(first, StateError), repr(first)
-
-
-def test_close_during_finish_eof_gives_no_response_right() -> None:
-    # The profiler reports the native call just before it runs: close() there, as another thread can.
-    opened = _opened_after_end()
-
-    def close_at_the_native_call(_frame: object, event: str, arg: object) -> None:
-        if event == "c_call" and getattr(arg, "__name__", "") == "finish_eof":
-            sys.setprofile(None)
-            opened.close()
-
-    previous = sys.getprofile()
-    sys.setprofile(close_at_the_native_call)
-    try:
-        with pytest.raises(StateError):
-            opened.finish_eof()
-    finally:
-        sys.setprofile(previous)
-
-
-def _stream_start(client: Client) -> bytes:
-    sealer, first = client.begin_stream(_STREAM_HEAD)
-    sealer.close()
-    return first
-
-
-def _stage() -> PreparsedStreamRequest:
-    client, server = _engines()
-    return server.preparse_stream(_stream_start(client))
-
-
-def test_a_server_closed_at_each_step_of_open_gives_a_result_or_a_state_error() -> None:
-    # The facade must read each field once: a close() from another thread between two reads must not give
-    # AttributeError.
-    first = _stream_start(_engines()[0])
-
-    def make() -> tuple[Callable[[], object], Callable[[], object]]:
-        server = _engines()[1]
-        return lambda: server.preparse_stream(first), server.close
-
-    assert close_before_each_step(Server._open, make) >= 2  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-
-
-def test_a_stage_closed_at_each_step_of_authenticate_gives_a_result_or_a_state_error() -> None:
-    def make() -> tuple[Callable[[], object], Callable[[], object]]:
-        stage = _stage()
-        return lambda: stage.authenticate(PSK), stage.close
-
-    assert close_before_each_step(PreparsedStreamRequest.authenticate, make) >= 2
-
-
-@pytest.mark.parametrize(
-    ("owner", "method", "factory"),
-    [
-        (StreamRequestSealer, "close", lambda: _engines()[0].begin_stream(_STREAM_HEAD)[0]),
-        (ResponseSealer, "close", lambda: _stream_response_right().into_sealer(200, ())[0]),
-        (OpenedStreamRequest, "close", _opened_after_end),
-        (ResponseOpener, "close", lambda: _engines()[0].protect(_request()).into_opener()),
-        (SseSplitter, "close", lambda: SseSplitter(1024)),
-        (SseSplitter, "finish", lambda: SseSplitter(1024)),
-    ],
-)
-def test_a_close_from_another_thread_at_each_step_of_close_does_not_raise(
-    owner: type, method: str, factory: Callable[[], Any]
-) -> None:
-    def make() -> tuple[Callable[[], object], Callable[[], object]]:
-        item = factory()
-        return getattr(item, method), item.close
-
-    # A close must never raise, not even StateError.
-    assert close_before_each_step(getattr(owner, method), make, allowed=()) >= 2

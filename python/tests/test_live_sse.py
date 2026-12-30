@@ -1,4 +1,4 @@
-"""Real TLS checks that a complete SSE block arrives before app completion."""
+"""Real TLS checks that a complete SSE event arrives before app completion."""
 
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from hpke_http.middleware.httpx import HPKEEndpoint as HttpxEndpoint
 from hpke_http.middleware.httpx import HPKEStreamResponse as HttpxStreamResponse
 from hpke_http.testing import LocalKeys, make_local_keys
 
-KEY_ID = b"live-sse-key"
 PSK = b"a 32-byte minimum test credential!"
 PSK_ID = b"live-tenant"
 
@@ -97,7 +96,7 @@ async def test_both_clients_discover_over_https_and_reject_untrusted_tls(tmp_pat
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"discovered", "more_body": False})
 
-    keys = make_local_keys(KEY_ID)
+    keys = make_local_keys()
     async with live_host(_middleware(app, keys), tmp_path) as (endpoint, client_tls):
         async with HttpxEndpoint(endpoint, trusted_roots=[keys.root_public_key], verify=client_tls) as source:
             async with HPKEAsyncClient(source, PSK, PSK_ID, target_origin="https://api.example.test") as client:
@@ -123,7 +122,7 @@ async def _live_client(
     app: ASGIApp, library: str, path: Path
 ) -> AsyncGenerator[HPKEAsyncClient | HPKEClientSession, None]:
     """Serve one app over TLS and give a client of one library for it."""
-    keys = make_local_keys(KEY_ID)
+    keys = make_local_keys()
     pin = keys.server_public_key
     origin = "https://api.example.test"
     async with live_host(_middleware(app, keys), path) as (endpoint, tls):
@@ -148,7 +147,7 @@ def _status(response: HttpxStreamResponse | AiohttpStreamResponse) -> int:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("library", ["httpx", "aiohttp"])
-async def test_each_checked_block_arrives_before_app_finishes(library: str, tmp_path: Path) -> None:
+async def test_each_checked_event_arrives_before_app_finishes(library: str, tmp_path: Path) -> None:
     release_second = asyncio.Event()
     release_end = asyncio.Event()
     app_finished = asyncio.Event()
@@ -176,15 +175,15 @@ async def test_each_checked_block_arrives_before_app_finishes(library: str, tmp_
             response = await asyncio.wait_for(stack.enter_async_context(stream), 5)
             assert _status(response) == 200
             assert response.headers["content-type"].startswith("text/event-stream")
-            blocks = response.iter_sse()
-            assert await asyncio.wait_for(anext(blocks), 5) == b": keepalive\n\n"
+            events = response.iter_sse()
+            assert await asyncio.wait_for(anext(events), 5) == b": keepalive\n\n"
             assert not app_finished.is_set()
             release_second.set()
-            assert await asyncio.wait_for(anext(blocks), 5) == b"data: two\n\n"
+            assert await asyncio.wait_for(anext(events), 5) == b"data: two\n\n"
             assert not app_finished.is_set()
             release_end.set()
             with pytest.raises(StopAsyncIteration):
-                await asyncio.wait_for(anext(blocks), 5)
+                await asyncio.wait_for(anext(events), 5)
 
 
 @pytest.mark.asyncio

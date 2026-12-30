@@ -1,19 +1,20 @@
 //! The server side of one exchange, in the steps of PROTOCOL.md, "Server steps, replay and time".
 
+use std::fmt;
+
 use crate::{
     CLOCK_SKEW_SECS, Error, HARD_MAX_ID_LEN, HeaderField, Limits, Method, REQUEST_LIFETIME_SECS,
     RequestHead,
     bhttp::{self, END, Field},
-    chunk::{ChunkOpener, ChunkSealer, Splitter},
+    chunk::{ChunkOpener, ChunkSealer, Splitter, fill},
     coding::{compress_body, compress_event},
     content::{Content, MessageReader},
     crypto::{Active, Backend, Secret, random},
-    date,
-    engine::unix_time_seconds,
+    date::{self, unix_time_seconds},
     envelope::{IDS_LEN, RESPONSE_NONCE_LEN, ReplySecret, SUITE, info},
     hpke::{self, ENC_LEN, MIN_PSK_LEN, Sealer},
+    keys::ServerPrivate,
     message::{self, ReplyContent, decode_error},
-    record::fill,
     sse::validate_block,
     varint,
 };
@@ -21,14 +22,30 @@ use crate::{
 /// The content of the date refusal (RFC 9458, section 6.5.2), byte for byte.
 const DATE_PROBLEM: &[u8] = br#"{"type":"https://iana.org/assignments/http-problem-types#date","title":"date field in request outside of acceptable range"}"#;
 
-/// Why the server does not go on, and what it sends.
+/// Why the server does not go on, and what it sends to the client.
 #[derive(Debug)]
-pub(crate) struct Refusal {
-    /// The status of the plain reply, or of the reply inside.
+pub struct Refusal {
+    /// The status of the plain reply, or of the reply inside `reply`.
     pub status: u16,
+    /// For the log of the server. Do not send it.
     pub error: Error,
-    /// The body of an outer reply with status 200. `None`: send a plain `status` with no body.
+    /// The body of an outer reply with status 200 and [`crate::RESPONSE_MEDIA_TYPE`]. `None`: send a plain
+    /// reply with `status` and no body.
     pub reply: Option<Vec<u8>>,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} (status {})", self.error, self.status)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        refusal.error
+    }
 }
 
 impl Refusal {
@@ -66,17 +83,27 @@ impl Refusal {
     }
 }
 
+opaque_debug!(
+    StartReader,
+    RequestStart,
+    Server,
+    Authenticated,
+    RequestReader,
+    ResponseRight,
+    ResponseWriter
+);
+
 /// Reads the start of a request, from body parts of any size.
 #[derive(Default)]
-pub(crate) struct StartReader {
+pub struct StartReader {
     /// hdr and enc.
     held: Vec<u8>,
     header_len: Option<usize>,
     chunk0: Splitter,
 }
 
-/// hdr, enc and chunk 0. No check used a key yet.
-pub(crate) struct RequestStart {
+/// The complete start of a request. No check used a key yet.
+pub struct RequestStart {
     header: Vec<u8>,
     /// Size of the PSK ID, at the end of `header`.
     psk_id_len: usize,
@@ -89,12 +116,20 @@ pub(crate) struct RequestStart {
 impl StartReader {
     /// Use bytes of `input`. Gives the start when it is complete: then give the bytes that are left to
     /// [`RequestReader::feed`]. `None`: it needs more bytes.
-    pub(crate) fn feed(&mut self, input: &mut &[u8]) -> Result<Option<RequestStart>, Refusal> {
+    ///
+    /// # Errors
+    ///
+    /// Returns a plain refusal, status 400, for bytes that are no start.
+    pub fn feed(&mut self, input: &mut &[u8]) -> Result<Option<RequestStart>, Refusal> {
         self.read(input).map_err(|error| Refusal::plain(400, error))
     }
 
-    /// The end of the body, before [`Self::feed`] gave the start.
-    pub(crate) fn finish(mut self) -> Result<RequestStart, Refusal> {
+    /// The end of the outer body, before [`Self::feed`] gave the start.
+    ///
+    /// # Errors
+    ///
+    /// Returns a plain refusal, status 400, for a start that is cut.
+    pub fn finish(mut self) -> Result<RequestStart, Refusal> {
         std::mem::take(&mut self.chunk0)
             .finish()
             .and_then(|chunk0| self.start(chunk0, true))
@@ -144,32 +179,96 @@ impl StartReader {
 
 impl RequestStart {
     /// The PSK ID, for the lookup of the PSK. Nothing proved it yet.
-    pub(crate) fn psk_id(&self) -> &[u8] {
+    #[must_use]
+    pub fn psk_id(&self) -> &[u8] {
         &self.header[self.header.len() - self.psk_id_len..]
     }
 }
 
-pub(crate) struct Server {
-    keys: Vec<(u8, hpke::PrivateKey<Active>)>,
+/// A server with its private keys.
+pub struct Server {
+    /// The first one is the key that the server gives to clients.
+    keys: Vec<ServerPrivate>,
     limits: Limits,
 }
 
 impl Server {
-    pub(crate) fn new(
-        keys: Vec<(u8, hpke::PrivateKey<Active>)>,
+    /// Make a server with one key.
+    ///
+    /// Both keys are PEM text. `public_key` is the server public key file, or the signed key record of
+    /// this key. It gives the key ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfiguration`] for a bad key file, for a public key of another private
+    /// key, or for a bad limit.
+    pub fn new(private_key: &str, public_key: &str, limits: Limits) -> Result<Self, Error> {
+        Self::with_accepted_keys::<&str>(private_key, public_key, &[], limits)
+    }
+
+    /// Make a server that gives one key to clients and also accepts other keys.
+    ///
+    /// Each accepted pair holds a private key and then its public key or key record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Server::new`] for each pair, and [`Error::InvalidConfiguration`] if two
+    /// keys have the same ID.
+    pub fn with_accepted_keys<T: AsRef<str>>(
+        private_key: &str,
+        public_key: &str,
+        accepted: &[(T, T)],
         limits: Limits,
     ) -> Result<Self, Error> {
         let limits = limits.validate()?;
+        let mut keys = vec![ServerPrivate::load(private_key, public_key)?];
+        for (private_key, public_key) in accepted {
+            let key = ServerPrivate::load(private_key.as_ref(), public_key.as_ref())?;
+            if keys.iter().any(|other| other.key_id == key.key_id) {
+                return Err(Error::InvalidConfiguration);
+            }
+            keys.push(key);
+        }
         Ok(Self { keys, limits })
     }
 
-    /// Steps 2 to 4. `psk` is the PSK of [`RequestStart::psk_id`], or `None` if the host has no such ID.
-    pub(crate) fn authenticate(
+    /// The raw key record, which is the body of a key GET.
+    ///
+    /// `None` if the server has only a public key file. Clients then need a pinned key. The server does
+    /// not check the signature, because it has no root, and it does not check the date. Check the live
+    /// record with `python -m hpke_http.keys show`.
+    #[must_use]
+    pub fn key_record(&self) -> Option<&[u8]> {
+        self.keys.first()?.record.as_deref()
+    }
+
+    /// Check the start of a request. `psk` is the PSK of [`RequestStart::psk_id`], or `None` if the host
+    /// has no such ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns a plain refusal, status 422, if the start does not open, and 503 for a fault of the server
+    /// itself. Returns a protected refusal for a request that opens and is not good.
+    pub fn authenticate(
         &self,
         start: RequestStart,
         psk: Option<&[u8]>,
     ) -> Result<Authenticated, Refusal> {
         self.authenticate_with(start, psk, || Ok((unix_time_seconds()?, random()?)))
+    }
+
+    /// [`Self::authenticate`] at a Unix time that you give.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::authenticate`].
+    pub fn authenticate_at(
+        &self,
+        start: RequestStart,
+        psk: Option<&[u8]>,
+        now_unix_s: u64,
+    ) -> Result<Authenticated, Refusal> {
+        self.authenticate_with(start, psk, || Ok((now_unix_s, random()?)))
     }
 
     /// `source` gives the Unix time and the response nonce. Only tests choose them.
@@ -181,11 +280,11 @@ impl Server {
     ) -> Result<Authenticated, Refusal> {
         let failed = |error| Refusal::plain(503, error);
         let closed = |error| Refusal::plain(422, error);
-        let key = self.keys.iter().find(|(id, _)| *id == start.header[0]);
+        let key = self.keys.iter().find(|key| key.key_id == start.header[0]);
         if start.header[1..IDS_LEN] != *SUITE {
             return Err(closed(Error::UnsupportedSuite));
         }
-        let (_, key) = key.ok_or(closed(Error::UnknownRecipientKey))?;
+        let key = &key.ok_or(closed(Error::UnknownRecipientKey))?.key;
         let psk = psk.ok_or(closed(Error::AuthenticationFailed))?;
         let psk_id = start.psk_id();
         if psk.len() < MIN_PSK_LEN || psk == psk_id {
@@ -282,7 +381,7 @@ fn date_refusal(right: ResponseRight, now: u64) -> Refusal {
 }
 
 /// A request with a good start. It gives no clear byte before the replay store accepts it.
-pub(crate) struct Authenticated {
+pub struct Authenticated {
     /// Reserve this ID in the one replay store of all workers, until [`Self::retain_until`].
     pub replay_id: [u8; 32],
     /// Unix second. Add the largest clock difference between the workers and the store.
@@ -293,17 +392,36 @@ pub(crate) struct Authenticated {
     reader: RequestReader,
 }
 
-/// A request that the app can get.
-pub(crate) struct Admitted {
+/// A request that the replay store accepted. Compare the authority with your policy now.
+#[derive(Debug)]
+pub struct Admitted {
+    /// The head, with the `date` of the client in front of the fields of the app.
     pub head: RequestHead,
+    /// Reads the body.
     pub reader: RequestReader,
+    /// Protects the reply. It does not need the body, so a refusal can come before the end of an upload.
     pub right: ResponseRight,
 }
 
 impl Authenticated {
-    /// Step 5. `accepted`: the replay store had no entry for this ID, and holds it now.
-    pub(crate) fn admit(self, accepted: bool) -> Result<Admitted, Refusal> {
+    /// Give the answer of the replay store. `accepted`: the store had no entry for [`Self::replay_id`], and
+    /// holds it now.
+    ///
+    /// # Errors
+    ///
+    /// Returns a protected refusal, status 409, for a request that is not accepted or whose time ended,
+    /// and 503 if the clock fails.
+    pub fn admit(self, accepted: bool) -> Result<Admitted, Refusal> {
         self.admit_with(accepted, unix_time_seconds)
+    }
+
+    /// [`Self::admit`] at a Unix time that you give.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::admit`].
+    pub fn admit_at(self, accepted: bool, now_unix_s: u64) -> Result<Admitted, Refusal> {
+        self.admit_with(accepted, || Ok(now_unix_s))
     }
 
     pub(crate) fn admit_with(
@@ -331,7 +449,7 @@ impl Authenticated {
 }
 
 /// Reads the body of a request, from body parts of any size. After an error it reads no more.
-pub(crate) struct RequestReader {
+pub struct RequestReader {
     body: MessageReader,
     max_body_len: usize,
 }
@@ -339,19 +457,32 @@ pub(crate) struct RequestReader {
 impl RequestReader {
     /// Use bytes of `input`. Gives the next clear part, or `None` when it needs more bytes. Call it until
     /// `None`, also if `input` is empty.
-    pub(crate) fn feed(&mut self, input: &mut &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AuthenticationFailed`], [`Error::MalformedEnvelope`] or [`Error::LimitExceeded`] for
+    /// a body that is not good. Then send status 400 with the [`ResponseRight`].
+    pub fn feed(&mut self, input: &mut &[u8]) -> Result<Option<Vec<u8>>, Error> {
         self.body.feed(input)
     }
 
-    /// The end of the body. Gives the next clear part, or `None` when the whole request is good. Call it
-    /// until `None`. Only then give the request to the app.
-    pub(crate) fn finish(&mut self) -> Result<Option<Vec<u8>>, Error> {
+    /// The end of the outer body. Gives the next clear part, or `None` when the whole request is good. Call
+    /// it until `None`. Only then give the request to the app.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::feed`], also for a body without its end.
+    pub fn finish(&mut self) -> Result<Option<Vec<u8>>, Error> {
         self.body.finish()
     }
 
     /// Read the rest of the body, at most [`Limits::max_body_len`] clear bytes. `input` has all bytes that
     /// are left.
-    pub(crate) fn read_to_end(mut self, mut input: &[u8]) -> Result<Vec<u8>, Error> {
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::finish`].
+    pub fn read_to_end(mut self, mut input: &[u8]) -> Result<Vec<u8>, Error> {
         let mut clear = Vec::new();
         loop {
             let part = self.feed(&mut input)?;
@@ -367,13 +498,20 @@ impl RequestReader {
 }
 
 /// The right to protect one reply to one request.
-pub(crate) struct ResponseRight(Box<Right>);
+pub struct ResponseRight(Box<Right>);
 
 struct Right {
     nonce: Secret<RESPONSE_NONCE_LEN>,
     sealer: ChunkSealer,
     method: Method,
     limits: Limits,
+}
+
+/// For a host that does not send another reply.
+impl From<(Self, ResponseRight)> for Error {
+    fn from((error, _): (Self, ResponseRight)) -> Self {
+        error
+    }
 }
 
 impl ResponseRight {
@@ -392,9 +530,13 @@ impl ResponseRight {
         })))
     }
 
-    /// Protect one whole reply. A reply that is not valid gives the right back, so that the host can send
-    /// another one. To refuse a request, give a status and nothing more.
-    pub(crate) fn protect(
+    /// Protect one whole reply. To refuse a request, give a status and nothing more.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfiguration`] or [`Error::LimitExceeded`] for a reply that is not valid, with
+    /// the right, so that the host can send another one.
+    pub fn protect(
         mut self,
         status: u16,
         headers: &[HeaderField],
@@ -405,9 +547,13 @@ impl ResponseRight {
             .map_err(|error| (error, self))
     }
 
-    /// Start an SSE reply: status 200, `content-type: text/event-stream` and no content-length. Gives the
-    /// first bytes of the body too.
-    pub(crate) fn begin(
+    /// Start an SSE reply: status 200, `content-type: text/event-stream` and no `content-length`. Gives the
+    /// first bytes of the outer body too.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::protect`].
+    pub fn begin(
         mut self,
         status: u16,
         headers: &[HeaderField],
@@ -478,7 +624,7 @@ impl Right {
 }
 
 /// Writes the events of an SSE reply. After an error it writes no more.
-pub(crate) struct ResponseWriter {
+pub struct ResponseWriter {
     /// `None` after an error.
     sealer: Option<ChunkSealer>,
     max_event_len: usize,
@@ -488,7 +634,12 @@ pub(crate) struct ResponseWriter {
 
 impl ResponseWriter {
     /// Protect one event of [`crate::SseSplitter`]. Send the bytes at once.
-    pub(crate) fn seal_event(&mut self, event: &[u8]) -> Result<Vec<u8>, Error> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::MalformedEnvelope`] for bytes that are not one event, [`Error::LimitExceeded`] for a
+    /// long event, and [`Error::InvalidConfiguration`] for a closed writer.
+    pub fn seal_event(&mut self, event: &[u8]) -> Result<Vec<u8>, Error> {
         let mut sealer = self.sealer.take().ok_or(Error::InvalidConfiguration)?;
         validate_block(event, self.max_event_len)?;
         let out = seal_frame(&mut sealer, event, false)?;
@@ -498,7 +649,11 @@ impl ResponseWriter {
     }
 
     /// Gives the last bytes. Without them the client reports a cut stream.
-    pub(crate) fn finish(self) -> Result<Vec<u8>, Error> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfiguration`] for a closed writer.
+    pub fn finish(self) -> Result<Vec<u8>, Error> {
         let mut sealer = self.sealer.ok_or(Error::InvalidConfiguration)?;
         if self.any {
             let mut out = Vec::new();

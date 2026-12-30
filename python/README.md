@@ -16,7 +16,7 @@ secret pre-shared key (PSK).
 - Protect a FastAPI or Starlette app with `HPKEMiddleware`. Your app gets a request
   only after the whole request passes its checks.
 - Read complete replies after all checks pass, or live server-sent events (SSE)
-  one checked block at a time.
+  one checked event at a time.
 - Trust only server keys that your root key signed, and refuse a copy of an earlier
   request.
 - Make and sign the keys with the included command, `python -m hpke_http.keys`.
@@ -29,19 +29,19 @@ For an existing app, go to [HTTPX](#send-requests-with-httpx),
 
 ## Install the published package
 
-Install version 5 with the HTTPX and aiohttp clients and the FastAPI middleware used
+Install version 6 with the HTTPX and aiohttp clients and the FastAPI middleware used
 below:
 
 ```sh
-python -m pip install 'hpke-http[httpx,aiohttp,fastapi]~=5.1'
+python -m pip install 'hpke-http[httpx,aiohttp,fastapi]~=6.0'
 ```
 
 Keep only the extras you need. The `fastapi` extra installs Starlette and multipart
 support, but not FastAPI or an ASGI server.
 
-To move from version 4, read
-[how to move](https://github.com/dualeai/hpke-http/blob/main/README.md#move-from-version-4):
-version 5 cannot talk to version 4.
+To move from an older version, read
+[how to move](https://github.com/dualeai/hpke-http/blob/main/README.md#move-from-an-older-version):
+version 6 cannot talk to it.
 
 ### Runtime support
 
@@ -158,8 +158,8 @@ from hpke_http.middleware.fastapi import HPKEMiddleware
 
 protected_app = HPKEMiddleware(
     app,
-    server_private_key,  # text of api-2026.private.pem
-    key_record,  # text of api-2026.record.pem
+    server_private_key,  # text of server-7.private.pem
+    key_record,  # text of server-7.record.pem
     resolve_psk,
     admit_replay,
     transport_path="/protected",
@@ -188,8 +188,12 @@ You supply two functions. Both can be async:
 - `admit_replay(replay_id, deadline, scope)`: reserve the ID in one atomic step, in a
   store that all workers and all endpoints with the same server keys and PSKs
   share. Return `True` only for its first use. Keep the ID until `deadline`, a Unix
-  time in seconds, even across restarts. If the store fails or gives no clear
-  answer, raise an error.
+  time in seconds, plus the largest clock difference between your workers and the
+  store, even across restarts. If the store fails or gives no clear answer, raise an
+  error.
+
+If a callback raises another error than `LookupError`, the client gets a 503: see
+[refusals](https://github.com/dualeai/hpke-http/blob/main/README.md#refusals-of-the-server).
 
 ### Routing and server setup
 
@@ -208,8 +212,8 @@ Options of `HPKEMiddleware`:
 Rules for your app:
 
 - Compression: use no HTTP compression in the app or around the middleware. The
-  middleware answers 500 to an app reply with a `Content-Encoding` other than
-  identity, and the clients refuse an outer reply with one.
+  middleware answers 500 to an app reply with a `Content-Encoding`, and the clients
+  refuse an outer reply with one.
 - Shutdown: if your server or your app does not use lifespan events, call
   `protected_app.close()`.
 - Cancel: if the ASGI server cancels the outer request, the middleware cancels the
@@ -220,10 +224,10 @@ Rules for your app:
 
 ### Serve SSE
 
-Return status 200 and `Content-Type: text/event-stream`. End each block with a blank
-line; the middleware drops an incomplete last block. If your app cancels a `send`, for
+Return status 200 and `Content-Type: text/event-stream`. End each event with a blank
+line; the middleware drops an incomplete last event. If your app cancels a `send`, for
 example with a timeout, before the middleware starts to seal it, the reply goes on
-without that message. A cancel at a later point ends the reply with no end record, so
+without that message. A cancel at a later point ends the reply with no last chunk, so
 the client gets an error and the next `send` raises `OSError`. The one exception is a
 cancel after the server took the last part: the client then has the whole reply. Add
 the route to `app`, not to `protected_app`:
@@ -233,11 +237,11 @@ from starlette.responses import StreamingResponse
 
 
 async def events(request):
-    async def blocks():
+    async def parts():
         yield b": ready\n\n"
         yield b"data: hello\n\n"
 
-    return StreamingResponse(blocks(), media_type="text/event-stream")
+    return StreamingResponse(parts(), media_type="text/event-stream")
 ```
 
 ### Browser CORS
@@ -253,7 +257,7 @@ browser_app = CORSMiddleware(
     protected_app,
     allow_origins=["https://app.example.test"],
     allow_methods=["GET", "POST"],
-    allow_headers=["cache-control", "content-type"],
+    allow_headers=["cache-control", "content-type", "incremental"],
     expose_headers=["content-encoding"],
 )
 ```
@@ -290,14 +294,14 @@ is not SSE) and return a checked `httpx.Response`. Use HTTPX `content`, `data`,
 `json`, or `files`. Give a binary `content` as `bytes` or as an async body source.
 
 For an SSE reply, call `client.stream()` while the client is open. Supply
-`handle_sse_block` to decode and process each block:
+`handle_event` to decode and process each event:
 
 ```python
 async with client.stream("GET", "https://api.example.test/events", timeout=30.0) as response:
     if response.mode != "sse":
         raise RuntimeError(f"expected SSE; received status {response.status_code}")
-    async for block in response.iter_sse():
-        handle_sse_block(block)
+    async for event in response.iter_sse():
+        handle_event(event)
 ```
 
 The live reply has its own type, not `httpx.Response`: see its
@@ -330,8 +334,8 @@ timeout = aiohttp.ClientTimeout(total=None, sock_read=30)
 async with session.stream("GET", "https://api.example.test/events", timeout=timeout) as response:
     if response.mode != "sse":
         raise RuntimeError(f"expected SSE; received status {response.status}")
-    async for block in response.iter_sse():
-        handle_sse_block(block)
+    async for event in response.iter_sse():
+        handle_event(event)
 ```
 
 ## Read an SSE reply
@@ -340,11 +344,12 @@ Both live replies have `headers`, `mode`, `read()`, and `iter_sse()`.
 HTTPX uses `status_code`; aiohttp uses `status`.
 
 - Check `mode`, then read the body once: `iter_sse()` for SSE, or
-  `await response.read()` for a finite reply.
-- Each block passes its checks before you receive it, and its lines end with a line
+  `await response.read()` for a finite reply. A finite reply is whole and checked
+  when `stream()` gives it.
+- Each event passes its checks before you receive it, and its lines end with a line
   feed (LF). Parse it under the
   [SSE rules](https://html.spec.whatwg.org/multipage/server-sent-events.html#interpreting-an-event-stream).
-- A later read can fail after earlier blocks reached your app. Only a read to the
+- A later read can fail after earlier events reached your app. Only a read to the
   end proves that the reply is complete.
 - If you leave the context early, the stream stops. To continue, send a new request:
   the clients do not reconnect.
@@ -352,7 +357,7 @@ HTTPX uses `status_code`; aiohttp uses `status`.
 
 ## Pinned keys
 
-Use a pin when you already have the server public key file (`api-2026.public.pem`):
+Use a pin when you already have the server public key file (`server-7.public.pem`):
 
 ```python
 from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
@@ -367,7 +372,8 @@ The aiohttp `HPKEEndpoint` takes `pinned_key` in the same way. A pin needs no GE
 no root. It has no end date and no automatic refresh: update it when the key changes.
 Give `HPKEEndpoint` either `trusted_roots` or `pinned_key`, not both.
 
-To make a server key pair from code, call `generate_key_pair(key_id)`. For the root,
+To make a server key pair from code, call `generate_key_pair(key_id)` with a key ID
+from 0 to 255. For the root,
 use `generate_root_key_pair()` and `sign_key_record()` from `hpke_http.keys`.
 
 ## Client behavior
@@ -454,7 +460,7 @@ limits = Limits(max_request_bytes=64 * 1024 * 1024, max_body_len=4 * 1024 * 1024
 ```
 
 `max_request_bytes` is for each request body. `max_body_len` is for finite replies,
-for each SSE block, and for a request body that the library holds whole:
+for each SSE event, and for a request body that the library holds whole:
 `Client.protect()` and `read_to_end()`. The limits count clear bytes, before
 compression.
 
@@ -465,81 +471,103 @@ more memory. The limits of your app for forms, files, and replies still apply.
 ## Low-level requests
 
 The clients and the middleware call the low-level API for you. Use it only for your
-own HTTP transport. The [protocol](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md)
-defines the records START, DATA, and END. Call `close()` on each low-level object
-when you finish. Threads can share a `Client` or a `Server`. Use each other object
-from one thread at a time.
+own HTTP transport. Call `close()` on each low-level object when you finish. Threads
+can share a `Client` or a `Server`. Use each other object from one thread at a time.
 
-### Send a streamed request
+### Send a request
 
 Send the POST with the content type `hpke_http.REQUEST_MEDIA_TYPE`. With a key GET,
 pass its body to `ServerKey.from_record(body, trusted_roots)` in place of
-`ServerKey.pinned()`, and make a new `Client` when the lease ends. In the example,
-`send_part` sends bytes of the POST body, `end_outer_body` ends that body, and
-`source` gives the body chunks:
+`ServerKey.pinned()`, and make a new `Client` when the lease ends.
+
+For a whole body, `client.protect(head, body)` returns the bytes of the POST body and a
+`ResponseReader` for the one reply. For an upload in parts, use `begin()`. In the
+example, `send_part` sends bytes of the POST body, `end_outer_body` ends that body, and
+`source` gives the body parts:
 
 ```python
 from hpke_http import Client, Method, RequestHead, ServerKey
 
 with Client(ServerKey.pinned(server_public_key), psk, psk_id) as client:
     head = RequestHead(method=Method.POST, authority="api.example.test", path="/upload")
-    writer, start = client.begin_stream(head)
-    response_right = None
+    writer, reader, first = client.begin(head)
     try:
-        await send_part(start)
-        async for chunk in source:
-            while chunk:
-                used, record = writer.push(chunk)
-                chunk = chunk[used:]
-                if record is not None:
-                    await send_part(record)
-        end, response_right = writer.finish()
-        await send_part(end)
+        await send_part(first)
+        async for part in source:
+            await send_part(writer.push(part))
+        await send_part(writer.finish())
         await end_outer_body()
-    except BaseException:
-        if response_right is not None:
-            response_right.close()
-        raise
     finally:
         writer.close()
 ```
 
-`writer.finish()` also returns a **response right**: an object that can open the one
-reply to this request. Pass the complete reply body to
-`response_right.open_response()`, or use `into_opener()` for SSE. Then close the
-response right.
+Read the reply also while you send: the server can refuse an upload before its end.
+Pass each part of an outer 200 reply to `reader.feed()`, and call `reader.finish()` after
+the end of the body. Both give parts, so loop to their end:
+
+- For SSE, the first part is a `ResponseHead`, and each later part is `bytes` of the
+  event stream. `SseSplitter` cuts them into events.
+- For each other reply, `finish()` gives one `Response`.
+
+Only a loop over `finish()` that ends with no error proves that the reply is complete.
 
 ### Receive a request
 
-The server has one path for each request, small or large:
+Return `Server.key_record` for GET, as `application/octet-stream`, with
+`Cache-Control: no-store`. The server has one path for each POST, small or large. This
+example reads a small one: `body` is the complete body of the outer request, within your
+size limit. You supply the functions that it calls:
 
-1. Return `Server.key_record` for GET, as `application/octet-stream`, with
-   `Cache-Control: no-store`.
-2. For POST, call `Server.stream_start_length(data)` until it returns a length, then
-   collect at least that many bytes. Pass exactly that many to `preparse_stream()`,
-   then call `authenticate()` with the PSK. Reserve the replay ID, then call `admit()`.
-3. For a small body, collect the rest of the HTTP body and pass it to
-   `OpenedStreamRequest.read_to_end()`. It checks END and refuses a clear body over
-   `max_body_len`.
-4. For a large body, feed the rest to `OpenedStreamRequest.feed()` and store each
-   checked DATA record. After END and the end of the HTTP body, call `finish_eof()`.
-   Your code limits the memory that it uses.
-5. Check the app's host, port, and path before calling it with the stored body
-   and `OpenedStreamRequest.head`.
-6. Encrypt one reply with `protect_response()` of the returned `StreamResponseRight`,
-   or with `into_sealer()` for SSE. Send it with status 200, the content type
-   `hpke_http.RESPONSE_MEDIA_TYPE`, and `Cache-Control: no-store, no-transform`.
+```python
+from hpke_http import ProtocolError, RefusalError, Server, StartReader
 
-For SSE, give `into_sealer()` status 200 and a `text/event-stream` `Content-Type`,
-with no `Content-Length` or `Content-Encoding`. Send the bytes that it returns. Cut
-the app output into blocks with `SseSplitter(max_body_len)`, and send
-`seal_sse_block()` of each block. Then send the bytes of `finish()`, and end the
-outer HTTP body.
+server = Server(server_private_key, key_record)  # one for the service
+
+
+async def handle_post(body):
+    start_reader = StartReader()
+    try:
+        used, start = start_reader.feed(body)
+        if start is None:
+            start = start_reader.finish()  # a short request ends only here
+        authenticated = server.authenticate(start, await find_psk(start.psk_id))
+        accepted = await reserve(authenticated.replay_id, authenticated.retain_until)
+        head, reader, right = authenticated.admit(accepted=accepted)
+    except RefusalError as refusal:
+        return await send_refusal(refusal.status, refusal.reply)
+    if not target_is_allowed(head):
+        return await send_reply(right.protect(421))
+    try:
+        content = reader.read_to_end(body[used:])
+    except ProtocolError:
+        return await send_reply(right.protect(400))
+    status, headers, reply = await run_app(head, content)
+    await send_reply(right.protect(status, headers, reply))
+```
+
+- **PSK:** give `authenticate()` `None` for an ID that you do not know, so that the
+  client cannot learn which check failed.
+- **Replay ID:** keep it until `retain_until` plus the largest clock difference between
+  your workers and the store. If the store fails, send `authenticated.refuse(503)`.
+- **Refusal:** if `reply` is `None`, send a plain reply with `status` and no body. If
+  not, send `reply` as a protected reply.
+- **Protected reply:** send status 200, the content type `hpke_http.RESPONSE_MEDIA_TYPE`,
+  and `Cache-Control: no-store, no-transform`.
+- **Large body:** pass each part of the HTTP body to `StartReader.feed()` until it gives
+  the start. Pass the other bytes to `reader.feed()`. After the end of the HTTP body,
+  loop over `reader.finish()`. Store the clear bytes, and call the app only after that
+  loop ends. Your code limits the memory that it uses.
+- **SSE:** `right.begin(200, headers)` returns a writer and the first bytes to send. Cut
+  the app output into events with `SseSplitter(max_body_len)`, and send
+  `writer.seal_event()` of each event. Then send `writer.finish()`, and end the outer
+  HTTP body.
 
 ## Troubleshooting
 
 A 4xx or 5xx reply of your app is a normal reply: call `raise_for_status()` to raise
-on it. That exception can hold the clear app URL: keep it out of logs.
+on it. That exception can hold the clear app URL: keep it out of logs. The middleware
+can also send such a reply: see
+[refusals](https://github.com/dualeai/hpke-http/blob/main/README.md#refusals-of-the-server).
 
 A failed call raises one of these:
 
@@ -548,6 +576,7 @@ A failed call raises one of these:
 | `TransportError` | The key GET, the POST, or the app URL is wrong. See its `code`. `status_code` is set for `discovery_status` and `outer_status`. |
 | `ProtocolError` | A check of the engine failed. See its `code`. |
 | `StateError` (`state_consumed`) | A kind of `ProtocolError`: the object is closed or used, another call uses it, or the body reader does not fit the reply |
+| `RefusalError` | A kind of `ProtocolError`, for low-level servers: `status` and `reply` are what you send |
 | `TypeError`, `ValueError` | An argument is not valid |
 | `TimeoutError` | The key GET or your own deadline. See [timeouts](#timeouts). |
 | `CancelledError` | Your own cancel |

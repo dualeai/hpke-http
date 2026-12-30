@@ -22,13 +22,13 @@ from hpke_http import (
     Method,
     ProtocolError,
     RequestHead,
-    Response,
     Server,
     ServerKey,
     TransportError,
     public_key_from_private,
 )
 from hpke_http.middleware._discovery import (
+    MAX_KEY_RECORD,
     https_origin,
     start_request,
     validate_endpoint,
@@ -39,14 +39,14 @@ from hpke_http.middleware.fastapi import HPKEMiddleware
 from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import RESPONSE_MEDIA_TYPE
+from tests.exchange import OpenedRequest, open_request, read_start
 from tests.local_keys import UNUSED_ROOT, record_body
-from tests.stream_request import BufferedStreamRequest, open_stream_request
 
-KEY_ID = b"primary-2026-09"
+KEY_ID = 7
 PSK = b"a 32-byte minimum test credential!"
 PSK_ID = b"tenant-42"
 ENDPOINT = "https://api.example.test/protected"
-FIXTURE = Path(__file__).resolve().parents[2] / "rust/hpke-http/tests/vectors/key-discovery-v3.json"
+FIXTURE = Path(__file__).resolve().parents[2] / "rust/hpke-http/tests/vectors/key-discovery-v4.json"
 FIXTURE_ROOT = json.loads(FIXTURE.read_text())["root_public_key_pem"]
 
 
@@ -54,14 +54,14 @@ def _key_reply(record: bytes | None) -> httpx.Response:
     return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=record)
 
 
-def _ok_reply(opened: BufferedStreamRequest) -> httpx.Response:
-    reply = opened.protect_response(Response(status=200, body=b"ok"))
+def _ok_reply(opened: OpenedRequest) -> httpx.Response:
+    reply = opened.right.protect(200, (), b"ok")
     return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=reply)
 
 
 def test_public_key_from_private_gives_the_frozen_public_file() -> None:
     source = json.loads(FIXTURE.read_text())
-    key_id = bytes.fromhex(source["key_id"])
+    key_id = source["key_id"]
     public_key = public_key_from_private(source["server_private_key_pem"], key_id)
     assert public_key == source["server_public_key_pem"]
     # One refusal proves the error mapping. The Rust key tests own the file and ID rules.
@@ -74,7 +74,7 @@ def test_shared_key_record_fixture_gives_the_server_key() -> None:
     source = json.loads(FIXTURE.read_text())
     for name, use_for_s in (("record", source["use_for_s"]), ("long_record", source["long_use_for_s"])):
         key = ServerKey.from_record(bytes.fromhex(source[name]), [FIXTURE_ROOT])
-        assert key.key_id == bytes.fromhex(source["key_id"])
+        assert key.key_id == source["key_id"]
         assert key.use_for_s == use_for_s
         assert key.expires_at == source["expires_at"]
     with Server(source["server_private_key_pem"], source["key_record_pem"]) as server:
@@ -124,9 +124,9 @@ async def test_httpx_shared_source_applies_logical_defaults_and_timeout() -> Non
         if request.method == "GET":
             return _key_reply(record_body(keys))
         assert request.extensions["timeout"] == httpx.Timeout(2).as_dict()
-        opened = open_stream_request(server, await request.aread(), PSK)
-        assert opened.request.path == "/items?q=1"
-        assert any(field.name == "x-logical" and field.value == "yes" for field in opened.request.headers)
+        opened = open_request(server, await request.aread(), PSK)
+        assert opened.head.path == "/items?q=1"
+        assert any(field.name == "x-logical" and field.value == "yes" for field in opened.head.headers)
         return _ok_reply(opened)
 
     try:
@@ -155,8 +155,8 @@ async def test_httpx_shares_one_key_across_clients_then_posts_to_same_url() -> N
             assert "authorization" not in request.headers
             assert "cookie" not in request.headers
             return _key_reply(server.key_record)
-        opened = open_stream_request(server, await request.aread(), PSK)
-        assert opened.request.path == "/items"
+        opened = open_request(server, await request.aread(), PSK)
+        assert opened.head.path == "/items"
         return _ok_reply(opened)
 
     async with HPKEEndpoint(
@@ -185,7 +185,7 @@ async def test_httpx_refreshes_a_lease_spent_before_post(monkeypatch: pytest.Mon
         methods.append(request.method)
         if request.method == "GET":
             return _key_reply(record_body(keys))
-        opened = open_stream_request(server, await request.aread(), PSK)
+        opened = open_request(server, await request.aread(), PSK)
         return _ok_reply(opened)
 
     try:
@@ -225,9 +225,7 @@ async def test_key_that_ends_before_sealing_gets_one_new_key() -> None:
     # The engine counts whole wall-clock seconds: keys read in second S end at S + 2.
     # The 0.05 s margin covers the drift between the monotonic clock of asyncio.sleep and the wall clock.
     await asyncio.sleep(int(time.time()) + 2.05 - time.time())
-    sealer, _, lease = await start_request(*ended[0], discover, head)
-    sealer.close()
-    assert lease is not None
+    _, _, _, lease = await start_request(*ended[0], discover, head)
     assert lease.valid()
 
     async def discover_ended() -> tuple[Client, KeyLease]:
@@ -313,8 +311,8 @@ async def test_httpx_expired_lease_stops_before_post_start(monkeypatch: pytest.M
 
 @pytest.mark.asyncio
 async def test_httpx_bridge_and_library_keep_distinct_keys_and_protected_bearer() -> None:
-    bridge = make_local_keys(b"bridge-key")
-    library = make_local_keys(b"library-key")
+    bridge = make_local_keys(1)
+    library = make_local_keys(2)
     token = b"a complete API token with more than 32 bytes"
     psk_id = hashlib.sha512(token).digest()
     bridge_server = Server(bridge.server_private_key, bridge.key_record)
@@ -331,16 +329,10 @@ async def test_httpx_bridge_and_library_keep_distinct_keys_and_protected_bearer(
             assert "authorization" not in request.headers
             return _key_reply(server.key_record)
         raw = await request.aread()
-        start_length = server.stream_start_length(raw)
-        assert start_length is not None
-        public = server.preparse_stream(raw[:start_length])
-        assert public.psk_id == psk_id
-        public.close()
-        opened = open_stream_request(server, raw, token)
+        assert read_start(raw)[0].psk_id == psk_id
+        opened = open_request(server, raw, token)
         if path == "/libraries/v1/hpke":
-            assert any(
-                h.name.lower() == "authorization" and h.value == "Bearer library" for h in opened.request.headers
-            )
+            assert any(h.name.lower() == "authorization" and h.value == "Bearer library" for h in opened.head.headers)
         return _ok_reply(opened)
 
     try:
@@ -412,7 +404,7 @@ async def test_httpx_bad_key_get_never_sends_post(fault: str) -> None:
         if fault == "coding":
             headers["content-encoding"] = "gzip"
         if fault == "size":
-            record = b"x" * 6672
+            record = b"x" * (MAX_KEY_RECORD + 1)
         elif fault == "cut":
             record = record[:-1]
         elif fault == "longer":
@@ -421,7 +413,7 @@ async def test_httpx_bad_key_get_never_sends_post(fault: str) -> None:
             record = valid_record[:-1] + bytes([valid_record[-1] ^ 1])
         elif fault == "version":
             # The largest size. The code comes from the engine, so the adapter passed the body on.
-            record = (b"HHKD\x02" + valid_record[5:]).ljust(6671, b"x")
+            record = (b"HHKD\x03" + valid_record[5:]).ljust(MAX_KEY_RECORD, b"x")
         if fault == "coding":
             return httpx.Response(status, headers=headers, stream=httpx.ByteStream(record))
         return httpx.Response(status, headers=headers, content=record)

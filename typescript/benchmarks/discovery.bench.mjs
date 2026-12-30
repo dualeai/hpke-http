@@ -3,10 +3,11 @@
 import assert from "node:assert/strict";
 import { afterAll, beforeAll, bench, describe } from "vitest";
 
-import { HpkeEndpoint, Server, createHpkeFetch, initialize, RESPONSE_MEDIA_TYPE } from "../dist/node.js";
+import { HpkeEndpoint, Server, StartReader, createHpkeFetch, initialize, RESPONSE_MEDIA_TYPE } from "../dist/node.js";
 import { signedKey } from "../test/keys.mjs";
-import { openWhole } from "../test/whole-request.mjs";
+import { serverSteps } from "../test/whole-request.mjs";
 
+const { openRequest } = serverSteps(StartReader);
 const encoder = new TextEncoder();
 const psk = encoder.encode("a 32-byte minimum benchmark credential");
 const pskId = encoder.encode("benchmark-tenant");
@@ -25,8 +26,8 @@ beforeAll(async () => {
     if (request.method === "GET") {
       return new Response(signedKey.record, { headers: { "content-type": "application/octet-stream" } });
     }
-    const opened = openWhole(server, new Uint8Array(await request.arrayBuffer()), psk);
-    return new Response(opened.protectResponse({ status: 200, body: encoder.encode("ok") }), {
+    const { right } = openRequest(server, new Uint8Array(await request.arrayBuffer()), psk);
+    return new Response(right.protect(200, [], encoder.encode("ok")), {
       headers: { "content-type": RESPONSE_MEDIA_TYPE },
     });
   };

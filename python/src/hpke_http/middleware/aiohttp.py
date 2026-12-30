@@ -32,7 +32,7 @@ from hpke_http.middleware._client import (
     OuterReply,
     reject_options,
 )
-from hpke_http.middleware._records import CheckedStream, StreamContext
+from hpke_http.middleware._exchange import CheckedStream, StreamContext
 from hpke_http.protocol import (
     Limits,
     StateError,
@@ -226,13 +226,13 @@ class HPKEEndpoint(EndpointCore):
         method: str,
         url: URL,
         headers: dict[str, str],
-        records: AsyncIterator[bytes] | None,
+        body: AsyncIterator[bytes] | None,
         timeout: aiohttp.ClientTimeout,  # noqa: ASYNC109
     ) -> OuterReply:
         response = await self._http.request(
             method,
             url,
-            data=records,
+            data=body,
             headers=headers,
             allow_redirects=False,
             auth=None,
@@ -280,7 +280,7 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
     The ``HPKEEndpoint`` gives the server key and owns the outer session: set
     its connector and session options on it. Request URLs must have the origin
     of the endpoint, or ``target_origin`` if you set it. This is a supported
-    subset, not a drop-in ``ClientSession``. Every body uses protected records.
+    subset, not a drop-in ``ClientSession``. Every body is protected.
 
     Raises:
         TypeError: If ``endpoint`` is not an ``HPKEEndpoint`` of this module, or
@@ -333,7 +333,7 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
         json: object = None,
         timeout: aiohttp.ClientTimeout | None = None,
     ) -> StreamContext[HPKEStreamResponse]:
-        """Open a reply with ``async with`` after its START record passes.
+        """Open a reply with ``async with`` after its head passes, or the whole of a finite reply.
 
         Without ``timeout=`` there is no total or read timeout. Read the body
         once: use ``iter_sse()`` if ``mode`` is ``"sse"``, or ``read()`` if it
@@ -469,9 +469,9 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
                     sock_read=None,
                 )
 
-            async def send(records: AsyncIterator[bytes]) -> OuterReply:
+            async def send(body: AsyncIterator[bytes]) -> OuterReply:
                 try:
-                    return await self._send("POST", self._endpoint, POST_FIELDS, records, chosen_timeout)
+                    return await self._send("POST", self._endpoint, POST_FIELDS, body, chosen_timeout)
                 except asyncio.CancelledError:
                     # aiohttp cancels a call that waits for a free connection when its session closes.
                     task = asyncio.current_task()
@@ -488,7 +488,7 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
                 await payload.close()
         return HPKEStreamResponse(
             driver,
-            driver.status,
+            driver.reply.status,
             ((field.name, field.value) for field in checked),
             target,
             method.upper(),

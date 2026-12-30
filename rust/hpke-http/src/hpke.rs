@@ -21,7 +21,7 @@ pub(crate) const ENC_LEN: usize = PQ_LEN + POINT_LEN;
 pub(crate) const PUBLIC_KEY_LEN: usize = ENC_LEN;
 pub(crate) const SEED_LEN: usize = 32;
 pub(crate) const MIN_PSK_LEN: usize = 32;
-/// Records for one key, START and END included.
+/// Records for one key.
 pub(crate) const MAX_RECORDS: u64 = 1 << 32;
 /// Bytes that one key protects (64 GiB). AES-GCM needs such a limit.
 pub(crate) const MAX_BYTES: u64 = 1 << 36;
@@ -256,11 +256,6 @@ impl<B: Backend> Sealer<B> {
         Records::new(key, base_nonce).map(Self)
     }
 
-    /// Number of the next record.
-    pub(crate) fn next(&self) -> u64 {
-        self.0.next
-    }
-
     pub(crate) fn seal(&mut self, aad: &[u8], buffer: &mut [u8]) -> Result<[u8; TAG_LEN], Error> {
         self.0
             .step(buffer.len(), |key, nonce| B::seal(key, nonce, aad, buffer))
@@ -273,11 +268,6 @@ pub(crate) struct Opener<B: Backend>(Records<B>);
 impl<B: Backend> Opener<B> {
     pub(crate) fn new(key: &[u8; 32], base_nonce: Secret<12>) -> Result<Self, Error> {
         Records::new(key, base_nonce).map(Self)
-    }
-
-    /// Number of the next record.
-    pub(crate) fn next(&self) -> u64 {
-        self.0.next
     }
 
     /// Decrypt in place. After an error the buffer holds only zeros.

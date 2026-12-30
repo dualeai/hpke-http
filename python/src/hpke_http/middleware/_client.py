@@ -18,7 +18,7 @@ from hpke_http.middleware._discovery import (
     validate_target_origin,
     validate_trusted_roots,
 )
-from hpke_http.middleware._records import CheckedStream, RequestEnd, seal_request
+from hpke_http.middleware._exchange import CheckedStream, UploadError, write_request
 from hpke_http.middleware._shared_key import FixedLease, KeyLease, SharedKey
 from hpke_http.protocol import (
     Client,
@@ -43,7 +43,13 @@ DEFAULT_LIMITS = Limits()
 DEFAULT_GET_TIMEOUT_S = 10.0
 _PLAIN_FIELDS = {"accept-encoding": "identity", "cache-control": "no-store"}
 KEY_GET_FIELDS = {"accept": KEY_MEDIA_TYPE, **_PLAIN_FIELDS}
-POST_FIELDS = {"accept": RESPONSE_MEDIA_TYPE, "content-type": REQUEST_MEDIA_TYPE, **_PLAIN_FIELDS}
+# Incremental asks a proxy to pass each part on at once. Source: https://www.rfc-editor.org/rfc/rfc10036.html
+POST_FIELDS = {
+    "accept": RESPONSE_MEDIA_TYPE,
+    "content-type": REQUEST_MEDIA_TYPE,
+    "incremental": "?1",
+    **_PLAIN_FIELDS,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,20 +161,20 @@ class CheckedReply:
         registry.add(self)
 
     async def read(self) -> bytes:
-        """Return the finite body after DATA, END, and outer EOF pass."""
+        """Return the finite body. All its checks passed."""
         return await self._driver.read()
 
     async def iter_sse(self) -> AsyncIterator[bytes]:
-        """Yield each checked SSE block.
+        """Yield each whole checked event.
 
-        Full iteration checks END and outer EOF. A later read can fail after
-        earlier blocks were yielded.
+        Only a loop to its end checks the end of the reply. A later event can fail
+        after earlier events were yielded.
         """
-        async for block in self._driver.iter_sse():
-            yield block
+        async for event in self._driver.iter_sse():
+            yield event
 
     async def aclose(self) -> None:
-        """Release the outer reply and the native opener."""
+        """Release the outer reply and its native reader."""
         self._registry.discard(self)
         await self._driver.aclose()
 
@@ -227,38 +233,31 @@ class ClientCore(Generic[_EndpointT, _UrlT, _ReplyT]):
 
         Get ``client`` and ``lease`` from ``_make_client()`` before you build a body that can be used once.
         """
-        sealer, first, lease = await start_request(client, lease, self._make_client, head)
-        outcome = RequestEnd()
+        writer, reader, first, lease = await start_request(client, lease, self._make_client, head)
+        failure = UploadError()
         try:
             self._check_open()
-            reply = await send(seal_request(sealer, first, chunks, lease, outcome, self._check_open))
-            driver: CheckedStream | None = None
+            reply = await send(write_request(writer, first, chunks, lease, failure, self._check_open))
+            driver = CheckedStream(reader, reply.chunks, reply.close, self._limits.max_body_len)
             try:
                 validate_outer_response(reply.status, reply.content_types, reply.content_encodings)
-                if outcome.right is None:
-                    raise TransportError("network_error", "request ended before its protected END")
-                driver = CheckedStream(outcome.right.into_opener(), reply.chunks, reply.close)
                 await driver.start()
                 if self._closed:
                     raise StateError("client is closed")
-                return driver, filter_response_headers((field.name, field.value) for field in driver.headers)
+                return driver, filter_response_headers((field.name, field.value) for field in driver.reply.headers)
             except BaseException:
-                if driver is not None:
-                    await driver.aclose()
-                else:
-                    await reply.close()
+                await driver.aclose()
                 raise
-        except Exception as error:
+        except BaseException as error:
+            reader.close()
             # The error of the app body, of its limits, or of the lease says more than the error of the library.
-            if outcome.error is not None and outcome.error is not error:
-                raise outcome.error from error
+            if isinstance(error, Exception) and failure.error is not None and failure.error is not error:
+                raise failure.error from error
             raise
         finally:
             # The HTTP library can still run the body in a task of its own, and a push can still run in a worker
-            # thread. close() is safe then: that push gives no record.
-            sealer.close()
-            if outcome.right is not None:
-                outcome.right.close()
+            # thread. close() is safe then: that push gives no bytes.
+            writer.close()
 
     def _check_open(self) -> None:
         if self._closed:

@@ -9,13 +9,13 @@ use serde_json::Value;
 
 use super::*;
 use crate::{
-    corpus_tests::hex,
+    chunk::{ChunkOpener, ChunkSealer},
     crypto::{
         Active,
         aws_lc::AwsLc,
         rust_crypto::{self, RustCrypto},
     },
-    record::{RecordOpener, RecordSealer},
+    vectors::hex,
 };
 
 mod compare;
@@ -221,10 +221,10 @@ fn limits_have_fixed_numbers_and_their_own_error() {
     );
     let (mut sealer, mut opener) = schedule::<Active>();
     (sealer.0.next, opener.0.next) = (MAX_RECORDS, MAX_RECORDS);
-    let record = RecordSealer::new(sealer, b"", b"").seal(1, None, b"");
-    assert_eq!(record, Err(Error::LimitExceeded));
-    let mut opener = RecordOpener::new(opener, b"", b"");
-    assert_eq!(opener.open(&mut [0; 17]), Err(Error::LimitExceeded));
+    let chunk = ChunkSealer::new(sealer).seal(b"a", false, &mut Vec::new());
+    assert_eq!(chunk, Err(Error::LimitExceeded));
+    let chunk = ChunkOpener::new(opener).open(vec![0; 17], false);
+    assert_eq!(chunk, Err(Error::LimitExceeded));
 }
 
 fn limits<B: Backend>() {

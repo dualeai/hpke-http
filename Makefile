@@ -197,7 +197,7 @@ smoke-typescript:
 			"$(abspath $(ARTIFACT_DIR)/npm)"/*.tgz && \
 		cp "$(abspath $(TYPESCRIPT_DIR)/test/artifact-smoke.mjs)" \
 			"$(abspath $(TYPESCRIPT_DIR)/test/whole-request.mjs)" \
-			"$(abspath rust/hpke-http/tests/vectors/key-discovery-v3.json)" . && \
+			"$(abspath rust/hpke-http/tests/vectors/key-discovery-v4.json)" . && \
 		test -f node_modules/@dualeai/hpke-http/_native/index.d.ts && \
 		cp "$(abspath $(TYPESCRIPT_DIR))"/_native/*.node node_modules/@dualeai/hpke-http/_native/ && \
 		$(if $(EXPECTED_VERSION),EXPECTED_VERSION="$(EXPECTED_VERSION)" )node artifact-smoke.mjs

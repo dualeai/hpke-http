@@ -16,7 +16,7 @@ secret pre-shared key (PSK).
   Each call returns a standard `Response`.
 - Upload a `Blob`, `FormData`, or a body stream.
 - Read complete replies after all checks pass, or live server-sent events (SSE)
-  one checked block at a time.
+  as they arrive, each part checked.
 - Trust only server keys that your root key signed, or pin the server key.
 - Serve the calls with the
   [Python ASGI middleware](https://github.com/dualeai/hpke-http/blob/main/python/README.md#protect-an-asgi-app),
@@ -24,15 +24,15 @@ secret pre-shared key (PSK).
 
 ## Install the published package
 
-Install version 5:
+Install version 6:
 
 ```sh
-npm install '@dualeai/hpke-http@^5.1.0'
+npm install '@dualeai/hpke-http@^6.0.0'
 ```
 
-To move from version 4, read
-[how to move](https://github.com/dualeai/hpke-http/blob/main/README.md#move-from-version-4):
-version 5 cannot talk to version 4.
+To move from an older version, read
+[how to move](https://github.com/dualeai/hpke-http/blob/main/README.md#move-from-an-older-version):
+version 6 cannot talk to it.
 
 ### Runtime support
 
@@ -158,7 +158,7 @@ try {
   for (;;) {
     const { value, done } = await reader.read();
     if (done) break;
-    handleSseBlock(value);
+    handleSsePart(value);
   }
 } finally {
   await reader.cancel().catch(() => undefined);
@@ -166,11 +166,13 @@ try {
 }
 ```
 
-You supply `handleSseBlock`. It gets one checked block of bytes at a time, and parses it
-under the
+You supply `handleSsePart`. It gets one checked part of the event stream at a time, and
+parses it under the
 [SSE rules](https://html.spec.whatwg.org/multipage/server-sent-events.html#interpreting-an-event-stream).
 
-- A later read can fail after earlier blocks reached your app. Only a read to the
+- A part is not always one event: a long event comes in many parts. So keep the bytes
+  after the last blank line for the next part.
+- A later read can fail after earlier parts reached your app. Only a read to the
   end proves that the reply is complete.
 - To continue after the stream ends or fails, send a new request: the package does
   not reconnect. The browser's `EventSource` cannot use this adapter.
@@ -201,7 +203,7 @@ server key changes. Give `HpkeEndpoint` either `trustedRoots` or `pinnedKey`, no
 Make the root key and sign key records with the
 [key command](https://github.com/dualeai/hpke-http/blob/main/README.md#make-the-keys)
 of the Python package. For tests and pinned keys, `generateKeyPair(keyId)` returns
-`privateKey` and `publicKey`.
+`privateKey` and `publicKey`. The key ID is a number from 0 to 255.
 
 ## Fetch behavior
 
@@ -220,6 +222,8 @@ sends no credentials and no referrer. You get an app redirect as its 3xx `Respon
   low-level API keeps them apart.
 - An abort or `hpkeFetch.close()` stops a call at each step: the key wait, the upload,
   the POST, and the live reply. A body cancel stops a live reply.
+- The server can refuse an upload before its end. Then you get the reply, and the
+  upload stops. A browser can wait for the end of the upload first.
 
 ### Keys and transport
 
@@ -257,7 +261,7 @@ endpoint: in your server before the HPKE code runs, or in the proxy. The
 
 - Allow GET, POST, and the preflight OPTIONS, and add the CORS headers to error
   replies too.
-- Allow the request headers `Content-Type` and `Cache-Control`.
+- Allow the request headers `Content-Type`, `Cache-Control`, and `Incremental`.
 - Expose `Content-Encoding`; it is
   [not CORS-safelisted](https://fetch.spec.whatwg.org/#cors-safelisted-response-header-name).
 
@@ -290,16 +294,16 @@ const limits = { maxRequestBytes: 64 * 1024 * 1024, maxBodyLength: 4 * 1024 * 10
 ```
 
 `maxRequestBytes` limits each request body. `maxBodyLength` limits finite replies,
-each SSE block, and a request body that the library holds whole: `Client.protect()`
-and `readToEnd()`. It also sets the
+each SSE event that a server writes, and a request body that the library holds whole:
+`Client.protect()` and `readToEnd()`. It also sets the
 [browser upload choice](#upload-a-file-or-body-stream).
 
 ## Low-level client
 
-You supply `serverPublicKey` (PEM text) and `sendEnvelope`. `sendEnvelope` sends
-the encrypted request bytes (the `envelope`) in an HTTPS POST with the content type
-`REQUEST_MEDIA_TYPE`, and returns the complete reply body. With a key GET, pass its
-body to `ServerKey.fromRecord(body, trustedRoots)` in place of `ServerKey.pinned`.
+You supply `serverPublicKey` (PEM text), `send`, and `useReply`. `send` sends the
+encrypted bytes in an HTTPS POST with the content type `REQUEST_MEDIA_TYPE`, and returns
+the body of an outer 200 reply as a stream. With a key GET, pass its body to
+`ServerKey.fromRecord(body, trustedRoots)` in place of `ServerKey.pinned`.
 
 ```ts
 import { Client, ServerKey, initialize } from "@dualeai/hpke-http/node";
@@ -307,51 +311,43 @@ import { Client, ServerKey, initialize } from "@dualeai/hpke-http/node";
 await initialize();
 const client = new Client(ServerKey.pinned(serverPublicKey), psk, pskId); // Reuse for many calls
 
-const transaction = client.protect({
+const { bytes, reader } = client.protect({
   method: "POST",
   authority: "api.example.test",
   path: "/items",
   headers: [{ name: "content-type", value: "application/json" }],
-  body: new TextEncoder().encode('{"name":"Ada"}'),
-});
+}, new TextEncoder().encode('{"name":"Ada"}'));
 try {
-  const responseEnvelope = await sendEnvelope(transaction.envelope);
-  const response = transaction.openResponse(responseEnvelope);
-  console.log(response.status);
+  for await (const chunk of await send(bytes)) {
+    for (const part of reader.feed(chunk)) useReply(part);
+  }
+  for (const part of reader.finish()) useReply(part);
 } finally {
-  transaction.close();
+  reader.close();
 }
 ```
 
-`openResponse` uses the transaction's **response right**: an object that can open the
-one reply to this request. After a transport failure, make a new transaction; never
-send the old envelope again. The [protocol](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md)
-defines the records START, DATA, and END.
+`useReply` gets the parts of the one reply:
+
+- For SSE, first a part of the kind `head` with `status` and `headers`, then parts of the
+  kind `sse` with `bytes` of the event stream.
+- For each other reply, one part of the kind `finite` with `status`, `headers`, and
+  `body`. It comes from `finish()`.
+
+Only a loop over `finish()` that ends with no error proves that the reply is complete.
+After a transport failure, call `protect` again; never send the old bytes again.
 
 ### Send a streamed request
 
 To send a large body or a source you can read only once:
 
-1. Call `const writer = client.beginStream(head)` and send `writer.start`.
-2. Pass each source chunk to `writer.push(bytes)`. Send the returned `record`, if
-   present. It returns `consumed`: push the rest of the chunk again.
-3. When the source ends, call `const finished = writer.finish()`. Send all
-   `finished.end` bytes; they contain any final DATA record and END.
-4. End the outer HTTP body. Then [read the reply](#read-a-reply-in-chunks).
+1. Call `const { first, writer, reader } = client.begin(head)` and send `first`.
+2. Pass each source chunk to `writer.push(bytes)`, and send the bytes that it returns.
+3. When the source ends, send the bytes of `writer.finish()`, and end the outer HTTP
+   body.
 
-### Read a reply in chunks
-
-To read records as they arrive, use `transaction.intoOpener()` instead of
-`openResponse()`. For a streamed upload, use `finished.intoOpener()`.
-
-1. Pass each network chunk to the reader's `feed()`, at most 64 KiB per call: in a
-   browser, each call copies its input. Process any returned record. Then pass the
-   rest of the chunk, after `consumed` bytes, again. One chunk can hold several records.
-2. After the HTTP body ends, call `finishEof()`. It checks END, and returns the
-   finite reply if there is one.
-
-Each `sse_data` record holds one complete SSE block. Close the reader if you stop
-early or a read fails.
+Read the reply with `reader`, also while you send: the server can refuse an upload
+before its end. If you stop early, close `writer` and `reader`.
 
 ## Low-level server
 
@@ -359,47 +355,56 @@ First read [what a real service needs](https://github.com/dualeai/hpke-http/blob
 it shows how to make the keys and the PSKs, and lists the server duties that your
 code must do. The server has one path for each request, small or large. This example
 reads a small one: `body` is the complete body of the outer request, within your size
-limit. You supply the other values and functions. `enforceTargetPolicy` checks the app
-host, port, and path. `dispatch` runs the app and returns `{ status, headers, body }`,
-not a Fetch `Response`:
+limit. You supply the other values and functions. `targetIsAllowed` checks the app host,
+port, and path. `runApp` returns `{ status, headers, body }`, not a Fetch `Response`:
 
 ```ts
-import { Server, initialize } from "@dualeai/hpke-http/node";
+import { HpkeError, RefusalError, Server, StartReader, initialize } from "@dualeai/hpke-http/node";
 
 await initialize();
 const server = new Server(serverPrivateKey, keyRecord); // PEM text; one for the service
-let preparsed, authenticated, opened, right;
-try {
-  const start = server.streamStartLength(body);
-  if (start === undefined || start > body.byteLength) throw new Error("cut request");
-  preparsed = server.preparseStream(body.subarray(0, start));
-  authenticated = preparsed.authenticate(await resolvePsk(preparsed.pskId));
-  const accepted = await replayStore.reserveIfAbsent(
-    authenticated.replayId,
-    authenticated.retainUntilExclusive,
-  );
-  opened = authenticated.admit({ accepted });
-  enforceTargetPolicy(opened.head);
-  // Checks the end of the request, and refuses a clear body over maxBodyLength.
-  const request = opened.readToEnd(body.subarray(start));
-  right = request.right;
-  const appResponse = await dispatch(opened.head, request.body);
-  await sendProtectedResponse(right.protectResponse(appResponse));
-} finally {
-  // close() has no effect on an object that is already closed or used.
-  right?.close();
-  opened?.close();
-  authenticated?.close();
-  preparsed?.close();
+
+async function handlePost(body: Uint8Array): Promise<void> {
+  let request, rest;
+  try {
+    const startReader = new StartReader();
+    const found = startReader.feed(body);
+    const start = found?.start ?? startReader.finish(); // A short request ends only here.
+    rest = found?.rest ?? new Uint8Array();
+    const authenticated = server.authenticate(start, await findPsk(start.pskId));
+    const accepted = await replayStore.reserveIfAbsent(authenticated.replayId, authenticated.retainUntil);
+    request = authenticated.admit({ accepted });
+  } catch (error) {
+    if (!(error instanceof RefusalError)) throw error;
+    return await sendRefusal(error.status, error.reply);
+  }
+  const { head, reader, right } = request;
+  if (!targetIsAllowed(head)) return await sendReply(right.protect(421));
+  let content;
+  try {
+    // Checks the end of the request, and refuses a clear body over maxBodyLength.
+    content = reader.readToEnd(rest);
+  } catch (error) {
+    if (!(error instanceof HpkeError)) throw error;
+    return await sendReply(right.protect(400));
+  }
+  const reply = await runApp(head, content);
+  await sendReply(right.protect(reply.status, reply.headers, reply.body));
 }
 ```
 
 - **Server:** call `server.close()` when the service stops.
 - **GET:** return the bytes of `server.keyRecord` as `application/octet-stream`, with
   `Cache-Control: no-store`. The record stays readable after `server.close()`.
+- **PSK:** give `authenticate` `undefined` for an ID that you do not know, so that the
+  client cannot learn which check failed.
+- **Replay ID:** keep it until `retainUntil`, a Unix time in seconds, plus the largest
+  clock difference between your workers and the store. If the store fails, send
+  `authenticated.refuse(503)`.
+- **Refusal:** if `reply` is `undefined`, send a plain reply with `status` and no body.
+  If not, send `reply` as a protected reply.
 - **Protected reply:** send status 200, the content type `RESPONSE_MEDIA_TYPE`, and
   `Cache-Control: no-store, no-transform`.
-- **Replay ID:** keep it until `retainUntilExclusive`, a Unix time in seconds.
 - **Browsers:** set up [CORS](#browser-cors).
 - **Key change:** watch the end date of the record, and follow the [steps](https://github.com/dualeai/hpke-http/blob/main/README.md#change-or-replace-a-key).
   The last argument holds the other accepted keys, each with its record or public key:
@@ -410,46 +415,42 @@ const server = new Server(bPrivateKey, bKeyRecord, {}, [[aPrivateKey, aKeyRecord
 
 ### Receive a large body
 
-1. Call `server.streamStartLength(bytes)` until it returns a length, then collect at
-   least that many bytes. Pass exactly that many to `server.preparseStream()`.
-2. Call `authenticate` and `admit` as in the example.
-3. Pass the other bytes to `opened.feed()`. It returns `consumed`: pass the rest of
-   the chunk again. Store each checked `data` block in temporary storage. Your code
-   limits the memory that it uses.
-4. After the `end` record and the end of the HTTP body, call `opened.finishEof()`. It
-   returns the response right, an object that can encrypt the one reply.
-5. Check the app's host, port, and path. Then call the app with `opened.head` and
-   the stored body.
+1. Pass each part of the HTTP body to `startReader.feed()` until it returns the start.
+2. Call `authenticate` and `admit`, and check the target, as in the example. You can
+   refuse the request now, before the end of the upload.
+3. Loop over `reader.feed(rest)`, then over `reader.feed(part)` for each later part. Put
+   the clear bytes in temporary storage. Your code limits the memory that it uses.
+4. After the end of the HTTP body, loop over `reader.finish()`. Only then call the app
+   with `head` and the stored body.
 
 ### Write a reply
 
-For a complete reply, call `protectResponse` of the response right, as in the example.
-For SSE, or to send a finite reply in parts, call `startResponse(status, headers)` to
-get `sealer`, then send `sealer.start`.
+For a complete reply, call `right.protect(status, headers, body)`, as in the example. If
+the reply is not valid, the call throws and keeps the right, so you can send another one.
 
-- For SSE, use status 200, one `text/event-stream` `Content-Type`, and no app
-  `Content-Length` or `Content-Encoding`. Send `sealer.sealSseBlock(block)`
-  for each complete block with line-feed (LF) line endings.
-- For a finite reply, call `sealer.sealFiniteBody(body)` once, even for an empty
-  body. Send its result if present; an empty body gives no DATA record.
+For SSE, call `const { first, writer } = right.begin(200, headers)`, and send `first`:
 
-Send the END bytes from `sealer.finish()`, then end the outer HTTP body.
-Close the response right and sealer on an early end.
+1. Give one `text/event-stream` `Content-Type`, and no `Content-Length`.
+2. Send `writer.sealEvent(event)` for each complete event, with line-feed (LF) line
+   endings.
+3. Send `writer.finish()`, then end the outer HTTP body. On an early end, close `writer`.
 
 ## Errors and lifecycle
 
-An app 4xx or 5xx is a normal `Response`: check `ok` or `status`. A failed call rejects
-with one of these:
+An app 4xx or 5xx is a normal `Response`: check `ok` or `status`. The server library can
+also send one: see
+[refusals](https://github.com/dualeai/hpke-http/blob/main/README.md#refusals-of-the-server).
+A failed call rejects with one of these:
 
 | Error | Meaning |
 | --- | --- |
-| `HpkeError` | The one error class of the package. Its `code` is one of the [error codes](https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes), and the type `HpkeErrorCode` lists them. A refused key GET also sets `statusCode`. |
+| `HpkeError` | An error of the package. Its `code` is one of the [error codes](https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes), and the type `HpkeErrorCode` lists them. `statusCode` is set for `discovery_status` and `outer_status`. |
+| `RefusalError` | A kind of `HpkeError`, for low-level servers: `status` and `reply` are what you send |
 | `TypeError` | An argument has the wrong type, or native Fetch refused the input |
 | The reason of your `signal` | Often `AbortError` or `TimeoutError`. See [timeouts](#timeouts). |
 | `DOMException` named `TimeoutError` | The key GET reached `getTimeoutMs` |
 
-The [table of error codes](https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes) gives the cause and the check for each `code`,
-and for each `outer_status` of the Python middleware.
+The [table of error codes](https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes) gives the cause and the check for each `code`.
 
 Call `close()` on each client, server, endpoint, writer, reader, request stage, response
 right, and `HpkeFetch` when you finish. A second call has no effect. Do not rely on

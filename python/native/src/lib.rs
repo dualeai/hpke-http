@@ -5,10 +5,9 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hpke_http::{
-    CONNECTION_FIELDS, Client, Error, HeaderField, Limits, Method, ReplayRequest, Request,
-    RequestHead, Response, ResponseCapability, ResponseMode, ResponseOpener, ResponseRecord,
-    ResponseSealer, ResponseToken, Server, ServerKey, SseSplitter, StreamReplayToken,
-    StreamRequestOpener, StreamRequestRecord, StreamRequestSealer, StreamStartToken, TrustedRoots,
+    Admitted, Authenticated, CONNECTION_FIELDS, Client, Error, HeaderField, Limits, Method,
+    Refusal, RequestHead, RequestReader, RequestStart, RequestWriter, ResponsePart, ResponseReader,
+    ResponseRight, ResponseWriter, Server, ServerKey, SseSplitter, StartReader, TrustedRoots,
     check_client, generate_key_pair, public_key_from_private, signing,
 };
 use pyo3::{
@@ -26,16 +25,22 @@ create_exception!(
     "Stable error reported by the native hpke-http engine."
 );
 
+create_exception!(
+    _native,
+    NativeRefusalError,
+    PyException,
+    "The server refuses a request: code, message, status, and the protected reply."
+);
+
 type NativeLimits = (usize, usize, usize, usize, u64);
 type NativeHeaders = Vec<(String, String)>;
-type NativeResponse = (u16, NativeHeaders, Vec<u8>);
-type NativeRecord = (String, u16, NativeHeaders, String, Vec<u8>);
-type NativeStreamRecord = (String, Vec<u8>);
+/// Kind (`head`, `sse` or `finite`), status, headers, and clear bytes.
+type NativePart = (&'static str, u16, NativeHeaders, Vec<u8>);
 /// Kind, SHA-256 fingerprint, key ID, end date, use time, raw record.
 type NativeKeyFile = (
     &'static str,
     Vec<u8>,
-    Option<Vec<u8>>,
+    Option<u8>,
     Option<u64>,
     Option<u32>,
     Option<Vec<u8>>,
@@ -52,6 +57,7 @@ enum Slot<T> {
 }
 
 /// Why a call cannot start, or why the binding dropped its output.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum Refused {
     Busy,
     Closed,
@@ -125,50 +131,40 @@ impl<T> Shared<T> {
         }
     }
 
-    /// A call that can keep the object usable; `keep` says if it does. If `close` came during the
-    /// call, drop the output and report the object as closed: no record or END after `close`.
-    fn call<R>(
-        &self,
-        keep: impl FnOnce(&R) -> bool,
-        work: impl FnOnce(&mut T) -> R,
-    ) -> Result<R, Refused> {
-        let mut state = self.begin()?;
-        let mut unwind = OnUnwind {
-            owner: self,
-            armed: true,
-        };
-        let output = work(&mut state);
-        unwind.armed = false;
-        let kept = keep(&output).then_some(state);
-        self.end(kept).map(|()| output)
-    }
-
-    /// A call that uses the state up. If `close` came during the call, drop the output and report
-    /// the object as closed.
-    fn consume<R>(&self, work: impl FnOnce(T) -> R) -> Result<R, Refused> {
+    /// Run one call. `work` gives the state back to keep the object usable. If `close` came during the
+    /// call, drop the output and report the object as closed: no bytes go out after `close`.
+    fn run<R>(&self, work: impl FnOnce(T) -> (R, Option<T>)) -> Result<R, Refused> {
         let state = self.begin()?;
         let mut unwind = OnUnwind {
             owner: self,
             armed: true,
         };
-        let output = work(*state);
+        let (output, state) = work(*state);
         unwind.armed = false;
-        self.end(None).map(|()| output)
+        self.end(state.map(Box::new)).map(|()| output)
+    }
+
+    /// A call that works on the state. An error closes the object.
+    fn call<R, E>(
+        &self,
+        work: impl FnOnce(&mut T) -> Result<R, E>,
+    ) -> Result<Result<R, E>, Refused> {
+        self.run(|mut state| {
+            let output = work(&mut state);
+            let kept = output.is_ok().then_some(state);
+            (output, kept)
+        })
+    }
+
+    /// A call that uses the state up.
+    fn consume<R>(&self, work: impl FnOnce(T) -> R) -> Result<R, Refused> {
+        self.run(|state| (work(state), None))
     }
 
     fn close(&self) {
         let old = std::mem::replace(&mut *self.lock(), Slot::Closed);
         drop(old);
     }
-
-    fn consumed(&self) -> bool {
-        !matches!(*self.lock(), Slot::Ready(_))
-    }
-}
-
-/// A value that one call takes once, with no work on it (`take_envelope`).
-fn take_once<T: Default>(value: &Mutex<T>) -> T {
-    std::mem::take(&mut *value.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 #[pyfunction]
@@ -177,14 +173,14 @@ fn native_check_client(psk: &[u8], psk_id: &[u8], limits: NativeLimits) -> PyRes
 }
 
 #[pyfunction]
-fn native_generate_key_pair(key_id: &[u8]) -> PyResult<(String, String)> {
+fn native_generate_key_pair(key_id: u8) -> PyResult<(String, String)> {
     let pair = generate_key_pair(key_id).map_err(native_error)?;
     let (private_key, public_key) = pair.into_parts();
     Ok((private_key.to_string(), public_key))
 }
 
 #[pyfunction]
-fn native_public_key_from_private(private_key: &str, key_id: &[u8]) -> PyResult<String> {
+fn native_public_key_from_private(private_key: &str, key_id: u8) -> PyResult<String> {
     public_key_from_private(private_key, key_id).map_err(native_error)
 }
 
@@ -261,8 +257,8 @@ impl NativeServerKey {
     }
 
     #[getter]
-    fn key_id(&self) -> Vec<u8> {
-        self.inner.key_id().to_vec()
+    fn key_id(&self) -> u8 {
+        self.inner.key_id()
     }
 
     #[getter]
@@ -295,79 +291,60 @@ impl NativeClient {
         Ok(Self { inner })
     }
 
-    fn protect(
+    #[allow(clippy::needless_pass_by_value)]
+    fn protect<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         method: &str,
         authority: Vec<u8>,
         path: Vec<u8>,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
-    ) -> PyResult<NativeProtectedRequest> {
-        let request = Request {
-            method: parse_method(method)?,
-            authority,
-            path,
-            headers: import_headers(headers),
-            body,
-        };
-        let protected = py
-            .detach(|| self.inner.protect(&request))
+        headers: NativeHeaders,
+        body: PyBackedBytes,
+    ) -> PyResult<(Bound<'py, PyBytes>, NativeResponseReader)> {
+        let head = import_head(method, authority, path, headers)?;
+        let (wire, reader) = py
+            .detach(|| self.inner.protect(&head, &body))
             .map_err(native_error)?;
-        let (envelope, response_token) = protected.into_parts();
-        Ok(NativeProtectedRequest::new(envelope, response_token))
+        Ok((PyBytes::new(py, &wire), NativeResponseReader::new(reader)))
     }
 
-    fn begin_stream(
+    fn begin(
         &self,
         py: Python<'_>,
         method: &str,
         authority: Vec<u8>,
         path: Vec<u8>,
         headers: NativeHeaders,
-    ) -> PyResult<(NativeStreamRequestSealer, Vec<u8>)> {
-        let head = RequestHead {
-            method: parse_method(method)?,
-            authority,
-            path,
-            headers: import_headers(headers),
-        };
-        let (inner, first) = py
-            .detach(|| self.inner.begin_stream(&head))
+    ) -> PyResult<(NativeRequestWriter, NativeResponseReader, Vec<u8>)> {
+        let head = import_head(method, authority, path, headers)?;
+        let (writer, reader, first) = py
+            .detach(|| self.inner.begin(&head))
             .map_err(native_error)?;
-        Ok((
-            NativeStreamRequestSealer {
-                inner: Shared::new(inner),
-            },
-            first,
-        ))
-    }
-
-    fn __repr__(&self) -> String {
-        format!("{:?}", self.inner)
+        let writer = NativeRequestWriter {
+            inner: Shared::new(writer),
+        };
+        Ok((writer, NativeResponseReader::new(reader), first))
     }
 }
 
-#[pyclass(name = "StreamRequestSealer", module = "hpke_http._native", frozen)]
-struct NativeStreamRequestSealer {
-    inner: Shared<StreamRequestSealer>,
+#[pyclass(name = "RequestWriter", module = "hpke_http._native", frozen)]
+struct NativeRequestWriter {
+    inner: Shared<RequestWriter>,
 }
 
 #[pymethods]
-impl NativeStreamRequestSealer {
+impl NativeRequestWriter {
     #[allow(clippy::needless_pass_by_value)]
-    fn push(&self, py: Python<'_>, part: PyBackedBytes) -> PyResult<(usize, Option<Vec<u8>>)> {
+    fn push(&self, py: Python<'_>, part: PyBackedBytes) -> PyResult<Vec<u8>> {
         self.inner
-            .call(Result::is_ok, |inner| py.detach(|| inner.push(&part)))?
+            .call(|writer| py.detach(|| writer.push(&part)))?
             .map_err(native_error)
     }
 
-    fn finish(&self, py: Python<'_>) -> PyResult<(Vec<u8>, NativeProtectedRequest)> {
-        let (end, response_token) = self
-            .inner
-            .consume(|inner| py.detach(move || inner.finish()))?
-            .map_err(native_error)?;
-        Ok((end, NativeProtectedRequest::new(Vec::new(), response_token)))
+    fn finish(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
+        self.inner
+            .consume(|writer| py.detach(move || writer.finish()))?
+            .map_err(native_error)
     }
 
     fn close(&self) {
@@ -375,64 +352,47 @@ impl NativeStreamRequestSealer {
     }
 }
 
-#[pyclass(name = "ProtectedRequest", module = "hpke_http._native", frozen)]
-struct NativeProtectedRequest {
-    envelope: Mutex<Vec<u8>>,
-    response_token: Shared<ResponseToken>,
+#[pyclass(name = "ResponseReader", module = "hpke_http._native", frozen)]
+struct NativeResponseReader {
+    inner: Shared<ResponseReader>,
 }
 
-impl NativeProtectedRequest {
-    fn new(envelope: Vec<u8>, response_token: ResponseToken) -> Self {
+impl NativeResponseReader {
+    fn new(reader: ResponseReader) -> Self {
         Self {
-            envelope: Mutex::new(envelope),
-            response_token: Shared::new(response_token),
+            inner: Shared::new(reader),
         }
     }
 }
 
 #[pymethods]
-impl NativeProtectedRequest {
-    fn take_envelope<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        let envelope = take_once(&self.envelope);
-        PyBytes::new(py, &envelope)
-    }
-
-    fn open_finite_response(
+impl NativeResponseReader {
+    // PyO3 owns this byte view while the GIL is released.
+    #[allow(clippy::needless_pass_by_value)]
+    fn feed(
         &self,
         py: Python<'_>,
-        envelope: PyBackedBytes,
-    ) -> PyResult<NativeResponse> {
-        let response = self
-            .response_token
-            .consume(|token| py.detach(move || token.open_finite(&envelope)))?
-            .map_err(native_error)?;
-        export_response(response)
+        input: PyBackedBytes,
+        offset: usize,
+    ) -> PyResult<(usize, Option<NativePart>)> {
+        let (used, part) = read(&input, offset, |rest| {
+            self.inner
+                .call(|reader| py.detach(|| reader.feed(rest)))?
+                .map_err(native_error)
+        })?;
+        Ok((used, part.map(export_part).transpose()?))
     }
 
-    fn take_opener(&self) -> PyResult<NativeResponseOpener> {
-        // The work runs in `consume`, so a `discard` during it drops the opener.
-        let opener = self
-            .response_token
-            .consume(hpke_http::ResponseToken::into_opener)?;
-        Ok(NativeResponseOpener {
-            inner: Shared::new(opener),
-        })
+    fn finish(&self, py: Python<'_>) -> PyResult<Option<NativePart>> {
+        self.inner
+            .call(|reader| py.detach(|| reader.finish()))?
+            .map_err(native_error)?
+            .map(export_part)
+            .transpose()
     }
 
-    #[getter]
-    fn consumed(&self) -> bool {
-        self.response_token.consumed()
-    }
-
-    fn discard(&self) {
-        self.response_token.close();
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "ProtectedRequest(consumed={})",
-            self.response_token.consumed()
-        )
+    fn close(&self) {
+        self.inner.close();
     }
 }
 
@@ -457,298 +417,144 @@ impl NativeServer {
         Ok(Self { inner })
     }
 
-    fn stream_start_length(&self, input: &[u8]) -> PyResult<Option<usize>> {
-        self.inner.stream_start_length(input).map_err(native_error)
-    }
-
-    fn preparse_stream(&self, first: &[u8]) -> PyResult<NativePreparsedStreamRequest> {
-        let preparsed = self.inner.preparse_stream(first).map_err(native_error)?;
-        Ok(NativePreparsedStreamRequest {
-            psk_id: preparsed.credential.psk_id,
-            token: Shared::new(preparsed.token),
-        })
-    }
-
     #[getter]
     fn key_record(&self) -> Option<Vec<u8>> {
         self.inner.key_record().map(<[u8]>::to_vec)
-    }
-
-    fn __repr__(&self) -> String {
-        format!("{:?}", self.inner)
-    }
-}
-
-#[pyclass(name = "PreparsedStreamRequest", module = "hpke_http._native", frozen)]
-struct NativePreparsedStreamRequest {
-    psk_id: Vec<u8>,
-    token: Shared<StreamStartToken>,
-}
-
-#[pymethods]
-impl NativePreparsedStreamRequest {
-    #[getter]
-    fn psk_id(&self) -> Vec<u8> {
-        self.psk_id.clone()
     }
 
     #[allow(clippy::needless_pass_by_value)]
     fn authenticate(
         &self,
         py: Python<'_>,
-        server: &NativeServer,
-        psk: PyBackedBytes,
-    ) -> PyResult<NativeAuthenticatedStreamRequest> {
-        let authenticated = self
-            .token
-            .consume(|token| py.detach(|| server.inner.authenticate_stream(token, &psk)))?
-            .map_err(native_error)?;
-        Ok(NativeAuthenticatedStreamRequest {
-            replay: authenticated.replay,
-            token: Shared::new(authenticated.token),
+        start: &NativeRequestStart,
+        psk: Option<PyBackedBytes>,
+    ) -> PyResult<NativeAuthenticated> {
+        let authenticated = start
+            .inner
+            .consume(|start| py.detach(|| self.inner.authenticate(start, psk.as_deref())))?
+            .map_err(refusal)?;
+        Ok(NativeAuthenticated {
+            replay_id: authenticated.replay_id,
+            retain_until: authenticated.retain_until,
+            inner: Shared::new(authenticated),
         })
-    }
-
-    fn discard(&self) {
-        self.token.close();
     }
 }
 
-#[pyclass(
-    name = "AuthenticatedStreamRequest",
-    module = "hpke_http._native",
-    frozen
-)]
-struct NativeAuthenticatedStreamRequest {
-    replay: ReplayRequest,
-    token: Shared<StreamReplayToken>,
+#[pyclass(name = "StartReader", module = "hpke_http._native", frozen)]
+struct NativeStartReader {
+    inner: Shared<StartReader>,
 }
 
 #[pymethods]
-impl NativeAuthenticatedStreamRequest {
+impl NativeStartReader {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: Shared::new(StartReader::default()),
+        }
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn feed(
+        &self,
+        input: PyBackedBytes,
+        offset: usize,
+    ) -> PyResult<(usize, Option<NativeRequestStart>)> {
+        let (used, start) = read(&input, offset, |rest| {
+            self.inner
+                .call(|reader| reader.feed(rest))?
+                .map_err(refusal)
+        })?;
+        Ok((used, start.map(NativeRequestStart::new)))
+    }
+
+    fn finish(&self) -> PyResult<NativeRequestStart> {
+        self.inner
+            .consume(StartReader::finish)?
+            .map(NativeRequestStart::new)
+            .map_err(refusal)
+    }
+}
+
+#[pyclass(name = "RequestStart", module = "hpke_http._native", frozen)]
+struct NativeRequestStart {
+    psk_id: Vec<u8>,
+    inner: Shared<RequestStart>,
+}
+
+impl NativeRequestStart {
+    fn new(start: RequestStart) -> Self {
+        Self {
+            psk_id: start.psk_id().to_vec(),
+            inner: Shared::new(start),
+        }
+    }
+}
+
+#[pymethods]
+impl NativeRequestStart {
+    #[getter]
+    fn psk_id(&self) -> Vec<u8> {
+        self.psk_id.clone()
+    }
+}
+
+#[pyclass(name = "Authenticated", module = "hpke_http._native", frozen)]
+struct NativeAuthenticated {
+    replay_id: [u8; 32],
+    retain_until: u64,
+    inner: Shared<Authenticated>,
+}
+
+/// Method, authority, path, and headers.
+type NativeHead = (&'static str, Vec<u8>, Vec<u8>, NativeHeaders);
+
+#[pymethods]
+impl NativeAuthenticated {
     #[getter]
     fn replay_id(&self) -> Vec<u8> {
-        self.replay.id.to_vec()
+        self.replay_id.to_vec()
     }
 
     #[getter]
-    fn retain_until_exclusive(&self) -> u64 {
-        self.replay.retain_until_exclusive
+    fn retain_until(&self) -> u64 {
+        self.retain_until
     }
 
-    fn admit(&self, admitted: bool) -> PyResult<NativeOpenedStreamRequest> {
-        // The work runs in `consume`, so a `discard` during it drops the opened request.
-        let opened = self
-            .token
-            .consume(|token| token.admit(self.replay.decision(admitted)))?
-            .map_err(native_error)?;
-        Ok(NativeOpenedStreamRequest {
-            method: opened.head.method.as_str(),
-            authority: opened.head.authority,
-            path: opened.head.path,
-            headers: export_headers(opened.head.headers)?,
-            reader: Shared::new(opened.reader),
-        })
-    }
-
-    fn discard(&self) {
-        self.token.close();
-    }
-}
-
-#[pyclass(name = "OpenedStreamRequest", module = "hpke_http._native", frozen)]
-struct NativeOpenedStreamRequest {
-    method: &'static str,
-    authority: Vec<u8>,
-    path: Vec<u8>,
-    headers: NativeHeaders,
-    reader: Shared<StreamRequestOpener>,
-}
-
-#[pymethods]
-impl NativeOpenedStreamRequest {
-    #[getter]
-    fn method(&self) -> &'static str {
-        self.method
-    }
-    #[getter]
-    fn authority(&self) -> Vec<u8> {
-        self.authority.clone()
-    }
-    #[getter]
-    fn path(&self) -> Vec<u8> {
-        self.path.clone()
-    }
-    #[getter]
-    fn headers(&self) -> NativeHeaders {
-        self.headers.clone()
-    }
-
-    #[allow(clippy::needless_pass_by_value)]
-    #[pyo3(signature = (input, offset=0))]
-    fn feed(
+    fn admit(
         &self,
-        py: Python<'_>,
-        input: PyBackedBytes,
-        offset: usize,
-    ) -> PyResult<(usize, Option<NativeStreamRecord>)> {
-        let input = unread(&input, offset)?;
-        let (used, record) = self
-            .reader
-            .call(Result::is_ok, |reader| py.detach(|| reader.feed(input)))?
-            .map_err(native_error)?;
-        Ok((
-            used,
-            record.map(|record| match record {
-                StreamRequestRecord::Data(part) => ("data".to_owned(), part),
-                StreamRequestRecord::End => ("end".to_owned(), Vec::new()),
-            }),
-        ))
-    }
-
-    #[allow(clippy::needless_pass_by_value)]
-    #[pyo3(signature = (input, offset=0))]
-    fn read_to_end(
-        &self,
-        py: Python<'_>,
-        input: PyBackedBytes,
-        offset: usize,
-    ) -> PyResult<(Vec<u8>, NativeResponseRight)> {
-        let input = unread(&input, offset)?;
-        let (body, response_capability) = self
-            .reader
-            .consume(|reader| py.detach(|| reader.read_to_end(input)))?
-            .map_err(native_error)?;
-        Ok((
-            body,
-            NativeResponseRight {
-                response_capability: Shared::new(response_capability),
-            },
-        ))
-    }
-
-    fn finish_eof(&self, py: Python<'_>) -> PyResult<NativeResponseRight> {
-        let response_capability = self
-            .reader
-            .consume(|reader| py.detach(|| reader.finish_eof()))?
-            .map_err(native_error)?;
-        Ok(NativeResponseRight {
-            response_capability: Shared::new(response_capability),
-        })
-    }
-
-    fn close(&self) {
-        self.reader.close();
-    }
-}
-
-/// The right of one checked request to send one protected reply.
-#[pyclass(name = "ResponseRight", module = "hpke_http._native", frozen)]
-struct NativeResponseRight {
-    response_capability: Shared<ResponseCapability>,
-}
-
-#[pymethods]
-impl NativeResponseRight {
-    #[allow(clippy::needless_pass_by_value)]
-    fn protect_response(
-        &self,
-        py: Python<'_>,
-        status: u16,
-        headers: Vec<(String, String)>,
-        body: PyBackedBytes,
-    ) -> PyResult<Vec<u8>> {
-        let headers = import_headers(headers);
-        self.response_capability
-            .consume(|capability| {
-                py.detach(|| capability.protect_finite_parts(status, headers, &body))
-            })?
-            .map_err(native_error)
-    }
-
-    fn take_sealer(
-        &self,
-        py: Python<'_>,
-        status: u16,
-        headers: NativeHeaders,
-    ) -> PyResult<(NativeResponseSealer, Vec<u8>)> {
-        let (inner, first) = self
-            .response_capability
-            .consume(|capability| {
-                py.detach(|| capability.into_sealer(status, import_headers(headers)))
-            })?
-            .map_err(native_error)?;
-        Ok((
-            NativeResponseSealer {
-                inner: Shared::new(inner),
-            },
-            first,
-        ))
-    }
-
-    #[getter]
-    fn response_consumed(&self) -> bool {
-        self.response_capability.consumed()
-    }
-
-    fn discard_response(&self) {
-        self.response_capability.close();
-    }
-}
-
-#[pyclass(name = "ResponseOpener", module = "hpke_http._native", frozen)]
-struct NativeResponseOpener {
-    inner: Shared<ResponseOpener>,
-}
-
-#[pymethods]
-impl NativeResponseOpener {
-    // PyO3 owns this byte view while the GIL is released.
-    #[allow(clippy::needless_pass_by_value)]
-    #[pyo3(signature = (input, offset=0))]
-    fn feed(
-        &self,
-        py: Python<'_>,
-        input: PyBackedBytes,
-        offset: usize,
-    ) -> PyResult<(usize, Option<NativeRecord>)> {
-        let input = unread(&input, offset)?;
-        // An engine error closes the engine reader, so the state can stay.
-        let (used, record) = self
+        accepted: bool,
+    ) -> PyResult<(NativeHead, NativeRequestReader, NativeResponseRight)> {
+        let Admitted {
+            head,
+            reader,
+            right,
+        } = self
             .inner
-            .call(|_| true, |inner| py.detach(|| inner.feed(input)))?
-            .map_err(native_error)?;
-        let record = match record {
-            Some(ResponseRecord::Start(head)) => Some((
-                "start".to_owned(),
-                head.status,
+            .consume(|authenticated| authenticated.admit(accepted))?
+            .map_err(refusal)?;
+        Ok((
+            (
+                head.method.as_str(),
+                head.authority,
+                head.path,
                 export_headers(head.headers)?,
-                match head.mode {
-                    ResponseMode::Finite => "finite",
-                    ResponseMode::Sse => "sse",
-                }
-                .to_owned(),
-                Vec::new(),
-            )),
-            Some(ResponseRecord::SseData(block)) => {
-                Some(("data".to_owned(), 0, Vec::new(), String::new(), block))
-            }
-            Some(ResponseRecord::End) => {
-                Some(("end".to_owned(), 0, Vec::new(), String::new(), Vec::new()))
-            }
-            None => None,
-        };
-        Ok((used, record))
+            ),
+            NativeRequestReader {
+                inner: Shared::new(reader),
+            },
+            NativeResponseRight {
+                inner: Shared::new(right),
+            },
+        ))
     }
 
-    fn finish_eof(&self, py: Python<'_>) -> PyResult<Option<NativeResponse>> {
-        // The engine closes itself here. Keep the state after an error:
-        // a later call then gets the engine error.
-        let response = self
-            .inner
-            .call(Result::is_err, |inner| py.detach(|| inner.finish_eof()))?
-            .map_err(native_error)?;
-        response.map(export_response).transpose()
+    /// Refuse the request in place of `admit`.
+    fn refuse(&self, status: u16) -> PyResult<Vec<u8>> {
+        self.inner
+            .consume(|authenticated| authenticated.right.protect(status, &[], b""))?
+            .map_err(|error| native_error(error.into()))
     }
 
     fn close(&self) {
@@ -756,37 +562,117 @@ impl NativeResponseOpener {
     }
 }
 
-#[pyclass(name = "ResponseSealer", module = "hpke_http._native", frozen)]
-struct NativeResponseSealer {
-    inner: Shared<ResponseSealer>,
+#[pyclass(name = "RequestReader", module = "hpke_http._native", frozen)]
+struct NativeRequestReader {
+    inner: Shared<RequestReader>,
 }
 
 #[pymethods]
-impl NativeResponseSealer {
-    // An engine error closes the engine writer, so the state can stay.
+impl NativeRequestReader {
     #[allow(clippy::needless_pass_by_value)]
-    fn seal_finite_body(&self, py: Python<'_>, body: PyBackedBytes) -> PyResult<Option<Vec<u8>>> {
+    fn feed(
+        &self,
+        py: Python<'_>,
+        input: PyBackedBytes,
+        offset: usize,
+    ) -> PyResult<(usize, Option<Vec<u8>>)> {
+        read(&input, offset, |rest| {
+            self.inner
+                .call(|reader| py.detach(|| reader.feed(rest)))?
+                .map_err(native_error)
+        })
+    }
+
+    fn finish(&self, py: Python<'_>) -> PyResult<Option<Vec<u8>>> {
         self.inner
-            .call(
-                |_| true,
-                |inner| py.detach(|| inner.seal_finite_body(&body)),
-            )?
+            .call(|reader| py.detach(|| reader.finish()))?
             .map_err(native_error)
     }
 
-    // An engine error closes the engine writer, so the state can stay.
     #[allow(clippy::needless_pass_by_value)]
-    fn seal_sse_block(&self, py: Python<'_>, block: PyBackedBytes) -> PyResult<Vec<u8>> {
+    fn read_to_end(&self, py: Python<'_>, input: PyBackedBytes) -> PyResult<Vec<u8>> {
         self.inner
-            .call(|_| true, |inner| py.detach(|| inner.seal_sse_block(&block)))?
+            .consume(|reader| py.detach(|| reader.read_to_end(&input)))?
             .map_err(native_error)
     }
 
-    fn finish(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
-        // The engine closes itself here. Keep the state after an error:
-        // a later call then gets the engine error.
+    fn close(&self) {
+        self.inner.close();
+    }
+}
+
+/// The right of one request to get one protected reply.
+#[pyclass(name = "ResponseRight", module = "hpke_http._native", frozen)]
+struct NativeResponseRight {
+    inner: Shared<ResponseRight>,
+}
+
+impl NativeResponseRight {
+    /// Use the right up, but keep it if the engine gives it back with an error.
+    fn use_up<R: Send>(
+        &self,
+        py: Python<'_>,
+        work: impl FnOnce(ResponseRight) -> Result<R, (Error, ResponseRight)> + Send,
+    ) -> PyResult<R> {
         self.inner
-            .call(Result::is_err, |inner| py.detach(|| inner.finish()))?
+            .run(|right| match py.detach(|| work(right)) {
+                Ok(output) => (Ok(output), None),
+                Err((error, right)) => (Err(error), Some(right)),
+            })?
+            .map_err(native_error)
+    }
+}
+
+#[pymethods]
+impl NativeResponseRight {
+    #[allow(clippy::needless_pass_by_value)]
+    fn protect(
+        &self,
+        py: Python<'_>,
+        status: u16,
+        headers: NativeHeaders,
+        body: PyBackedBytes,
+    ) -> PyResult<Vec<u8>> {
+        let headers = import_headers(headers);
+        self.use_up(py, |right| right.protect(status, &headers, &body))
+    }
+
+    fn begin(
+        &self,
+        py: Python<'_>,
+        status: u16,
+        headers: NativeHeaders,
+    ) -> PyResult<(NativeResponseWriter, Vec<u8>)> {
+        let headers = import_headers(headers);
+        let (writer, first) = self.use_up(py, |right| right.begin(status, &headers))?;
+        let writer = NativeResponseWriter {
+            inner: Shared::new(writer),
+        };
+        Ok((writer, first))
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+}
+
+#[pyclass(name = "ResponseWriter", module = "hpke_http._native", frozen)]
+struct NativeResponseWriter {
+    inner: Shared<ResponseWriter>,
+}
+
+#[pymethods]
+impl NativeResponseWriter {
+    #[allow(clippy::needless_pass_by_value)]
+    fn seal_event(&self, py: Python<'_>, event: PyBackedBytes) -> PyResult<Vec<u8>> {
+        self.inner
+            .call(|writer| py.detach(|| writer.seal_event(&event)))?
+            .map_err(native_error)
+    }
+
+    fn finish(&self) -> PyResult<Vec<u8>> {
+        self.inner
+            .consume(ResponseWriter::finish)?
             .map_err(native_error)
     }
 
@@ -810,7 +696,6 @@ impl NativeSseSplitter {
     }
 
     #[allow(clippy::needless_pass_by_value)]
-    #[pyo3(signature = (input, offset=0, max_bytes=None))]
     fn feed(
         &self,
         py: Python<'_>,
@@ -820,18 +705,13 @@ impl NativeSseSplitter {
     ) -> PyResult<(usize, Option<Vec<u8>>)> {
         let input = unread(&input, offset)?;
         let input = &input[..max_bytes.unwrap_or(input.len()).min(input.len())];
-        // An engine error closes the engine splitter, so the state can stay.
         self.inner
-            .call(|_| true, |inner| py.detach(|| inner.feed(input)))?
+            .call(|splitter| py.detach(|| splitter.feed(input)))?
             .map_err(native_error)
     }
 
     // The engine's `finish` discards the incomplete block and closes the splitter.
     // A drop does the same.
-    fn finish(&self) {
-        self.inner.close();
-    }
-
     fn close(&self) {
         self.inner.close();
     }
@@ -855,12 +735,33 @@ fn unread(input: &[u8], offset: usize) -> PyResult<&[u8]> {
         .ok_or_else(|| PyValueError::new_err("offset exceeds input length"))
 }
 
-fn parse_method(value: &str) -> PyResult<Method> {
-    Method::from_bytes(value.as_bytes())
-        .map_err(|_| PyValueError::new_err("unsupported HTTP method"))
+/// Call an engine reader with the bytes from `offset`. Gives the number of bytes that it used too.
+fn read<R>(
+    input: &[u8],
+    offset: usize,
+    call: impl FnOnce(&mut &[u8]) -> PyResult<R>,
+) -> PyResult<(usize, R)> {
+    let input = unread(input, offset)?;
+    let mut rest = input;
+    let output = call(&mut rest)?;
+    Ok((input.len() - rest.len(), output))
 }
 
-fn import_headers(headers: Vec<(String, String)>) -> Vec<HeaderField> {
+fn import_head(
+    method: &str,
+    authority: Vec<u8>,
+    path: Vec<u8>,
+    headers: NativeHeaders,
+) -> PyResult<RequestHead> {
+    Ok(RequestHead {
+        method: Method::from_bytes(method.as_bytes()).map_err(native_error)?,
+        authority,
+        path,
+        headers: import_headers(headers),
+    })
+}
+
+fn import_headers(headers: NativeHeaders) -> Vec<HeaderField> {
     headers
         .into_iter()
         .map(|(name, value)| HeaderField {
@@ -871,7 +772,7 @@ fn import_headers(headers: Vec<(String, String)>) -> Vec<HeaderField> {
 }
 
 /// The engine lets only ASCII through.
-fn export_headers(headers: Vec<HeaderField>) -> PyResult<Vec<(String, String)>> {
+fn export_headers(headers: Vec<HeaderField>) -> PyResult<NativeHeaders> {
     let text = |bytes| String::from_utf8(bytes).map_err(|_| native_error(Error::MalformedEnvelope));
     headers
         .into_iter()
@@ -879,12 +780,23 @@ fn export_headers(headers: Vec<HeaderField>) -> PyResult<Vec<(String, String)>> 
         .collect()
 }
 
-fn export_response(response: Response) -> PyResult<NativeResponse> {
-    Ok((
-        response.status,
-        export_headers(response.headers)?,
-        response.body,
-    ))
+fn export_part(part: ResponsePart) -> PyResult<NativePart> {
+    let (kind, status, headers, body) = match part {
+        ResponsePart::Head(head) => ("head", head.status, head.headers, Vec::new()),
+        ResponsePart::Sse(part) => ("sse", 0, Vec::new(), part),
+        ResponsePart::Finite(reply) => ("finite", reply.status, reply.headers, reply.body),
+    };
+    Ok((kind, status, export_headers(headers)?, body))
+}
+
+fn refusal(refusal: Refusal) -> PyErr {
+    let Refusal {
+        status,
+        error,
+        reply,
+    } = refusal;
+    let reply = reply.map(|reply| Python::attach(|py| PyBytes::new(py, &reply).unbind()));
+    NativeRefusalError::new_err((error.code(), error.to_string(), status, reply))
 }
 
 fn native_error(error: Error) -> PyErr {
@@ -899,13 +811,17 @@ fn continuation_consumed() -> PyErr {
 #[pyo3(name = "_native")]
 fn native_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("NativeError", module.py().get_type::<NativeError>())?;
+    module.add(
+        "NativeRefusalError",
+        module.py().get_type::<NativeRefusalError>(),
+    )?;
     module.add("VERSION", hpke_http::VERSION)?;
     module.add("REQUEST_MEDIA_TYPE", hpke_http::REQUEST_MEDIA_TYPE)?;
     module.add("RESPONSE_MEDIA_TYPE", hpke_http::RESPONSE_MEDIA_TYPE)?;
     module.add("KEY_RECORD_MEDIA_TYPE", hpke_http::KEY_RECORD_MEDIA_TYPE)?;
     module.add("MAX_KEY_RECORD_LEN", hpke_http::MAX_KEY_RECORD_LEN)?;
-    module.add("STREAM_DATA_LEN", hpke_http::STREAM_DATA_LEN)?;
     module.add("CONNECTION_FIELDS", CONNECTION_FIELDS)?;
+    module.add("METHODS", Method::ALL.map(Method::as_str))?;
     let defaults = Limits::default();
     module.add("DEFAULT_MAX_BODY_LEN", defaults.max_body_len)?;
     module.add("DEFAULT_MAX_HEADER_BYTES", defaults.max_header_bytes)?;
@@ -921,15 +837,15 @@ fn native_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeTrustedRoots>()?;
     module.add_class::<NativeServerKey>()?;
     module.add_class::<NativeClient>()?;
-    module.add_class::<NativeProtectedRequest>()?;
-    module.add_class::<NativeStreamRequestSealer>()?;
+    module.add_class::<NativeRequestWriter>()?;
+    module.add_class::<NativeResponseReader>()?;
     module.add_class::<NativeServer>()?;
-    module.add_class::<NativePreparsedStreamRequest>()?;
-    module.add_class::<NativeAuthenticatedStreamRequest>()?;
-    module.add_class::<NativeOpenedStreamRequest>()?;
+    module.add_class::<NativeStartReader>()?;
+    module.add_class::<NativeRequestStart>()?;
+    module.add_class::<NativeAuthenticated>()?;
+    module.add_class::<NativeRequestReader>()?;
     module.add_class::<NativeResponseRight>()?;
-    module.add_class::<NativeResponseOpener>()?;
-    module.add_class::<NativeResponseSealer>()?;
+    module.add_class::<NativeResponseWriter>()?;
     module.add_class::<NativeSseSplitter>()?;
     Ok(())
 }
@@ -958,39 +874,45 @@ mod tests {
         (Arc::new(Shared::new(Counted(drops.clone()))), drops)
     }
 
+    const CLOSED: Option<Refused> = Some(Refused::Closed);
+
     #[test]
-    fn keep_rules_and_consume() {
+    fn an_error_closes_the_object() {
         let (state, drops) = shared();
-        assert!(matches!(state.call(|_| true, |_| 1), Ok(1)));
-        assert!(!state.consumed());
-        assert!(matches!(state.call(|_| false, |_| 2), Ok(2)));
-        assert!(state.consumed());
+        assert_eq!(state.call(|_| Ok::<_, ()>(1)).ok(), Some(Ok(1)));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(state.call(|_| Err::<(), _>(2)).ok(), Some(Err(2)));
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert!(matches!(state.call(|_| true, |_| 3), Err(Refused::Closed)));
-        assert!(matches!(state.consume(|_| ()), Err(Refused::Closed)));
+        assert_eq!(state.call(|_| Ok::<_, ()>(3)).err(), CLOSED);
+        assert_eq!(state.consume(|_| ()).err(), CLOSED);
+    }
+
+    #[test]
+    fn a_call_can_give_the_state_back() {
+        let (state, drops) = shared();
+        assert_eq!(state.run(|state| (1, Some(state))).ok(), Some(1));
+        assert_eq!(state.run(|_| (2, None)).ok(), Some(2));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(state.run(|state| (3, Some(state))).err(), CLOSED);
     }
 
     #[test]
     fn a_second_call_during_a_call_is_busy() {
         let (state, _drops) = shared();
-        let inner = state.call(|_| true, |_| state.call(|_| true, |_| 0_u8).err());
-        assert!(matches!(inner, Ok(Some(Refused::Busy))));
-        assert!(!state.consumed());
+        let inner = state.call(|_| Ok::<_, ()>(state.call(|_| Ok::<_, ()>(0)).err()));
+        assert_eq!(inner.ok(), Some(Ok(Some(Refused::Busy))));
+        assert!(state.call(|_| Ok::<_, ()>(0)).is_ok());
     }
 
     #[test]
     fn close_during_a_call_drops_the_state_and_the_output() {
         let (state, drops) = shared();
-        let output = state.call(
-            |_| true,
-            |_| {
-                state.close();
-                "record"
-            },
-        );
-        assert!(matches!(output, Err(Refused::Closed)));
+        let output = state.call(|_| {
+            state.close();
+            Ok::<_, ()>("bytes")
+        });
+        assert_eq!(output.err(), CLOSED);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert!(state.consumed());
         state.close();
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
@@ -999,14 +921,11 @@ mod tests {
     fn a_panic_closes_the_object_and_drops_the_state() {
         let (state, drops) = shared();
         let unwound = catch_unwind(AssertUnwindSafe(|| {
-            let _ = state.call(|_| true, |_| -> u8 { panic!("injected engine panic") });
+            let _ = state.call(|_| -> Result<(), ()> { panic!("injected engine panic") });
         }));
         assert!(unwound.is_err());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert!(matches!(
-            state.call(|_| true, |_| 0_u8),
-            Err(Refused::Closed)
-        ));
+        assert_eq!(state.call(|_| Ok::<_, ()>(0)).err(), CLOSED);
         state.close();
         assert!(!state.slot.is_poisoned());
     }
@@ -1018,7 +937,7 @@ mod tests {
         let output = state.consume(|token| {
             drop(token);
             state.close();
-            Counted(output_drops.clone()) // as `admit` builds an opened request from the token
+            Counted(output_drops.clone()) // as `admit` builds its output from the state
         });
         assert!(matches!(output, Err(Refused::Closed)));
         assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -1036,8 +955,7 @@ mod tests {
         }));
         assert!(unwound.is_err());
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert!(state.consumed());
-        assert!(matches!(state.consume(|_| 0_u8), Err(Refused::Closed)));
+        assert_eq!(state.consume(|_| 0).err(), CLOSED);
         assert!(!state.slot.is_poisoned());
     }
 
@@ -1049,14 +967,11 @@ mod tests {
         let worker = {
             let (state, inside, closed) = (state.clone(), inside.clone(), closed.clone());
             thread::spawn(move || {
-                state.call(
-                    |_| true,
-                    |_| {
-                        inside.wait();
-                        closed.wait();
-                        "record"
-                    },
-                )
+                state.call(|_| {
+                    inside.wait();
+                    closed.wait();
+                    Ok::<_, ()>("bytes")
+                })
             })
         };
         inside.wait();

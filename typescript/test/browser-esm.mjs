@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
@@ -6,22 +7,22 @@ import {
   Client,
   Server,
   ServerKey,
+  StartReader,
   generateKeyPair,
   initialize,
   publicKeyFromPrivate,
 } from "../dist/browser.js";
 import { signedKey } from "./keys.mjs";
-import { openWhole, preparseWhole, readWhole } from "./whole-request.mjs";
+import { readReply, serverSteps } from "./whole-request.mjs";
 
-const KEY_ID = new TextEncoder().encode("primary-2026-09");
+const { admit, openRequest, readStart } = serverSteps(StartReader);
+
 const PSK = new TextEncoder().encode("a 32-byte minimum test credential!");
 const PSK_ID = new TextEncoder().encode("tenant-42");
-
-/** Read one JSON file of the shared test vectors. */
-const read = async (name) => JSON.parse(
-  await readFile(new URL(`../../rust/hpke-http/tests/vectors/${name}`, import.meta.url), "utf8"),
+const VECTORS = JSON.parse(
+  await readFile(new URL("../../rust/hpke-http/tests/vectors/protocol-v6.json", import.meta.url), "utf8"),
 );
-const hex = (value) => Uint8Array.from(Buffer.from(value, "hex"));
+const hex = (value) => new Uint8Array(Buffer.from(value, "hex"));
 
 test("browser ESM glue accepts explicit WASM bytes under Node", async () => {
   const wasm = await readFile(
@@ -29,82 +30,102 @@ test("browser ESM glue accepts explicit WASM bytes under Node", async () => {
   );
   await initialize(wasm);
 
-  const keys = generateKeyPair(KEY_ID);
+  const keys = generateKeyPair(9);
   const client = new Client(ServerKey.pinned(keys.publicKey), PSK, PSK_ID);
   const server = new Server(keys.privateKey, keys.publicKey);
-  const protectedRequest = client.protect({
-    method: "GET",
-    authority: "api.example.test",
-    path: "/health",
-  });
-  const opened = openWhole(server, protectedRequest.envelope, PSK);
-  assert.equal(opened.request.path, "/health");
-
-  const protectedResponse = opened.protectResponse({ status: 204 });
-  const response = protectedRequest.openResponse(protectedResponse);
-  assert.equal(response.status, 204);
-  assert.equal(response.body?.byteLength, 0);
-
+  const { bytes, reader } = client.protect({ method: "GET", authority: "api.example.test", path: "/health" });
+  const opened = openRequest(server, bytes, PSK);
+  assert.equal(opened.head.path, "/health");
+  assert.deepEqual(readReply(reader, opened.right.protect(204)), { status: 204, headers: [], body: new Uint8Array() });
   client.close();
   server.close();
 });
 
-test("browser WASM opens the fixed request and checks the fixed signed key", async (context) => {
+test("browser WASM checks the fixed signed key", async () => {
   await initialize();
-  const keys = await read("key-discovery-v3.json");
-  const corpus = await read("protocol-v4.json");
-  context.mock.method(Date, "now", () => corpus.issued_at_unix_s * 1000);
-  const record = hex(keys.record);
-  assert.deepEqual(ServerKey.fromRecord(record, [keys.root_public_key_pem]).keyId, hex(corpus.recipient_key_id));
-  assert.equal(publicKeyFromPrivate(keys.server_private_key_pem, hex(keys.key_id)), keys.server_public_key_pem);
-  assert.throws(() => publicKeyFromPrivate(keys.server_public_key_pem, hex(keys.key_id)), { code: "invalid_configuration" });
-  // Without the facade guard, the WASM glue reads the text "api" as the ID [0, 0, 0] and returns a file.
-  assert.throws(() => publicKeyFromPrivate(keys.server_private_key_pem, "api"), TypeError);
-  record[record.length - 1] ^= 1;
-  assert.throws(() => ServerKey.fromRecord(record, [keys.root_public_key_pem]), { code: "untrusted_key" });
-  const server = new Server(keys.server_private_key_pem, keys.key_record_pem);
-  const { preparsed, rest } = preparseWhole(server, hex(corpus.request_envelope));
-  const authenticated = preparsed.authenticate(hex(corpus.psk));
-  assert.deepEqual(authenticated.replayId, hex(corpus.intermediates.replay_id));
-  assert.deepEqual(readWhole(authenticated.admit({ accepted: true }), rest).request.body, hex(corpus.request.body));
-  // The same request in parts.
-  const parts = preparseWhole(server, hex(corpus.request_envelope)).preparsed.authenticate(hex(corpus.psk)).admit({ accepted: true });
-  const body = [];
-  for (let left = rest; left.length > 0;) {
-    const { consumed, record } = parts.feed(left);
-    if (record?.kind === "data") { body.push(...record.block); }
-    left = left.subarray(consumed);
+  const { keyId, privateKey, publicKey, record, root } = signedKey;
+  assert.equal(ServerKey.fromRecord(record, [root]).keyId, keyId);
+  assert.equal(publicKeyFromPrivate(privateKey, keyId), publicKey);
+  assert.throws(() => publicKeyFromPrivate(publicKey, keyId), { code: "invalid_configuration" });
+  // Without the facade guard, the WASM glue reads each of these as another ID and returns a file.
+  for (const wrong of ["api", 256 + keyId, keyId + 0.5]) {
+    assert.throws(() => publicKeyFromPrivate(privateKey, wrong), { code: "invalid_configuration" });
   }
-  assert.deepEqual(Uint8Array.from(body), hex(corpus.request.body));
-  parts.finishEof().close();
+  const changed = Uint8Array.from(record);
+  changed[changed.length - 1] ^= 1;
+  assert.throws(() => ServerKey.fromRecord(changed, [root]), { code: "untrusted_key" });
+});
+
+test("browser WASM opens each good frozen request", async (context) => {
+  await initialize();
+  let now = 0;
+  context.mock.method(Date, "now", () => now * 1000);
+  const server = new Server(signedKey.privateKey, signedKey.recordPem);
+  const good = VECTORS.requests.filter((entry) => entry.use === "http" && entry.result === "admitted" && entry.max_header_bytes === undefined);
+  assert.ok(good.length > 0);
+  // Some of them have zstd content from another writer.
+  assert.ok(VECTORS.cases.some((entry) => entry.request.decoded_content !== undefined));
+  for (const { name, now: time, encapsulated_request: wire, request } of good) {
+    now = time;
+    const { head, reader, rest } = admit(server, hex(wire), hex(VECTORS.psk));
+    assert.deepEqual([head.method, head.authority, head.path], [request.method, request.authority, request.path], name);
+    assert.deepEqual(head.headers.map((field) => [field.name, field.value]), request.fields, name);
+    const body = Buffer.concat([...reader.feed(rest), ...reader.finish()]);
+    assert.equal(createHash("sha256").update(body).digest("hex"), request.decoded_content_sha256, name);
+  }
   server.close();
 });
 
-test("browser WASM reads and writes zstd DATA", async (context) => {
+test("browser WASM reads and writes zstd content", async (context) => {
   await initialize();
-  const keys = await read("key-discovery-v3.json");
-  const corpus = await read("protocol-v4.json");
-  const compressed = corpus.compressed_request;
-  // A frozen request from another zstd writer: the WASM build must decode it.
-  const now = context.mock.method(Date, "now", () => compressed.issued_at_unix_s * 1000);
-  const fixed = new Server(keys.server_private_key_pem, keys.key_record_pem);
-  const opened = openWhole(fixed, hex(compressed.envelope), hex(corpus.psk));
-  assert.deepEqual(
-    opened.request.body,
-    new Uint8Array(compressed.clear_body_size).fill(compressed.clear_body_byte),
-  );
+  context.mock.method(Date, "now", () => 1_800_000_000 * 1000);
+  const fixed = new Server(signedKey.privateKey, signedKey.recordPem);
+  for (const { name, request, request_chunks: chunks, use } of VECTORS.cases) {
+    if (use !== "http") { continue; }
+    const opened = openRequest(fixed, hex(chunks.join("")), hex(VECTORS.psk));
+    assert.deepEqual(opened.body, hex(request.decoded_content ?? request.content), name);
+  }
   fixed.close();
-  now.mock.restore();
 
-  // A body that compresses well: the WASM writer must make the envelope shorter than the body.
-  const pair = generateKeyPair(KEY_ID);
+  // A body that compresses well: the WASM writer must make the message shorter than the body.
+  const pair = generateKeyPair(9);
   const client = new Client(ServerKey.pinned(pair.publicKey), PSK, PSK_ID);
   const server = new Server(pair.privateKey, pair.publicKey);
-  const body = new Uint8Array(16 * 1024).fill(0x41);
-  const protectedRequest = client.protect({ method: "POST", authority: "api.example.test", path: "/upload", body });
-  assert.ok(protectedRequest.envelope.byteLength < body.byteLength);
-  const admitted = openWhole(server, protectedRequest.envelope, PSK);
-  assert.deepEqual(admitted.request.body, body);
+  const body = new Uint8Array(200 * 1024).fill(0x41);
+  const { bytes, reader } = client.protect({ method: "POST", authority: "api.example.test", path: "/upload" }, body);
+  assert.ok(bytes.byteLength < body.byteLength);
+  const opened = openRequest(server, bytes, PSK);
+  assert.deepEqual(opened.body, body);
+  assert.deepEqual(readReply(reader, opened.right.protect(200, [], body)).body, body);
+  client.close();
+  server.close();
+});
+
+test("browser WASM protects an upload and events in parts", async () => {
+  await initialize();
+  const pair = generateKeyPair(9);
+  const client = new Client(ServerKey.pinned(pair.publicKey), PSK, PSK_ID);
+  const server = new Server(pair.privateKey, pair.publicKey);
+  const upload = client.begin({ method: "POST", authority: "api.example.test", path: "/upload" });
+  const { reader, right } = admit(server, upload.first, PSK);
+  assert.deepEqual([...reader.feed(upload.writer.push(PSK))], [PSK]);
+  assert.deepEqual([...reader.feed(upload.writer.finish()), ...reader.finish()], []);
+  const headers = [{ name: "content-type", value: "text/event-stream" }];
+  assert.throws(() => right.protect(200, headers), { code: "invalid_configuration" });
+  const { first, writer } = right.begin(200, headers);
+  assert.deepEqual([...upload.reader.feed(first)], [{ kind: "head", status: 200, headers }]);
+  const event = new TextEncoder().encode("data: one\n\n");
+  assert.deepEqual([...upload.reader.feed(writer.sealEvent(event))], [{ kind: "sse", bytes: event }]);
+  assert.deepEqual([...upload.reader.feed(writer.finish()), ...upload.reader.finish()], []);
+
+  // A refusal comes out of the WASM module as a text with the status and the reply.
+  const refused = client.protect({ method: "GET", authority: "api.example.test", path: "/" });
+  const authenticated = server.authenticate(readStart(refused.bytes).start, PSK);
+  assert.throws(() => authenticated.admit({ accepted: false }), (error) => {
+    assert.deepEqual([error.name, error.code, error.status], ["RefusalError", "replay_rejected", 409]);
+    assert.equal(readReply(refused.reader, error.reply).status, 409);
+    return true;
+  });
   client.close();
   server.close();
 });
@@ -118,13 +139,13 @@ test("browser WASM clears its copies of private keys and PSKs", async () => {
   });
   const inMemory = (text) => Buffer.from(wasm.memory.buffer).includes(text);
   const body = (pem) => pem.split("\n")[1];
-  const pair = glue.generateKeyPair(Uint8Array.of(1));
+  const pair = glue.generateKeyPair(1);
   const made = pair.private_key;
   pair.free();
   assert.equal(inMemory(body(made)), false);
   glue.publicKeyFromPrivate(privateKey, keyId);
   assert.equal(inMemory(body(privateKey)), false);
-  const accepted = [made, glue.publicKeyFromPrivate(made, Uint8Array.of(1))];
+  const accepted = [made, glue.publicKeyFromPrivate(made, 1)];
   const server = new glue.Server(privateKey, publicKey, accepted, new glue.Limits());
 
   // The allocator writes over the first bytes of a free block, so search for the end of the PSK.
@@ -136,9 +157,10 @@ test("browser WASM clears its copies of private keys and PSKs", async () => {
   newClient().free();
   assert.equal(inMemory(end), false);
   const client = newClient();
-  const start = client.begin_stream("GET", "api.example.test", "/", "[]", now).take_start();
+  const first = client.begin("GET", "api.example.test", "/", "[]", now).take_bytes();
   client.free();
-  server.preparse_stream(start).authenticate(server, psk, now).free();
+  const start = new glue.StartReader().feed(first);
+  server.authenticate(start, psk, now).free();
   assert.equal(inMemory(end), false);
 
   server.free();

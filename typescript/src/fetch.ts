@@ -1,16 +1,13 @@
-import { Client, HpkeError, ResponseOpener, ServerKey, checkTrustedRoots, maximumBodyLength, normalizeLimits, ownedBytes, requireFacts, stateError } from "./index.js";
-import type { CheckedRecord, Header, Limits, Method, ProtectedRequest, RequestHead, Response as PlaintextResponse, StreamFinishedRequest, StreamRequestSealer } from "./index.js";
-import { isMethod } from "./method.js";
+import { Client, HpkeError, ServerKey, checkTrustedRoots, maximumBodyLength, normalizeLimits, ownedBytes, requireFacts, stateError } from "./index.js";
+import type { Header, Limits, Method, RequestHead, ResponsePart, ResponseReader } from "./index.js";
 
-/** Media type of an outer protected request envelope. */
-export const REQUEST_MEDIA_TYPE = "message/hpke-http-request";
+/** Media type of the outer POST. */
+export const REQUEST_MEDIA_TYPE = "message/vnd.dualeai.hpke-http-req";
 
-/** Media type of an outer protected response envelope. */
-export const RESPONSE_MEDIA_TYPE = "message/hpke-http-response";
+/** Media type of the outer reply. */
+export const RESPONSE_MEDIA_TYPE = "message/vnd.dualeai.hpke-http-res";
 
 const MAX_BUFFER_CHUNK = 64 * 1024;
-// The first cut of a reply record. The browser module copies each cut, also the bytes after the record.
-const FIRST_FEED_CUT = 4 * 1024;
 const KEY_MEDIA_TYPE = "application/octet-stream";
 
 const FETCH_HIDDEN_RESPONSE_HEADERS = new Set(["set-cookie", "set-cookie2"]);
@@ -245,10 +242,13 @@ export interface HpkeFetchConfiguration {
 /** A Fetch-shaped client with checked live SSE and finite replies. */
 export interface HpkeFetch {
   /**
-   * Protect one logical request. Finite replies pass END and outer EOF before
-   * return. SSE returns after checked START. Each body block passes its own
-   * check before delivery. A bad record, transport failure, or EOF before END
-   * makes a later body read fail. Normal completion needs END and outer EOF.
+   * Protect one logical request. A finite reply is whole and checked before
+   * return. An SSE reply returns after its checked head. Each part of its body is
+   * checked before delivery, and an event can come in many parts. A changed part,
+   * a transport failure, or a cut body makes a later body read fail. The body ends
+   * normally only after its checked end.
+   *
+   * The server can reply before the end of an upload, for example to refuse the request. The upload then stops.
    *
    * `HpkeError` reports each failure: a wrong target, a failed key GET or
    * exchange, a body above a limit, a protocol failure, and, with
@@ -277,7 +277,7 @@ export interface HpkeFetch {
  * Fetch request input. It takes the server key from the endpoint: a shared
  * source gets one key for its lease, and a pin sends no GET. It sends one protected POST with a
  * byte body or a streamed body, based on the runtime and request size. It
- * checks START and returns a live `Response` for SSE. The platform's
+ * returns a live `Response` for SSE. The platform's
  * `Headers` implementation may combine repeated authenticated fields;
  * cookie-setting fields are omitted.
  * Use the low-level client when exact response field-list preservation matters.
@@ -348,16 +348,16 @@ export function createHpkeFetch(configuration: HpkeFetchConfiguration): HpkeFetc
     try {
       if (request.body !== null && isNodeRuntime() && supportsRequestStreaming()) {
         streamBody = request.body;
-        envelope = makeStreamEnvelope(requestClient.beginStream(head), request.body, signal, lease);
+        envelope = makeStreamEnvelope(requestClient.begin(head), request.body, signal, lease);
       } else if (request.body !== null && !isNodeRuntime()) {
         const inspected = await inspectBody(request.body, maxRequestLength, signal);
         if (inspected.kind === "complete") {
           finiteBody = inspected.body;
-          envelope = makeFiniteEnvelope(requestClient.protect({ ...head, body: inspected.body }));
+          envelope = makeFiniteEnvelope(requestClient.protect(head, inspected.body));
         } else if (supportsRequestStreaming()) {
           streamBody = inspected.reader;
           try {
-            envelope = makeStreamEnvelope(requestClient.beginStream(head), inspected.reader, signal, lease, inspected.read);
+            envelope = makeStreamEnvelope(requestClient.begin(head), inspected.reader, signal, lease, inspected.read);
           } catch (error: unknown) {
             if (!isExpiredKey(error)) { cancelReader(inspected.reader, error); }
             throw error;
@@ -369,7 +369,7 @@ export function createHpkeFetch(configuration: HpkeFetchConfiguration): HpkeFetc
       } else {
         const body = await readBodyBounded(request.body, maxRequestLength, signal);
         finiteBody = body;
-        envelope = makeFiniteEnvelope(requestClient.protect({ ...head, body }));
+        envelope = makeFiniteEnvelope(requestClient.protect(head, body));
       }
     } catch (error: unknown) {
       // The key can expire while the body arrives. A body in memory gets a new key below.
@@ -389,7 +389,7 @@ export function createHpkeFetch(configuration: HpkeFetchConfiguration): HpkeFetc
       lease = await keySource.getKey(signal);
       const fresh = new Client(lease.serverKey, psk, pskId, limits);
       try {
-        envelope = makeFiniteEnvelope(fresh.protect({ ...head, body: finiteBody }));
+        envelope = makeFiniteEnvelope(fresh.protect(head, finiteBody));
       } catch (error: unknown) {
         throw isExpiredKey(error) ? expired : error;
       } finally {
@@ -410,28 +410,18 @@ export function createHpkeFetch(configuration: HpkeFetchConfiguration): HpkeFetc
       }
       validateOuterResponse(outerResponse);
       if (outerResponse.body === null) {
-        throw new HpkeError("malformed_envelope", "response START is missing");
+        throw new HpkeError("malformed_envelope", "the reply has no body");
       }
-      const pump = new RecordPump(outerResponse.body, envelope.intoOpener(), signal);
+      const pump = new ReplyPump(outerResponse.body, envelope, signal);
       try {
         const first = await pump.next();
-        if (first?.kind !== "start") {
-          throw new HpkeError("malformed_envelope", "response START is missing");
+        if (first === undefined || first.kind === "sse") {
+          throw new HpkeError("malformed_envelope", "the reply has no head");
         }
-        const webHeaders = headersToWeb(first.headers);
-        if (first.mode === "finite") {
-          while (await pump.next() !== undefined) {
-            // The native opener keeps the finite body until checked END and outer EOF.
-          }
-          const finite = pump.finiteResponse;
-          if (finite === undefined) {
-            throw new HpkeError("malformed_envelope", "finite response body is missing");
-          }
+        const init = { status: first.status, headers: headersToWeb(first.headers) };
+        if (first.kind === "finite") {
           pump.close();
-          return new globalThis.Response(
-            responseHasBody(method, finite.status) ? toArrayBuffer(finite.body ?? new Uint8Array()) : null,
-            { status: finite.status, headers: webHeaders },
-          );
+          return new globalThis.Response(responseHasBody(method, first.status) ? toArrayBuffer(first.body) : null, init);
         }
         const clear = new ReadableStream<Uint8Array>({
           start(controller) {
@@ -439,15 +429,14 @@ export function createHpkeFetch(configuration: HpkeFetchConfiguration): HpkeFetc
           },
           async pull(controller) {
             try {
-              let record = await pump.next();
-              while (record?.kind === "end") { record = await pump.next(); }
-              if (record === undefined) {
+              const part = await pump.next();
+              if (part === undefined) {
                 controller.close();
                 pump.close();
-              } else if (record.kind === "sse_data") {
-                controller.enqueue(record.block);
+              } else if (part.kind === "sse") {
+                controller.enqueue(part.bytes);
               } else {
-                throw new HpkeError("malformed_envelope", "invalid SSE record order");
+                throw new HpkeError("malformed_envelope", "the reply has two heads");
               }
             } catch (error: unknown) {
               pump.close(error);
@@ -457,13 +446,14 @@ export function createHpkeFetch(configuration: HpkeFetchConfiguration): HpkeFetc
             pump.close(reason);
           },
         });
-        return new globalThis.Response(clear, { status: first.status, headers: webHeaders });
+        return new globalThis.Response(clear, init);
       } catch (error: unknown) {
         pump.close(error);
         throw error;
       }
-    } finally {
-      envelope.close();
+    } catch (error: unknown) {
+      envelope.close(error);
+      throw error;
     }
   };
 
@@ -559,24 +549,22 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   return true;
 }
 
+/** One protected request and the reader of its reply. */
 interface RequestEnvelope {
   readonly body: Uint8Array | ReadableStream<Uint8Array>;
-  intoOpener(): ResponseOpener;
+  readonly reply: ResponseReader;
+  /** The error that ended the body, if there is one. */
   failure(): unknown;
+  /** Stop the upload, if it still runs, and close the reader of the reply. */
   close(reason?: unknown): void;
 }
 
-function makeFiniteEnvelope(protectedRequest: ProtectedRequest): RequestEnvelope {
-  return {
-    body: protectedRequest.envelope,
-    intoOpener: () => protectedRequest.intoOpener(),
-    failure: () => undefined,
-    close: () => protectedRequest.close(),
-  };
+function makeFiniteEnvelope({ bytes, reader }: ReturnType<Client["protect"]>): RequestEnvelope {
+  return { body: bytes, reply: reader, failure: () => undefined, close: () => reader.close() };
 }
 
 function makeStreamEnvelope(
-  writer: StreamRequestSealer,
+  { first, writer, reader: reply }: ReturnType<Client["begin"]>,
   /** A body, or the reader of a browser body that the adapter already holds. */
   source: ReadableStream<Uint8Array> | ReadableStreamDefaultReader<Uint8Array>,
   signal: AbortSignal,
@@ -589,57 +577,42 @@ function makeStreamEnvelope(
     reader = "getReader" in source ? source.getReader() : source;
   } catch (error: unknown) {
     writer.close();
+    reply.close();
     throw error;
   }
   let part: Uint8Array<ArrayBufferLike> = new Uint8Array();
   let offset = 0;
-  let finished: StreamFinishedRequest | undefined;
-  let closed = false;
-  let startQueued = false;
+  let stopped = false;
+  let firstSent = false;
   let failed: unknown;
   let controllerRef: ReadableStreamDefaultController<Uint8Array> | undefined;
-  const close = (reason?: unknown): void => {
-    if (closed) { return; }
-    closed = true;
+  // The reply can come before the end of the upload, so a stop of the upload does not close its reader.
+  const stop = (reason?: unknown): void => {
+    if (stopped) { return; }
+    stopped = true;
     signal.removeEventListener("abort", onAbort);
     writer.close();
-    finished?.close();
     requestCancel(reader, reason);
     if (read !== undefined) { reader.releaseLock(); }
-    if (reason !== undefined) {
-      controllerRef?.error(reason);
-    }
+    // This has no effect after the end of the body.
+    controllerRef?.error(reason ?? stateError());
   };
-  const onAbort = (): void => close(abortReason(signal));
+  const onAbort = (): void => stop(abortReason(signal));
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       controllerRef = controller;
     },
     async pull(controller) {
       try {
-        if (!startQueued) {
+        if (!firstSent) {
           if (!lease.valid()) {
-            throw new HpkeError("discovery_expired", "key lifetime ended before protected POST START");
+            throw new HpkeError("discovery_expired", "key lifetime ended before protected POST");
           }
-          startQueued = true;
-          controller.enqueue(writer.start);
+          firstSent = true;
+          controller.enqueue(first);
           return;
         }
-        while (true) {
-          if (offset < part.byteLength) {
-            const remaining = part.subarray(offset);
-            const result = writer.push(remaining);
-            if (result.consumed > remaining.byteLength ||
-                (result.consumed === 0 && result.record === undefined)) {
-              throw new HpkeError("malformed_envelope", "request writer made no progress");
-            }
-            offset += result.consumed;
-            if (result.record !== undefined) {
-              controller.enqueue(result.record);
-              return;
-            }
-            continue;
-          }
+        while (offset >= part.byteLength) {
           const queued = read?.shift();
           if (queued !== undefined) {
             part = queued;
@@ -647,15 +620,10 @@ function makeStreamEnvelope(
             continue;
           }
           const next = await reader.read();
-          // TODO: An abort during the upload can reject with state_consumed, not with the reason of the signal.
-          // onAbort closes this envelope, so this check throws state_consumed and failure() keeps it. The
-          // caller throws failure() first, because Fetch gives a body error only as a TypeError. Check
-          // the signal before this check. Source: https://fetch.spec.whatwg.org/#dom-global-fetch
-          if (closed) { throw stateError(); }
           throwIfAborted(signal);
+          if (stopped) { throw stateError(); }
           if (next.done) {
-            finished = writer.finish();
-            controller.enqueue(finished.end);
+            controller.enqueue(writer.finish());
             controller.close();
             reader.releaseLock();
             return;
@@ -663,26 +631,27 @@ function makeStreamEnvelope(
           part = next.value;
           offset = 0;
         }
+        const cut = part.subarray(offset, offset + MAX_BUFFER_CHUNK);
+        offset += cut.byteLength;
+        controller.enqueue(writer.push(cut));
       } catch (error: unknown) {
         failed = error;
-        close(error);
+        stop(error);
       }
     },
-    cancel: close,
-    // With 0, pull and its lease check run only when the transport asks for START.
+    cancel: stop,
+    // With 0, pull and its lease check run only when the transport asks for the first bytes.
   }, { highWaterMark: 0 });
   signal.addEventListener("abort", onAbort, { once: true });
   if (signal.aborted) { onAbort(); }
   return {
     body,
+    reply,
     failure: () => failed,
-    intoOpener() {
-      if (finished === undefined) {
-        throw new HpkeError("network_error", "outer transport ended before the request body");
-      }
-      return finished.intoOpener();
+    close(reason) {
+      stop(reason);
+      reply.close();
     },
-    close,
   };
 }
 
@@ -791,6 +760,8 @@ async function sendEnvelope(
         accept: RESPONSE_MEDIA_TYPE,
         "cache-control": "no-store",
         "content-type": REQUEST_MEDIA_TYPE,
+        // Asks a proxy to pass each part on at once. Source: https://www.rfc-editor.org/rfc/rfc10036.html
+        incremental: "?1",
       },
       body: envelope instanceof ReadableStream ? envelope : toArrayBuffer(envelope),
       cache: "no-store",
@@ -816,6 +787,7 @@ function validateOuterResponse(response: globalThis.Response): void {
     refuse(response.body, new HpkeError(
       "outer_status",
       `protected endpoint returned outer status ${String(response.status)}`,
+      { statusCode: response.status },
     ));
   }
   const contentType = response.headers.get("content-type")?.trim().toLowerCase();
@@ -831,20 +803,19 @@ function validateOuterResponse(response: globalThis.Response): void {
   }
 }
 
-class RecordPump {
+/** Reads the outer reply and gives its checked parts. It owns the envelope: the upload ends with the reply. */
+class ReplyPump {
   readonly #reader: ReadableStreamDefaultReader<Uint8Array>;
-  readonly #opener: ResponseOpener;
+  readonly #envelope: RequestEnvelope;
   readonly #signal: AbortSignal;
-  #pending: Uint8Array = new Uint8Array();
-  #offset = 0;
-  #cut = FIRST_FEED_CUT;
+  #parts: Generator<ResponsePart, void, undefined> | undefined;
+  #ended = false;
   #closed = false;
-  public finiteResponse: PlaintextResponse | undefined;
   public onAbort: ((reason: unknown) => void) | undefined;
 
-  public constructor(body: ReadableStream<Uint8Array>, opener: ResponseOpener, signal: AbortSignal) {
+  public constructor(body: ReadableStream<Uint8Array>, envelope: RequestEnvelope, signal: AbortSignal) {
     this.#reader = body.getReader();
-    this.#opener = opener;
+    this.#envelope = envelope;
     this.#signal = signal;
     signal.addEventListener("abort", this.#abort, { once: true });
     if (signal.aborted) { this.#abort(); }
@@ -855,41 +826,24 @@ class RecordPump {
     this.close(reason);
   };
 
-  public async next(): Promise<CheckedRecord | undefined> {
-    if (this.#closed) {
-      throw this.#signal.aborted ? abortReason(this.#signal) : stateError();
-    }
+  /** Give the next checked part, or `undefined` after the checked end of the reply. */
+  public async next(): Promise<ResponsePart | undefined> {
     while (true) {
-      if (this.#offset < this.#pending.byteLength) {
-        const end = Math.min(this.#offset + this.#cut, this.#pending.byteLength);
-        const { consumed, record } = this.#opener.feed(this.#pending.subarray(this.#offset, end));
-        // A record that needs more bytes gets a cut twice as long, up to 64 KiB.
-        this.#cut = record === undefined && this.#offset + consumed === end ? Math.min(this.#cut * 2, MAX_BUFFER_CHUNK) : FIRST_FEED_CUT;
-        this.#offset += consumed;
-        if (record !== undefined) {
-          return record;
-        }
-        if (consumed === 0) {
-          throw new HpkeError("malformed_envelope", "record reader made no progress");
-        }
-        continue;
-      }
-      this.#pending = new Uint8Array();
-      this.#offset = 0;
+      throwIfAborted(this.#signal);
+      if (this.#closed) { throw stateError(); }
+      const part = this.#parts?.next();
+      if (part?.done === false) { return part.value; }
+      if (this.#ended) { return undefined; }
       let result: ReadableStreamReadResult<Uint8Array>;
       try {
         result = await this.#reader.read();
       } catch (error: unknown) {
-        if (this.#signal.aborted) { throw abortReason(this.#signal); }
-        throw new HpkeError("network_error", "protected Fetch response body failed", { cause: error });
+        throwIfAborted(this.#signal);
+        throw this.#envelope.failure()
+          ?? new HpkeError("network_error", "protected Fetch response body failed", { cause: error });
       }
-      if (this.#signal.aborted) { throw abortReason(this.#signal); }
-      if (this.#closed) { throw stateError(); }
-      if (result.done) {
-        this.finiteResponse = this.#opener.finishEof();
-        return undefined;
-      }
-      this.#pending = result.value;
+      this.#ended = result.done;
+      this.#parts = result.done ? this.#envelope.reply.finish() : this.#envelope.reply.feed(result.value);
     }
   }
 
@@ -898,9 +852,9 @@ class RecordPump {
     this.#closed = true;
     this.#signal.removeEventListener("abort", this.#abort);
     if (reason !== undefined) { this.onAbort?.(reason); }
-    this.#opener.close();
     requestCancel(this.#reader, reason);
     this.#reader.releaseLock();
+    this.#envelope.close(reason);
   }
 }
 
@@ -909,8 +863,12 @@ function responseHasBody(method: Method, status: number): boolean {
 }
 
 function copyEndToEndHeaders(headers: Headers): readonly Header[] {
-  requireIdentityContentCoding(headers.get("content-encoding"), "logical request");
-  const excluded = new Set(["accept-encoding", "content-length", ...requireFacts().connectionFields]);
+  const coding = headers.get("content-encoding");
+  if (coding !== null && coding.split(",").some((name) => name.trim().toLowerCase() !== "identity")) {
+    throw new HpkeError("inner_content_encoding", "logical request supports only identity content coding");
+  }
+  // The engine writes content-encoding itself.
+  const excluded = new Set(["accept-encoding", "content-encoding", "content-length", ...requireFacts().connectionFields]);
   for (const option of headers.get("connection")?.split(",") ?? []) {
     const name = option.trim().toLowerCase();
     if (name !== "") {
@@ -928,11 +886,6 @@ function copyEndToEndHeaders(headers: Headers): readonly Header[] {
 }
 
 function headersToWeb(fields: readonly Header[]): Headers {
-  for (const field of fields) {
-    if (field.name === "content-encoding") {
-      requireIdentityContentCoding(field.value, "authenticated response");
-    }
-  }
   try {
     const headers = new globalThis.Headers();
     for (const field of fields) {
@@ -950,21 +903,9 @@ function headersToWeb(fields: readonly Header[]): Headers {
   }
 }
 
-function requireIdentityContentCoding(value: string | null, message: string): void {
-  if (
-    value !== null &&
-    value.split(",").some((coding) => coding.trim().toLowerCase() !== "identity")
-  ) {
-    throw new HpkeError(
-      "inner_content_encoding",
-      `${message} supports only identity content coding`,
-    );
-  }
-}
-
 function parseMethod(value: string): Method {
-  if (isMethod(value)) {
-    return value;
+  if (requireFacts().methods.includes(value)) {
+    return value as Method;
   }
   throw new HpkeError("unsupported_method", "request method is not supported by hpke-http");
 }

@@ -20,7 +20,7 @@ from tests.local_keys import record_body
 
 
 def _key(*, use_for_s: int = 60) -> ServerKey:
-    keys = make_local_keys(b"key", use_for_s=use_for_s)
+    keys = make_local_keys(use_for_s=use_for_s)
     return ServerKey.from_record(record_body(keys), [keys.root_public_key])
 
 
@@ -69,8 +69,8 @@ async def test_failed_get_clears_singleflight_for_next_caller() -> None:
     try:
         with pytest.raises(TransportError, match="GET failed"):
             await source.get()
-        assert (await source.get()).server_key.key_id == b"key"
-        assert (await source.get()).server_key.key_id == b"key"
+        assert (await source.get()).server_key.key_id == 0
+        assert (await source.get()).server_key.key_id == 0
         assert calls == 2
     finally:
         await source.aclose()
@@ -105,7 +105,7 @@ def test_a_bad_get_timeout_makes_no_http_client(library: str, monkeypatch: pytes
     def record(*_args: object, **_options: object) -> None:
         made.append(library)
 
-    roots = [make_local_keys(b"timeout-key").root_public_key]
+    roots = [make_local_keys().root_public_key]
     with pytest.raises(ValueError, match="positive and finite"):
         if library == "aiohttp":
             monkeypatch.setattr(aiohttp_adapter.aiohttp, "ClientSession", record)

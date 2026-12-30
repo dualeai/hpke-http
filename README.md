@@ -28,7 +28,7 @@ share. As with HTTPS, message sizes, timing, and IP addresses stay visible: see
 - Send JSON, forms, files, and byte streams through one HTTPS endpoint. Each side
   compresses bodies with zstd when that makes them smaller.
 - Read complete replies after all checks pass, or live server-sent events (SSE)
-  one checked block at a time.
+  as they arrive, each part checked.
 - Use the same Rust engine from Python, TypeScript, and Rust. All three use the
   same message format and run the same checks.
 
@@ -36,7 +36,7 @@ share. As with HTTPS, message sizes, timing, and IP addresses stay visible: see
 | --- | --- | --- | --- |
 | [Python](https://github.com/dualeai/hpke-http/blob/main/python/README.md) | Async HTTPX and aiohttp adapters | ASGI middleware for Starlette and FastAPI | Make, sign, and check keys |
 | [TypeScript](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md) | Fetch function for Node.js and browsers | `Server` API for your own HTTP server | Make server key pairs |
-| [Rust](https://docs.rs/hpke-http/5/hpke_http/) | `Client` API for your own HTTP client | `Server` API for your own HTTP server | Make, sign, and check keys |
+| [Rust](https://docs.rs/hpke-http/6/hpke_http/) | `Client` API for your own HTTP client | `Server` API for your own HTTP server | Make, sign, and check keys |
 
 Each package also has the low-level `Client` and `Server` API for your own HTTP stack.
 
@@ -47,12 +47,14 @@ Each package also has the low-level `Client` and `Server` API for your own HTTP 
   checks in full before you read it. WebSockets, CONNECT tunnels, and other live
   reply formats are not supported.
 - App fields: the path cannot hold an encoded slash (`%2F`), or a `.` or `..`
-  segment. Header values use only printable ASCII and tab. Trailers are not
-  supported. See the [field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#logical-http-checks).
+  segment. Header values use only printable ASCII and tab. Trailers, and a
+  `Content-Encoding` of your app, are not supported. See the [field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#logical-http-checks).
 - Limits: each side refuses a request, a reply or a field that is too large. See the
   [limit table](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits).
-- Size: HPKE adds about 1.8 KB to a small request, and about 120 bytes to a finite
-  reply. The signed server key that clients fetch is about 6.4 KB.
+- Size: HPKE adds about 1.8 KB to a small request, about 90 bytes to a small finite
+  reply, and about 30 bytes to each SSE event. The signed server key that clients fetch
+  is about 6.4 KB.
+- CPU: a small call takes about 0.2 ms on each side, measured on an Apple Silicon Mac.
 - Credentials and redirects: send app authorization, such as a bearer token, in the
   app headers. The adapters keep no cookies and do not follow redirects: you get the
   3xx reply.
@@ -61,20 +63,20 @@ Each package also has the low-level `Client` and `Server` API for your own HTTP 
 
 | Task | Install | Guide |
 | --- | --- | --- |
-| Try client and server on one computer | `python -m pip install 'hpke-http[httpx,fastapi]~=5.1'` | [Python demo](https://github.com/dualeai/hpke-http/blob/main/python/README.md#run-a-local-round-trip) |
-| Call from Python | `python -m pip install 'hpke-http[httpx]~=5.1'`, or `[aiohttp]` | [HTTPX](https://github.com/dualeai/hpke-http/blob/main/python/README.md#send-requests-with-httpx), [aiohttp](https://github.com/dualeai/hpke-http/blob/main/python/README.md#send-requests-with-aiohttp) |
-| Serve from Python | `python -m pip install 'hpke-http[fastapi]~=5.1'` | [ASGI app](https://github.com/dualeai/hpke-http/blob/main/python/README.md#protect-an-asgi-app) |
-| Call from Node.js or a browser, or serve from Node.js | `npm install '@dualeai/hpke-http@^5.1.0'` | [First call](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#send-a-request-and-read-its-reply), [upload](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#upload-a-file-or-body-stream), [SSE](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#read-an-sse-reply), [low-level server](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#low-level-server) |
-| Use your own HTTP stack in Rust | `cargo add hpke-http@5.1` | [Full call](https://docs.rs/hpke-http/5/hpke_http/#complete-transaction), [streamed upload](https://docs.rs/hpke-http/5/hpke_http/#streamed-upload), [key signing](https://docs.rs/hpke-http/5/hpke_http/signing/), [HTTP fields](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#https-binding) |
+| Try client and server on one computer | `python -m pip install 'hpke-http[httpx,fastapi]~=6.0'` | [Python demo](https://github.com/dualeai/hpke-http/blob/main/python/README.md#run-a-local-round-trip) |
+| Call from Python | `python -m pip install 'hpke-http[httpx]~=6.0'`, or `[aiohttp]` | [HTTPX](https://github.com/dualeai/hpke-http/blob/main/python/README.md#send-requests-with-httpx), [aiohttp](https://github.com/dualeai/hpke-http/blob/main/python/README.md#send-requests-with-aiohttp) |
+| Serve from Python | `python -m pip install 'hpke-http[fastapi]~=6.0'` | [ASGI app](https://github.com/dualeai/hpke-http/blob/main/python/README.md#protect-an-asgi-app) |
+| Call from Node.js or a browser, or serve from Node.js | `npm install '@dualeai/hpke-http@^6.0.0'` | [First call](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#send-a-request-and-read-its-reply), [upload](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#upload-a-file-or-body-stream), [SSE](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#read-an-sse-reply), [low-level server](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#low-level-server) |
+| Use your own HTTP stack in Rust | `cargo add hpke-http@6.0` | [Examples](https://docs.rs/hpke-http/6/hpke_http/), [key signing](https://docs.rs/hpke-http/6/hpke_http/signing/), [HTTP fields](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#https-binding) |
 
-To move from version 4, read [how to move](#move-from-version-4): version 5 cannot
-talk to version 4.
+To move from an older version, read [how to move](#move-from-an-older-version):
+version 6 cannot talk to it.
 
 ### Build and runtime support
 
 | Package | Supported runtime |
 | --- | --- |
-| Rust | Rust 1.100 or newer, and a C compiler. On `wasm32`, there is no `signing` module. In a browser, the clock does not work: use the calls that end with `_at`, and give the time. The [build notes](https://docs.rs/hpke-http/5/hpke_http/#c-code-and-aws-lc) give the tools for `wasm32`, and tell why a client must not use the `fips` feature of `aws-lc-rs`. |
+| Rust | Rust 1.100 or newer, and a C compiler. On `wasm32`, there is no `signing` module. In a browser, the clock does not work: use the calls that end with `_at`, and give the time. The [build notes](https://docs.rs/hpke-http/6/hpke_http/#c-code-and-aws-lc) give the tools for `wasm32`, and tell why a client must not use the `fips` feature of `aws-lc-rs`. |
 | Python | CPython 3.11–3.14 on Linux and macOS; see [platform and wheel support](https://github.com/dualeai/hpke-http/blob/main/python/README.md#runtime-support) |
 | TypeScript | Node.js 24 and 26 on Linux and macOS, and browsers; see [browser requirements and entry points](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#runtime-support) |
 
@@ -95,7 +97,8 @@ server key with GET at the same URL. Browsers from another origin also send
 OPTIONS: see the [CORS rules](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#browser-cors).
 
 The client returns the app status: an app 404 arrives inside an outer 200 reply.
-If the outer status is not 200, the client raises an error.
+If the outer status is not 200, the client raises an error. The server library can
+also refuse a call with an encrypted reply: see [refusals](#refusals-of-the-server).
 
 ## Use the library
 
@@ -103,7 +106,8 @@ For a real service, you need five things:
 
 - **Root key:** signs your server keys. Clients hold its public part.
 - **Server key:** clients encrypt to it. The signed public part is the **key record**;
-  the server gives it to clients.
+  the server gives it to clients. Each server key has a **key ID**, a public number
+  from 0 to 255.
 - **PSK** (pre-shared key): a secret that a client and the server share. It
   authenticates the client. It needs at least 32 bytes of entropy; use 48 random
   bytes. Give each client its own PSK: then you can remove one client and keep the
@@ -119,26 +123,27 @@ or 330 seconds slow.
 ### Make the keys
 
 Install the Python package to get the key command:
-`python -m pip install 'hpke-http~=5.1'`. The command needs no network. Use it for
+`python -m pip install 'hpke-http~=6.0'`. The command needs no network. Use it for
 services in all three languages, or use the
-[`signing` module](https://docs.rs/hpke-http/5/hpke_http/signing/) in Rust code. Run
-`root` and `sign` on an offline computer, and `server` where you keep server secrets:
+[`signing` module](https://docs.rs/hpke-http/6/hpke_http/signing/) in Rust code. Run
+`root` and `sign` on an offline computer, and `server` where you keep server secrets.
+The number after `server` is the key ID:
 
 ```sh
 python -m hpke_http.keys root root-2026
-python -m hpke_http.keys server api-2026
+python -m hpke_http.keys server 7
 python -m hpke_http.keys sign --root root-2026.private.pem \
-    --server api-2026.public.pem --expires 2030-01-01
-python -m hpke_http.keys show api-2026.record.pem --roots root-2026.public.pem
+    --server server-7.public.pem --expires 2030-01-01
+python -m hpke_http.keys show server-7.record.pem --roots root-2026.public.pem
 ```
 
 | File | Secret | Where it goes |
 | --- | --- | --- |
 | `root-2026.private.pem` | Yes | Offline, encrypted, with a second copy. Never on a server. |
 | `root-2026.public.pem` | No | In each client, as part of its code. Never fetch it at run time. |
-| `api-2026.private.pem` | Yes | Secret store of the server |
-| `api-2026.public.pem` | No | Offline computer, for `sign`. Also in clients that pin the key. |
-| `api-2026.record.pem` | No | Server, next to its private key |
+| `server-7.private.pem` | Yes | Secret store of the server |
+| `server-7.public.pem` | No | Offline computer, for `sign`. Also in clients that pin the key. |
+| `server-7.record.pem` | No | Server, next to its private key |
 
 The command writes clear text files. Then:
 
@@ -152,7 +157,8 @@ The command writes clear text files. Then:
 To make a lost server public key file again, call `public_key_from_private` (Python
 and Rust) or `publicKeyFromPrivate` (TypeScript) with the private key file and the
 ID of that key. This needs no root key. For a key change, make a new pair: a new ID
-alone does not make a new key.
+alone does not make a new key. Use an ID again only after you deleted the old private
+key with this ID.
 
 ### Server duties
 
@@ -160,15 +166,13 @@ These rules are for each server, in any language:
 
 - **Replay store:** reserve each replay ID in one atomic step, for all workers and
   endpoints that accept the same server keys and PSKs. Only the first caller
-  succeeds. Keep the ID until its deadline, even across restarts. Refuse the request
-  if the store fails or gives no clear answer.
+  succeeds. Keep the ID until its deadline plus the largest clock difference between
+  the workers and the store, even across restarts. Refuse the request if the store
+  fails or gives no clear answer.
 - **Whole request first:** call the app only after the whole encrypted request
   passes its checks and the HTTP body ends. Check the app's host, port, and path
   before the call. The Python middleware does all of this except the path check:
   the routes of your app decide on the path.
-- **Content coding** (low-level API): the engine keeps an app `Content-Encoding`
-  field and does not decode the body. Refuse a coding other than identity, or
-  decode the body yourself.
 - **Clear calls:** decide which routes accept calls without HPKE. Enforce HTTPS and
   the permissions of each route. The Python middleware gives your app no mark of
   HPKE, so refuse clear calls before the middleware.
@@ -177,9 +181,13 @@ These rules are for each server, in any language:
   pass the checks of the other.
 - **Proxies:** do not cache outer GET and POST replies, keep their content types, and
   disable HTTP compression. For live SSE, disable buffering and set idle timeouts.
-  A proxy cannot check the encrypted path, headers, or body: check them in the app.
-- **Resources:** limit concurrent uploads, time, and temporary disk use. See the
-  [upload storage of the Python middleware](https://github.com/dualeai/hpke-http/blob/main/python/README.md#limits-and-upload-storage).
+  Both sides send `Incremental: ?1`, which asks a proxy not to buffer, but not every
+  proxy obeys it. A proxy cannot check the encrypted path, headers, or body: check them in the app.
+- **Resources:** limit concurrent uploads, time, and temporary disk use. In the engine,
+  an open upload from a client of this library holds about 0.6 MB of memory on the server
+  and 1.2 MB on the client. A client with other code can make the server hold about 9 MB.
+  An open SSE reply with small events holds about 1 KB on the server and 60 KB on the
+  client. See the [upload storage of the Python middleware](https://github.com/dualeai/hpke-http/blob/main/python/README.md#limits-and-upload-storage).
 
 ### Retry safety
 
@@ -251,8 +259,9 @@ the old ID.
 
 ## Error codes
 
-These codes are the same in each language. A failed call gives one in `code`. TypeScript has one
-error class, `HpkeError`; Python names its error types in its guide.
+These codes are the same in each language. A failed call gives one in `code`. The guides name the
+error types of [Python](https://github.com/dualeai/hpke-http/blob/main/python/README.md#troubleshooting) and
+[TypeScript](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#errors-and-lifecycle).
 
 | `code` | Cause and check |
 | --- | --- |
@@ -265,19 +274,16 @@ error class, `HpkeError`; Python names its error types in its guide.
 | `expired_key` | The end date of the record passed: check the client clock, then sign and install a new record. A low-level client from a record also gives it when its lease ends: make a new client from a new GET. |
 | `unsupported_key_record` | The record has another record format or key type. Check that the endpoint runs the same major version. |
 | `network_error` | The POST or its reply failed or timed out. The app may have run: read [retry safety](#retry-safety) before a new call. |
-| `outer_status` 400 | The server gives the same 400 for a wrong PSK, key, or message, and for a broken limit, so a caller cannot learn which check failed. It writes no log. Check the PSK and its ID, that the server still accepts the key, and the limits. |
-| `outer_status` 409 | The clock of the client or the server is wrong, or the replay callback did not accept the request or answered too late. |
-| `outer_status` 415 | The POST lost its `Content-Type`, or a proxy added a content coding. |
-| `outer_status` 421 | The host and port of the app URL differ from `expected_authority`, or without it from the `Host` header that reaches the server. Check if a proxy changes `Host`. |
-| `outer_status` 500 | The app sent no valid reply. For example, the reply is over `max_body_len`, has a `Content-Encoding`, or is SSE with a status other than 200. |
-| `outer_status` 503 | A callback, the server clock, or the temporary storage failed, or the middleware is closed. Log errors in your callbacks: the middleware does not. |
+| `outer_status` | The outer status is not 200, so the reply is not encrypted. See [refusals](#refusals-of-the-server). |
 | `outer_content_type` | A proxy or another app answered the POST. Check the endpoint path. |
 | `outer_content_encoding` | Disable HTTP compression in the proxy. |
-| `inner_content_encoding` | The app request or reply has a `Content-Encoding`. Send the body without one. |
+| `inner_content_encoding` | The app request has a `Content-Encoding`. Send the body without one. |
 | `invalid_inner_response`, `request_too_large` | TypeScript only: Fetch cannot hold the reply, or the body is too large to send from memory. |
-| `malformed_envelope`, `unsupported_version`, `unsupported_suite` | The message cannot be read, or ended before its last record. A proxy can cut a long reply: check its time limits. |
-| `authentication_failed`, `invalid_credential`, `unknown_recipient_key` | The message changed on the way, or the PSK or the server key is wrong. |
-| `replay_rejected`, `invalid_request_time`, `replay_decision_mismatch` | Low-level servers: the replay or time check failed. |
+| `malformed_envelope` | The message cannot be read, or ended before its last chunk. A proxy can cut a long reply: check its time limits. |
+| `authentication_failed` | The message changed on the way, or the PSK or the server key is wrong. |
+| `unknown_recipient_key`, `unsupported_suite` | Low-level servers: the request names a key ID or a cipher suite that the server does not have. |
+| `invalid_credential` | Low-level servers: the PSK that your code found has less than 32 bytes, or equals its ID. |
+| `replay_rejected`, `invalid_request_time` | Low-level servers: the replay or time check failed. |
 | `unsupported_method` | The app method is not one of the [supported methods](#supported-http-behavior). Write it in capitals. |
 | `invalid_configuration` | Pass the text of a key file, not its path. The two server files must belong together. Check the PSK, its ID, and the limits. A field of the app request that is not valid also gives this code, such as a path with `%2F`. |
 | `limit_exceeded` | Set compatible limits on both sides. |
@@ -285,7 +291,32 @@ error class, `HpkeError`; Python names its error types in its guide.
 | `clock_unavailable`, `entropy_unavailable`, `crypto_failure`, `native_error` | The platform or the native module failed. |
 | `initialization_failed` | TypeScript only: `initialize()` did not complete, or the native module is of another version. Check the WASM asset URL and the CSP. |
 
-The status values are those of the Python middleware; a proxy can return its own.
+### Refusals of the server
+
+A server cannot encrypt a reply before it opened the start of the request. So these
+refusals have a plain outer status and no body, and the client raises `outer_status`:
+
+| Outer status | Cause and check |
+| --- | --- |
+| 400 | The server cannot read the start of the message. Check that both sides run the same major version, that a proxy does not change the body, and that the endpoint URL reaches the server with no query. |
+| 415 | The POST lost its `Content-Type`, or a proxy added a content coding. |
+| 422 | The start does not open. The server gives the same 422 for an unknown PSK ID, a wrong PSK, a wrong or unknown server key, and changed bytes, so a caller cannot learn which check failed. Check the PSK and its ID, and that the server still accepts the key. |
+| 503 | The PSK callback, the clock, or the random source of the server failed, or the middleware is closed. |
+
+Each later refusal is an encrypted reply with no app fields. Your code gets it as a
+normal reply, so it looks like a reply of your app with the same status:
+
+| Status of the reply | Cause and check |
+| --- | --- |
+| 400 | The request is over a limit, was cut, or has a field that is not valid. Check the limits of both sides. |
+| 400 with an `application/problem+json` body | The clock of the client or the server is wrong. |
+| 409 | The replay callback did not accept the request, or answered too late. |
+| 421 | The host and port of the app URL differ from `expected_authority`, or without it from the `Host` header that reaches the server. Check if a proxy changes `Host`. |
+| 500 | The app sent no valid reply. For example, the reply is over `max_body_len`, has a `Content-Encoding`, or is SSE with a status other than 200. |
+| 503 | The replay callback or the temporary storage failed. |
+
+The two tables are for the Python middleware; a proxy can return its own outer status.
+The middleware writes no log for a refusal: log errors in your callbacks.
 
 ## What observers can see
 
@@ -298,7 +329,7 @@ the request.
 | App method, path, query, headers, and body | Encrypted | Encrypted |
 | App reply status, headers, and body | Encrypted | Encrypted |
 | Outer HTTP path, method, headers, and status | Visible | Encrypted by HTTPS |
-| Key ID, PSK ID, request time, other public protocol fields, and the signed server key | Visible | Encrypted by HTTPS |
+| Key ID, PSK ID, other public protocol fields, and the signed server key | Visible | Encrypted by HTTPS |
 | Lengths and count of encrypted message parts | Visible | Inside HTTPS encryption |
 | Connection IP addresses, byte volume, and timing | Visible | Visible |
 
@@ -313,10 +344,11 @@ Observers can also learn this:
 
 - **Size and timing:** the format adds no padding. Message sizes and timing can
   help an observer guess the operation.
-- **Compression:** each side compresses bodies and SSE blocks with zstd, but not
-  headers. No option turns this off. If one body or block holds a secret and text
+- **Compression:** each side compresses bodies and SSE events with zstd, but not
+  headers. No option turns this off. A whole request body or finite reply is one
+  unit; each SSE event is a unit of its own. If one unit holds a secret and text
   from an attacker, its encrypted size can help the attacker guess the secret. Keep
-  the two in different requests, replies, or SSE blocks.
+  the two in different requests, replies, or SSE events.
 - **Clear data:** the client and the server hold clear data and secrets. Keep
   credentials, decrypted URLs, and bodies out of logs. Protect temporary upload
   storage.
@@ -362,26 +394,21 @@ drafts and RFC 10073, and with a second cryptography library: see the
 **Review status:** no outside reviewer has checked hpke-http, and it uses no
 FIPS-validated module.
 
-## Move from version 4
+## Move from an older version
 
-Version 4 has two weak points. A proxy can replace the server key when the client
-fetches it, and a quantum computer could break its key exchange. In both cases, only
-the PSK protects saved requests. Version 5 fixes both weak points. It cannot talk to
-version 4, and version 4 keys do not work in it.
+Version 6 replaces the own message format of the older versions with Oblivious HTTP
+(RFC 9458) in its chunked form, and Binary HTTP (RFC 9292). It cannot talk to an older
+version, and its key files and key records are new. Version 4 also has two weak points:
+a proxy can replace the server key when the client fetches it, and a quantum computer
+could break its key exchange.
 
-Version 5 packages use the message format hpke-http/4 and HHKD v3 key records. These
-format names are not package versions.
-
-1. [Make the keys](#make-the-keys).
-2. Run version 5 in a second process on a new path, for example `/protected5`.
-   Keep version 4 on its path.
-3. Update the clients to version 5. Give them the new path, a new PSK, and the
+1. [Make the keys](#make-the-keys), the root key too.
+2. Run version 6 in a second process on a new path, for example `/protected6`.
+   Keep the older version on its path.
+3. Update the clients to version 6. Give them the new path, a new PSK, and the new
    root public key.
-4. When the old path gets no more calls, stop version 4 and delete its private key.
-   Keep the version 4 PSKs secret.
-
-The [5.0.0 release notes](https://github.com/dualeai/hpke-http/releases/tag/v5.0.0)
-list each API change, the new error codes, and the install rules for Node.js.
+4. When the old path gets no more calls, stop the older version and delete its private
+   key. Keep the old PSKs secret.
 
 ## Development
 

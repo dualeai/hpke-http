@@ -3,51 +3,96 @@
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, HeaderField, Limits, Method, Request, RequestHead, Response,
+    Error, HARD_MAX_ID_LEN, HeaderField, Limits, Method, RequestHead, Response, ServerKey,
     bhttp::{self, END},
-    chunk::{ChunkOpener, ChunkSealer, Splitter},
+    chunk::{ChunkOpener, ChunkSealer, Splitter, fill},
     coding::{MIN_BODY, UploadWriter, compress_body},
     content::{Content, MessageReader},
-    crypto::Active,
-    date,
-    engine::validate_credential,
+    date::{self, unix_time_seconds},
     envelope::{RESPONSE_NONCE_LEN, ReplySecret, info, write_header},
-    hpke::{self, Opener},
+    hpke::{self, MIN_PSK_LEN, Opener},
     message::{self, ReplyContent, decode_error},
-    record::fill,
 };
 
-pub(crate) struct Client {
-    key: hpke::PublicKey<Active>,
-    key_id: u8,
+/// A client with one server key and one PSK.
+pub struct Client {
+    key: ServerKey,
     psk: Zeroizing<Vec<u8>>,
     psk_id: Vec<u8>,
     limits: Limits,
 }
 
+opaque_debug!(Client, RequestWriter, ResponseReader);
+
+/// Check the settings of a client before it has a server key.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidConfiguration`] if [`Client::new`] refuses these values.
+pub fn check_client(psk: &[u8], psk_id: &[u8], limits: Limits) -> Result<(), Error> {
+    if psk_id.is_empty()
+        || psk_id.len() > HARD_MAX_ID_LEN
+        || psk.len() < MIN_PSK_LEN
+        || psk == psk_id
+    {
+        return Err(Error::InvalidConfiguration);
+    }
+    limits.validate().map(|_| ())
+}
+
 impl Client {
-    pub(crate) fn new(
-        key: hpke::PublicKey<Active>,
-        key_id: u8,
+    /// Make a client.
+    ///
+    /// `psk` has at least 32 secret random bytes: use 48, as the server key has that strength. The
+    /// client clears it from memory when you drop the client. `psk_id` has 1 to 255 bytes, is public,
+    /// and cannot be the PSK.
+    ///
+    /// Each call that starts a request gives [`Error::ExpiredKey`] after the use time or the end date of
+    /// a key from a key record. Get a new record then.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfiguration`] for a bad PSK, PSK ID or limit.
+    pub fn new(
+        key: ServerKey,
         psk: Vec<u8>,
         psk_id: Vec<u8>,
         limits: Limits,
     ) -> Result<Self, Error> {
         let psk = Zeroizing::new(psk);
-        validate_credential(&psk, &psk_id)?;
-        let limits = limits.validate()?;
+        check_client(&psk, &psk_id, limits)?;
         Ok(Self {
             key,
-            key_id,
             psk,
             psk_id,
             limits,
         })
     }
 
-    /// Start an upload. Gives the first bytes of the body too. They hold the whole head, so the server
-    /// can refuse the request before the upload.
-    pub(crate) fn begin_at(
+    /// Start an upload at the time of the platform clock. Gives the writer of the body, the reader of
+    /// the reply, and the first bytes of the outer body.
+    ///
+    /// The first bytes hold the whole head, so the server can refuse the request before the upload. Read
+    /// the reply also while you send.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfiguration`] or [`Error::LimitExceeded`] for a bad head,
+    /// [`Error::ExpiredKey`] for an old key, and an error of the clock, the random source or the crypto
+    /// library.
+    pub fn begin(
+        &self,
+        head: &RequestHead,
+    ) -> Result<(RequestWriter, ResponseReader, Vec<u8>), Error> {
+        self.begin_at(head, unix_time_seconds()?)
+    }
+
+    /// [`Self::begin`] at a Unix time that you give.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::begin`].
+    pub fn begin_at(
         &self,
         head: &RequestHead,
         now_unix_s: u64,
@@ -58,11 +103,7 @@ impl Client {
             return Err(Error::LimitExceeded);
         }
         let coded = length.is_none_or(|length| length >= MIN_BODY as u64);
-        let text = self.head(
-            (head.method, &head.authority, &head.path, &head.headers),
-            coded,
-            now_unix_s,
-        )?;
+        let text = self.head(head, coded, now_unix_s)?;
         let coding = coded.then(UploadWriter::new).transpose()?;
         let (sealer, reader, first) = self.seal(head.method, &text, false)?;
         let upload = Upload {
@@ -74,48 +115,60 @@ impl Client {
         Ok((RequestWriter(Some(upload)), reader, first))
     }
 
-    /// Protect one whole request.
-    pub(crate) fn protect_at(
+    /// Protect one whole request at the time of the platform clock. Gives the outer body and the reader of
+    /// the reply.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::begin`], also for a body that is too long or that does not have the size in
+    /// `content-length`.
+    pub fn protect(
         &self,
-        request: &Request,
+        head: &RequestHead,
+        body: &[u8],
+    ) -> Result<(Vec<u8>, ResponseReader), Error> {
+        self.protect_at(head, body, unix_time_seconds()?)
+    }
+
+    /// [`Self::protect`] at a Unix time that you give.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::protect`].
+    pub fn protect_at(
+        &self,
+        head: &RequestHead,
+        body: &[u8],
         now_unix_s: u64,
     ) -> Result<(Vec<u8>, ResponseReader), Error> {
-        let body_len = request.body.len();
-        if body_len > self.limits.max_body_len || body_len as u64 > self.limits.max_request_bytes {
+        if body.len() > self.limits.max_body_len
+            || body.len() as u64 > self.limits.max_request_bytes
+        {
             return Err(Error::LimitExceeded);
         }
-        if message::content_length(&request.headers)?
-            .is_some_and(|length| length != body_len as u64)
+        if message::content_length(&head.headers)?.is_some_and(|length| length != body.len() as u64)
         {
             return Err(Error::InvalidConfiguration);
         }
-        let coded = compress_body(&request.body);
-        let mut text = self.head(
-            (
-                request.method,
-                &request.authority,
-                &request.path,
-                &request.headers,
-            ),
-            coded.is_some(),
-            now_unix_s,
-        )?;
-        bhttp::write_content(&mut text, coded.as_ref().unwrap_or(&request.body));
+        let coded = compress_body(body);
+        let mut text = self.head(head, coded.is_some(), now_unix_s)?;
+        bhttp::write_content(&mut text, coded.as_deref().unwrap_or(body));
         text.extend_from_slice(&END);
-        let (_, reader, body) = self.seal(request.method, &text, true)?;
+        let (_, reader, body) = self.seal(head.method, &text, true)?;
         Ok((body, reader))
     }
 
-    fn head(
-        &self,
-        (method, authority, path, headers): (Method, &[u8], &[u8], &[HeaderField]),
-        zstd: bool,
-        now_unix_s: u64,
-    ) -> Result<Vec<u8>, Error> {
-        message::validate_target(method, authority, path, self.limits)?;
+    fn head(&self, head: &RequestHead, zstd: bool, now_unix_s: u64) -> Result<Vec<u8>, Error> {
+        self.key.check_time(now_unix_s)?;
+        message::validate_target(head.method, &head.authority, &head.path, self.limits)?;
         let date = Some(date::write(now_unix_s)?);
-        let fields = message::sent_fields(headers, date, zstd, self.limits)?;
-        bhttp::write_request(method.as_bytes(), authority, path, message::pairs(&fields))
+        let fields = message::sent_fields(&head.headers, date, zstd, self.limits)?;
+        bhttp::write_request(
+            head.method.as_bytes(),
+            &head.authority,
+            &head.path,
+            message::pairs(&fields),
+        )
     }
 
     /// Make a new encapsulation, and seal the first text of the message.
@@ -125,9 +178,9 @@ impl Client {
         text: &[u8],
         last: bool,
     ) -> Result<(ChunkSealer, ResponseReader, Vec<u8>), Error> {
-        let header = write_header(self.key_id, &self.psk_id);
+        let header = write_header(self.key.key_id(), &self.psk_id);
         let psk = (self.psk.as_slice(), self.psk_id.as_slice());
-        let (enc, sealer, exporter) = hpke::sender(&self.key, &info(&header), psk)?;
+        let (enc, sealer, exporter) = hpke::sender(&self.key.key, &info(&header), psk)?;
         let mut out = [&header[..], &enc].concat();
         let mut sealer = ChunkSealer::new(sealer);
         sealer.seal(text, last, &mut out)?;
@@ -138,7 +191,7 @@ impl Client {
 }
 
 /// Writes the body of an upload. After an error it writes no more.
-pub(crate) struct RequestWriter(Option<Upload>);
+pub struct RequestWriter(Option<Upload>);
 
 struct Upload {
     sealer: ChunkSealer,
@@ -150,8 +203,16 @@ struct Upload {
 }
 
 impl RequestWriter {
-    /// Gives the protected bytes of the whole part. Send them at once: the server can read all of them.
-    pub(crate) fn push(&mut self, part: &[u8]) -> Result<Vec<u8>, Error> {
+    /// Gives the protected bytes of the whole part, or none for an empty part. Send them at once: the
+    /// server can read all of them.
+    ///
+    /// Each call has a cost of its own, so join parts of a few bytes before.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::LimitExceeded`] for more bytes than the `content-length` or the limit permits,
+    /// [`Error::InvalidConfiguration`] for a closed writer, and [`Error::CryptoFailure`].
+    pub fn push(&mut self, part: &[u8]) -> Result<Vec<u8>, Error> {
         let mut upload = self.0.take().ok_or(Error::InvalidConfiguration)?;
         let out = upload.write(part, false)?;
         self.0 = Some(upload);
@@ -159,7 +220,12 @@ impl RequestWriter {
     }
 
     /// Gives the last bytes. Without them the server refuses the request.
-    pub(crate) fn finish(self) -> Result<Vec<u8>, Error> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfiguration`] for fewer bytes than the `content-length`, and for a closed
+    /// writer.
+    pub fn finish(self) -> Result<Vec<u8>, Error> {
         let mut upload = self.0.ok_or(Error::InvalidConfiguration)?;
         if upload.exact && upload.left != 0 {
             return Err(Error::InvalidConfiguration);
@@ -192,25 +258,28 @@ impl Upload {
     }
 }
 
+/// The head of an SSE reply.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ResponseHead {
+pub struct ResponseHead {
+    /// HTTP status, 200.
     pub status: u16,
+    /// Fields in their order.
     pub headers: Vec<HeaderField>,
 }
 
 /// What a reader gives of a reply.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) enum ResponsePart {
+pub enum ResponsePart {
     /// The head of an SSE reply.
     Head(ResponseHead),
-    /// Clear bytes of an event stream, cut at any place.
+    /// Clear bytes of an event stream. An event can come in many parts.
     Sse(Vec<u8>),
     /// A whole reply. It comes only after the end of the body.
     Finite(Response),
 }
 
 /// Reads the reply to one request, from body parts of any size. After an error it reads no more.
-pub(crate) struct ResponseReader {
+pub struct ResponseReader {
     state: State,
     method: Method,
     limits: Limits,
@@ -238,13 +307,22 @@ impl ResponseReader {
 
     /// Use bytes of `input`. Gives the next part, or `None` when it needs more bytes. Call it until `None`,
     /// also if `input` is empty.
-    pub(crate) fn feed(&mut self, input: &mut &[u8]) -> Result<Option<ResponsePart>, Error> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::AuthenticationFailed`], [`Error::MalformedEnvelope`] or [`Error::LimitExceeded`] for
+    /// a reply that is not good.
+    pub fn feed(&mut self, input: &mut &[u8]) -> Result<Option<ResponsePart>, Error> {
         self.step(|reader, state| reader.next(state, input))
     }
 
-    /// The end of the body. Gives the next part, or `None` when the whole reply is good. Call it until
-    /// `None`.
-    pub(crate) fn finish(&mut self) -> Result<Option<ResponsePart>, Error> {
+    /// The end of the outer body. Gives the next part, or `None` when the whole reply is good. Call it until
+    /// `None`. Do not call it for a body that a lost connection cut.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::feed`], also for a reply without its end.
+    pub fn finish(&mut self) -> Result<Option<ResponsePart>, Error> {
         self.step(|reader, state| match state {
             State::Nonce(..) => Err(Error::MalformedEnvelope),
             State::Chunk0(splitter, mut opener) => {

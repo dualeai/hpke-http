@@ -450,7 +450,8 @@ The engine checks these logical message rules:
   304, where it is metadata. Status 204 forbids it and 205 permits only zero, also in a reply
   to HEAD. A socket request
   and its 200 reply have none (RFC 9110, section 8.6, for the reply; **[own O9]** for the
-  request). HEAD and status 204, 205, or 304 have no response content.
+  request). A client ignores one in that reply (RFC 9110, section 9.3.6). HEAD and status 204,
+  205, or 304 have no response content.
 
 The adapters also drop transport-only fields before protection.
 

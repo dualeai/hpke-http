@@ -6,13 +6,14 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::{
-    Error, HeaderField, Limits, Method, Request, RequestHead, Response,
-    client::{Client, ResponseHead, ResponsePart, ResponseReader},
-    corpus_tests::hex,
+    Admitted, Authenticated, Client, Error, HeaderField, Limits, Method, Refusal, RequestHead,
+    RequestReader, Response, ResponseHead, ResponsePart, ResponseReader, Server, ServerKey,
+    StartReader,
     crypto::{Active, Backend, tests::without_entropy},
     envelope::ReplySecret,
-    hpke,
-    server::{Admitted, Authenticated, Refusal, RequestReader, Server, StartReader},
+    pem::{self, KeyFileKind},
+    public_key_from_private,
+    vectors::hex,
 };
 
 const NOW: u64 = 1_800_000_000;
@@ -74,17 +75,22 @@ fn limits(entry: &Value) -> Limits {
     }
 }
 
+/// The private key file and the public key file of a seed.
+fn key_files(seed: &[u8], key_id: u8) -> (String, String) {
+    let private = pem::encode(KeyFileKind::ServerPrivate, &[&[0, 0x51], seed].concat());
+    let public = public_key_from_private(&private, key_id).unwrap();
+    (private.to_string(), public)
+}
+
 /// A client and a server with the key and the PSK of the vectors.
 fn pair(limits: Limits) -> (Client, Server) {
-    let seed = hex(&VECTORS["server_private_seed"]).try_into().unwrap();
-    let (private, public) = hpke::key_pair::<Active>(&seed).unwrap();
-    assert_eq!(public, hex(&VECTORS["public_key"]));
-    let public = hpke::PublicKey::from_bytes(&public).unwrap();
     let key_id = u8::try_from(VECTORS["key_id"].as_u64().unwrap()).unwrap();
+    let (private, public) = key_files(&hex(&VECTORS["server_private_seed"]), key_id);
     let (psk, psk_id) = (hex(&VECTORS["psk"]), hex(&VECTORS["psk_id"]));
+    let key = ServerKey::pinned(&public).unwrap();
     (
-        Client::new(public, key_id, psk, psk_id, limits).unwrap(),
-        Server::new(vec![(key_id, private)], limits).unwrap(),
+        Client::new(key, psk, psk_id, limits).unwrap(),
+        Server::new(&private, &public, limits).unwrap(),
     )
 }
 
@@ -194,7 +200,7 @@ fn serve(
         right,
     } = start.admit_with(accepted, || Ok(now)).map_err(refused)?;
     let refuse = |status| {
-        let reply = right.protect(status, &[], b"").map_err(|(error, _)| error);
+        let reply = right.protect(status, &[], b"").map_err(Error::from);
         (status, Some(reply.unwrap()))
     };
     let authority = String::from_utf8(head.authority.to_ascii_lowercase()).unwrap();
@@ -324,7 +330,7 @@ fn both_sides_read_the_frozen_exchanges() {
                 let written = request
                     .right
                     .protect(response.status, &fields, &response.body);
-                assert_eq!(written.map_err(|(error, _)| error), Ok(reply));
+                assert_eq!(written.map_err(Error::from), Ok(reply));
             } else {
                 let mut left = &clear[..];
                 for digest in list(expected, "events_sha256") {
@@ -345,17 +351,6 @@ fn head(method: Method, fields: &[(&str, &str)]) -> RequestHead {
         authority: b"api.example.test".to_vec(),
         path: b"/items?a=1".to_vec(),
         headers: headers(fields),
-    }
-}
-
-fn whole(method: Method, fields: &[(&str, &str)], body: &[u8]) -> Request {
-    let head = head(method, fields);
-    Request {
-        method,
-        authority: head.authority,
-        path: head.path,
-        headers: head.headers,
-        body: body.to_vec(),
     }
 }
 
@@ -384,8 +379,8 @@ fn whole_calls_round_trip() {
             ("content-length", size.as_str()),
             ("x-a", "2"),
         ];
-        let request = whole(Method::Post, &sent, &body);
-        let (wire, mut reader) = client.protect_at(&request, NOW).unwrap();
+        let request = head(Method::Post, &sent);
+        let (wire, mut reader) = client.protect_at(&request, &body, NOW).unwrap();
         let (mut opened, rest) = admit(&server, &wire, 1000);
         let clear = read_request(&mut opened.reader, rest, 1000);
         assert_eq!(clear.as_ref(), Ok(&body));
@@ -397,7 +392,7 @@ fn whole_calls_round_trip() {
 
         let fields = headers(&sent);
         let reply = opened.right.protect(201, &fields, &body);
-        let reply = reply.map_err(|(error, _)| error).unwrap();
+        let reply = reply.map_err(Error::from).unwrap();
         // The head has less than 1000 bytes.
         assert_eq!(reply.len() < body.len(), coded && body.len() > 1000);
         let response = read_finite(&mut reader, &reply, 1000);
@@ -436,7 +431,7 @@ fn replies_with_no_content_round_trip() {
         ),
         (Method::Get, 200, &[("Upper", "")], false),
     ] {
-        let (wire, mut reader) = client.protect_at(&whole(method, &[], b""), NOW).unwrap();
+        let (wire, mut reader) = client.protect_at(&head(method, &[]), b"", NOW).unwrap();
         let (opened, _) = admit(&server, &wire, usize::MAX);
         let fields = headers(fields);
         let right = match opened.right.protect(status, &fields, b"") {
@@ -452,12 +447,12 @@ fn replies_with_no_content_round_trip() {
             }
         };
         // The host can still send another reply.
-        let reply = right.protect(500, &[], b"").map_err(|(error, _)| error);
+        let reply = right.protect(500, &[], b"").map_err(Error::from);
         assert_eq!(read_finite(&mut reader, &reply.unwrap(), 1).status, 500);
     }
     // Content in a reply that has none.
     for (method, status) in [(Method::Head, 200), (Method::Get, 204), (Method::Get, 304)] {
-        let (wire, _) = client.protect_at(&whole(method, &[], b""), NOW).unwrap();
+        let (wire, _) = client.protect_at(&head(method, &[]), b"", NOW).unwrap();
         let (opened, _) = admit(&server, &wire, usize::MAX);
         assert!(opened.right.protect(status, &[], b"a").is_err());
     }
@@ -495,15 +490,24 @@ fn an_upload_goes_out_part_by_part() {
         }
         // A reply can come before the end of the upload.
         let reply = opened.right.protect(200, &[], b"early");
-        let reply = reply.map_err(|(error, _)| error).unwrap();
+        let reply = reply.map_err(Error::from).unwrap();
         assert_eq!(read_finite(&mut reply_reader, &reply, 5).body, b"early");
         let mut wire = &writer.finish().unwrap()[..];
         assert_eq!(opened.reader.feed(&mut wire), Ok(None));
         assert_eq!(opened.reader.finish(), Ok(None));
         assert_eq!(opened.reader.finish(), Ok(None));
     }
-    // An upload with no content, and a short one that is not coded.
-    for (fields, body) in [(&[][..], &b""[..]), (&[("content-length", "3")], b"abc")] {
+    // An upload with no content, and the sizes at which zstd starts.
+    let text = [b'a'; 64];
+    for (fields, body, got) in [
+        (&[][..], &b""[..], &[][..]),
+        (
+            &[("content-length", "63")],
+            &text[..63],
+            &[("content-length", "63")],
+        ),
+        (&[("content-length", "64")], &text, &[]),
+    ] {
         let upload = client.begin_at(&head(Method::Post, fields), NOW).unwrap();
         let (mut writer, _, mut wire) = upload;
         wire.extend(writer.push(body).unwrap());
@@ -511,7 +515,7 @@ fn an_upload_goes_out_part_by_part() {
         for cut in CUTS {
             let (mut opened, rest) = admit(&server, &wire, cut);
             assert_eq!(read_request(&mut opened.reader, rest, cut).unwrap(), body);
-            assert_eq!(opened.head.headers, with_date(fields));
+            assert_eq!(opened.head.headers, with_date(got));
         }
     }
 }
@@ -526,8 +530,19 @@ fn an_upload_has_the_size_that_it_names() {
     let begin = |fields: &[(&str, &str)]| client.begin_at(&head(Method::Post, fields), NOW);
     let too_long = begin(&[("content-length", "101")]).err();
     assert_eq!(too_long, Some(Error::LimitExceeded));
-    let result = client.protect_at(&whole(Method::Post, &[], &[0; 101]), NOW);
-    assert_eq!(result.err(), Some(Error::LimitExceeded));
+    // A body that the client holds whole has both limits.
+    for (max_body_len, max_request_bytes) in [(100, 1000), (1000, 100)] {
+        let (client, _) = pair(Limits {
+            max_body_len,
+            max_request_bytes,
+            ..Limits::default()
+        });
+        for (size, valid) in [(100, true), (101, false)] {
+            let result = client.protect_at(&head(Method::Post, &[]), &vec![0; size], NOW);
+            let expected = (!valid).then_some(Error::LimitExceeded);
+            assert_eq!(result.err(), expected);
+        }
+    }
     for (length, max) in [(None, 100), (Some("100"), 100), (Some("63"), 63)] {
         let fields: Vec<_> = length
             .map(|value| ("content-length", value))
@@ -546,8 +561,8 @@ fn an_upload_has_the_size_that_it_names() {
     // The limit of the server counts the clear bytes.
     let (client, _) = pair(Limits::default());
     for (size, result) in [(100, Ok(vec![b'a'; 100])), (101, Err(Error::LimitExceeded))] {
-        let request = whole(Method::Post, &[], &vec![b'a'; size]);
-        let (wire, _) = client.protect_at(&request, NOW).unwrap();
+        let request = head(Method::Post, &[]);
+        let (wire, _) = client.protect_at(&request, &vec![b'a'; size], NOW).unwrap();
         let (mut opened, rest) = admit(&server, &wire, 7);
         let read = read_request(&mut opened.reader, rest, 7);
         assert_eq!(read, result);
@@ -563,8 +578,8 @@ fn a_host_can_read_the_whole_body() {
     };
     let body = [noise(150_000), vec![b'a'; 150_000]].concat();
     let (client, _) = pair(Limits::default());
-    let request = whole(Method::Post, &[], &body);
-    let (wire, _) = client.protect_at(&request, NOW).unwrap();
+    let request = head(Method::Post, &[]);
+    let (wire, _) = client.protect_at(&request, &body, NOW).unwrap();
     for (max, result) in [
         (body.len(), Ok(&body)),
         (body.len() - 1, Err(Error::LimitExceeded)),
@@ -605,11 +620,11 @@ fn events_go_out_one_by_one() {
         ("x-a", "b"),
     ]);
     for count in 0..=events.len() {
-        let request = whole(Method::Get, &[], b"");
+        let request = head(Method::Get, &[]);
         for cut in CUTS {
-            let (wire, mut reader) = client.protect_at(&request, NOW).unwrap();
+            let (wire, mut reader) = client.protect_at(&request, b"", NOW).unwrap();
             let (opened, _) = admit(&server, &wire, usize::MAX);
-            let begun = opened.right.begin(200, &fields).map_err(|(error, _)| error);
+            let begun = opened.right.begin(200, &fields).map_err(Error::from);
             let (mut writer, first) = begun.unwrap();
             let head = reader.feed(&mut &first[..]).unwrap();
             let expected = ResponseHead {
@@ -631,6 +646,8 @@ fn events_go_out_one_by_one() {
                 assert!(clear == *event);
             }
             let end = writer.finish().unwrap();
+            // After an event, the last chunk has only its length, the end of the message, and the tag.
+            assert_eq!(end.len() == 1 + 2 + 16, count > 0);
             // A stream with no end is an error.
             assert_eq!(reader.feed(&mut &end[..]), Ok(None));
             assert_eq!(reader.finish(), Ok(None));
@@ -638,6 +655,39 @@ fn events_go_out_one_by_one() {
             assert_eq!(reader.feed(&mut &b"a"[..]), Err(Error::MalformedEnvelope));
         }
     }
+}
+
+/// The limit of the client counts the clear bytes of a finite reply, and not those of an event stream.
+#[test]
+fn the_client_limits_a_finite_reply() {
+    let limits = Limits {
+        max_body_len: 100,
+        ..Limits::default()
+    };
+    let (client, _) = pair(limits);
+    let (_, server) = pair(Limits::default());
+    let call = || {
+        let request = head(Method::Get, &[]);
+        let (wire, reader) = client.protect_at(&request, b"", NOW).unwrap();
+        (admit(&server, &wire, usize::MAX).0.right, reader)
+    };
+    for (size, valid) in [(100, true), (101, false)] {
+        for body in [vec![b'a'; size], noise(size)] {
+            let (right, mut reader) = call();
+            let reply = right.protect(200, &[], &body).map_err(Error::from).unwrap();
+            let result = read_reply(&mut reader, &reply, 7).map(|parts| parts.2.unwrap().body);
+            assert_eq!(result, valid.then_some(body).ok_or(Error::LimitExceeded));
+        }
+    }
+    let (right, mut reader) = call();
+    let sse = headers(&[("content-type", "text/event-stream")]);
+    let (mut writer, mut wire) = right.begin(200, &sse).map_err(Error::from).unwrap();
+    for _ in 0..20 {
+        wire.extend(writer.seal_event(b"data: a\n\n").unwrap());
+    }
+    wire.extend(writer.finish().unwrap());
+    let (_, clear, _) = read_reply(&mut reader, &wire, 7).unwrap();
+    assert_eq!(clear, b"data: a\n\n".repeat(20));
 }
 
 #[test]
@@ -649,7 +699,7 @@ fn an_event_stream_has_its_own_writer() {
     let (client, server) = pair(limits);
     let right = || {
         let (wire, reader) = client
-            .protect_at(&whole(Method::Get, &[], b""), NOW)
+            .protect_at(&head(Method::Get, &[]), b"", NOW)
             .unwrap();
         (admit(&server, &wire, usize::MAX).0.right, reader)
     };
@@ -680,7 +730,7 @@ fn an_event_stream_has_its_own_writer() {
         (b"data: a", Error::MalformedEnvelope),
     ] {
         let (right, mut reader) = right();
-        let begun = right.begin(200, &sse).map_err(|(error, _)| error);
+        let begun = right.begin(200, &sse).map_err(Error::from);
         let (mut writer, first) = begun.unwrap();
         let good = writer.seal_event(b"data: a\n\n").unwrap();
         assert_eq!(writer.seal_event(event), Err(error));
@@ -693,9 +743,39 @@ fn an_event_stream_has_its_own_writer() {
         assert_eq!(parts, 2);
         assert_eq!(reader.finish(), Err(Error::MalformedEnvelope));
     }
-    let Err((Error::LimitExceeded, _)) = right().0.protect(200, &[], &[0; 11]) else {
+    let Err((Error::LimitExceeded, right)) = right().0.protect(200, &[], &[0; 11]) else {
         unreachable!()
     };
+    assert!(right.protect(200, &[], &[0; 10]).is_ok());
+}
+
+#[test]
+fn a_client_checks_its_settings_and_its_target() {
+    let (_, public) = key_files(&[1; 32], 7);
+    for (psk, psk_id, valid) in [
+        (&[1; 32][..], &b"a"[..], true),
+        (&[1; 31], b"a", false),
+        (&[1; 32], b"", false),
+        (&[1; 32], &[2; 255], true),
+        (&[1; 32], &[2; 256], false),
+        (&[1; 32], &[1; 32], false),
+    ] {
+        let expected = (!valid).then_some(Error::InvalidConfiguration);
+        let checked = crate::client::check_client(psk, psk_id, Limits::default());
+        assert_eq!(checked.err(), expected);
+        let key = ServerKey::pinned(&public).unwrap();
+        let client = Client::new(key, psk.to_vec(), psk_id.to_vec(), Limits::default());
+        assert_eq!(client.err(), expected);
+    }
+    let (client, _) = pair(Limits::default());
+    let mut request = head(Method::Get, &[]);
+    request.path = b"items".to_vec();
+    for result in [
+        client.protect_at(&request, b"", NOW).err(),
+        client.begin_at(&request, NOW).err(),
+    ] {
+        assert_eq!(result, Some(Error::InvalidConfiguration));
+    }
 }
 
 #[test]
@@ -716,7 +796,7 @@ fn the_fields_of_the_library_count_in_the_limits() {
         };
         let (client, _) = pair(limits);
         for (body, valid) in [(&b"a"[..], small), (&[b'a'; 100], large)] {
-            let result = client.protect_at(&whole(Method::Post, &app, body), NOW);
+            let result = client.protect_at(&head(Method::Post, &app), body, NOW);
             let expected = (!valid).then_some(Error::LimitExceeded);
             assert_eq!(result.err(), expected);
         }
@@ -732,18 +812,18 @@ fn the_fields_of_the_library_count_in_the_limits() {
     ] {
         for result in [
             client
-                .protect_at(&whole(Method::Post, &[field], b"a"), NOW)
+                .protect_at(&head(Method::Post, &[field]), b"a", NOW)
                 .err(),
             client.begin_at(&head(Method::Post, &[field]), NOW).err(),
         ] {
             assert_eq!(result, Some(Error::InvalidConfiguration), "{field:?}");
         }
     }
-    let request = whole(Method::Post, &[("content-length", "2")], b"a");
-    let result = client.protect_at(&request, NOW).err();
+    let request = head(Method::Post, &[("content-length", "2")]);
+    let result = client.protect_at(&request, b"a", NOW).err();
     assert_eq!(result, Some(Error::InvalidConfiguration));
     let end = 253_402_300_800;
-    let result = client.protect_at(&whole(Method::Get, &[], b""), end).err();
+    let result = client.protect_at(&head(Method::Get, &[]), b"", end).err();
     assert_eq!(result, Some(Error::ClockUnavailable));
 }
 
@@ -752,7 +832,7 @@ fn the_fields_of_the_library_count_in_the_limits() {
 fn a_server_fault_is_not_the_fault_of_the_client() {
     let (client, server) = pair(Limits::default());
     let (wire, mut reader) = client
-        .protect_at(&whole(Method::Get, &[], b""), NOW)
+        .protect_at(&head(Method::Get, &[]), b"", NOW)
         .unwrap();
     let start = |wire: &[u8]| {
         let mut start = StartReader::default();
@@ -780,7 +860,8 @@ fn a_server_fault_is_not_the_fault_of_the_client() {
     // An ID that the host does not know, and a wrong PSK, give the same status.
     for (psk, error) in [
         (None, Error::AuthenticationFailed),
-        (Some(&[1; 48][..]), Error::AuthenticationFailed),
+        // The shortest PSK that is not a fault of the server.
+        (Some(&[1; 32][..]), Error::AuthenticationFailed),
     ] {
         let result = server.authenticate(start(&wire), psk);
         assert_eq!(plain(result), (422, error));
@@ -804,7 +885,7 @@ fn a_server_fault_is_not_the_fault_of_the_client() {
         assert_eq!((refusal.status, refusal.error), (status, error));
         // Each refusal has the same nonce here, so one reader per reply: make the call again.
         let (wire, mut reader) = client
-            .protect_at(&whole(Method::Get, &[], b""), NOW)
+            .protect_at(&head(Method::Get, &[]), b"", NOW)
             .unwrap();
         let (again, _) = authenticate(&server, &wire, 1, NOW, [9; 32]).unwrap();
         let refusal = again.admit_with(accepted, || clock).err().unwrap();
@@ -817,24 +898,28 @@ fn a_server_fault_is_not_the_fault_of_the_client() {
     assert!(result.err().is_none_or(|refusal| refusal.status == 409));
     // The store failed: the host refuses the request itself.
     let reply = authenticated().right.protect(503, &[], b"");
-    let reply = reply.map_err(|(error, _)| error).unwrap();
+    let reply = reply.map_err(Error::from).unwrap();
     assert_eq!(read_finite(&mut reader, &reply, 1).status, 503);
 }
 
 #[test]
 fn two_server_keys_work_at_the_same_time() {
     let (client, _) = pair(Limits::default());
-    let seed = hex(&VECTORS["server_private_seed"]).try_into().unwrap();
-    let key = |id: u8, seed: &[u8; 32]| (id, hpke::key_pair::<Active>(seed).unwrap().0);
+    let seed = hex(&VECTORS["server_private_seed"]);
     let (wire, _) = client
-        .protect_at(&whole(Method::Get, &[], b""), NOW)
+        .protect_at(&head(Method::Get, &[]), b"", NOW)
         .unwrap();
-    for (keys, valid) in [
-        (vec![key(8, &[1; 32]), key(7, &seed)], true),
-        (vec![key(8, &seed)], false),
-        (vec![key(7, &[1; 32])], false),
+    let server = |first: (String, String), accepted: &[(String, String)]| {
+        Server::with_accepted_keys(&first.0, &first.1, accepted, Limits::default())
+    };
+    let key = |id, seed: &[u8]| key_files(seed, id);
+    for (first, accepted, valid) in [
+        (key(8, &[1; 32]), vec![key(7, &seed)], true),
+        (key(7, &seed), vec![key(8, &[1; 32])], true),
+        (key(8, &seed), vec![], false),
+        (key(7, &[1; 32]), vec![], false),
     ] {
-        let server = Server::new(keys, Limits::default()).unwrap();
+        let server = server(first, &accepted).unwrap();
         let result = authenticate(&server, &wire, usize::MAX, NOW, [0; 32]);
         assert_eq!(result.is_ok(), valid);
         assert!(
@@ -842,5 +927,11 @@ fn two_server_keys_work_at_the_same_time() {
                 .err()
                 .is_none_or(|refusal| refusal.status == 422 && refusal.reply.is_none())
         );
+    }
+    // Each key has its own ID.
+    for accepted in [vec![7], vec![8, 8]] {
+        let accepted: Vec<_> = accepted.into_iter().map(|id| key(id, &[1; 32])).collect();
+        let result = server(key(7, &seed), &accepted).err();
+        assert_eq!(result, Some(Error::InvalidConfiguration));
     }
 }

@@ -341,7 +341,7 @@ mod tests {
         Body, END, Form, MAX_HEAD, RawResponse, read_request, read_response, write_request,
         write_response,
     };
-    use crate::{Error, Limits, corpus_tests::hex};
+    use crate::{Error, Limits, vectors::hex};
 
     const FIELDS: [(&[u8], &[u8]); 3] = [
         (

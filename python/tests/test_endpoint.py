@@ -20,8 +20,8 @@ from hpke_http import (
     Header,
     Limits,
     ProtocolError,
-    Response,
     Server,
+    StartReader,
     StateError,
     TransportError,
     generate_key_pair,
@@ -32,9 +32,9 @@ from hpke_http.middleware import aiohttp as aiohttp_adapter
 from hpke_http.middleware import httpx as httpx_adapter
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import RESPONSE_MEDIA_TYPE
-from tests.stream_request import BufferedStreamRequest, open_stream_request
+from tests.exchange import OpenedRequest, open_request
 
-KEY_ID = b"primary-2026-09"
+KEY_ID = 7
 PSK = b"a 32-byte minimum test credential!"
 PSK_ID = b"tenant-42"
 KEYS = make_local_keys(KEY_ID)
@@ -71,9 +71,11 @@ async def _get(client: Any, url: str, **options: Any) -> bytes:
     return reply.content if isinstance(reply, httpx.Response) else await reply.read()
 
 
-async def _post(client: Any, url: str, body: AsyncIterator[bytes]) -> None:
-    name = "content" if isinstance(client, httpx_adapter.HPKEAsyncClient) else "data"
-    await client.post(url, **{name: body})
+async def _post(client: Any, url: str, body: AsyncIterator[bytes]) -> int:
+    """Return the status of the reply."""
+    if isinstance(client, httpx_adapter.HPKEAsyncClient):
+        return (await client.post(url, content=body)).status_code
+    return (await client.post(url, data=body)).status
 
 
 def _pool_is_closed(endpoint: Any) -> bool:
@@ -107,12 +109,12 @@ class _Service:
     async def send_key(self, _request: web.Request) -> web.Response:
         return web.Response(content_type="application/octet-stream", body=self.server.key_record)
 
-    async def open(self, request: web.Request) -> BufferedStreamRequest:
-        return open_stream_request(self.server, await request.read(), PSK)
+    async def open(self, request: web.Request) -> OpenedRequest:
+        return open_request(self.server, await request.read(), PSK)
 
     async def send_ok(self, request: web.Request) -> web.Response:
         opened = await self.open(request)
-        body = opened.protect_response(Response(status=200, body=b"ok"))
+        body = opened.right.protect(200, (), b"ok")
         return web.Response(headers={"content-type": RESPONSE_MEDIA_TYPE}, body=body)
 
 
@@ -232,7 +234,7 @@ async def test_a_new_key_comes_when_the_lease_of_the_old_key_ends(
         "hpke_http.middleware._shared_key.time",
         SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[1]),
     )
-    new = make_local_keys(b"next-2026-09")
+    new = make_local_keys(KEY_ID + 1)
     roots = [KEYS.root_public_key, new.root_public_key]
     async with _service() as service, _connected(library, service, trusted_roots=roots) as (_, client):
         assert await _get(client, service.origin + "/items") == b"ok"
@@ -332,7 +334,7 @@ async def test_a_lost_reply_is_not_sent_again(library: str) -> None:
 
         async def lose(request: web.Request) -> web.Response:
             opened = await service.open(request)
-            opened.close()
+            opened.right.close()
             assert request.transport is not None
             request.transport.abort()
             return web.Response()
@@ -358,7 +360,7 @@ async def test_a_finite_body_waits_for_the_outer_end(library: str) -> None:
             opened = await service.open(request)
             reply = web.StreamResponse(headers={"content-type": RESPONSE_MEDIA_TYPE})
             await reply.prepare(request)
-            await reply.write(opened.protect_response(Response(status=200, body=b"complete")))
+            await reply.write(opened.right.protect(200, (), b"complete"))
             sent.set()
             await release.wait()
             return reply
@@ -374,25 +376,25 @@ async def test_a_finite_body_waits_for_the_outer_end(library: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_reply_before_the_end_of_the_request_is_a_network_error() -> None:
-    # HTTPX reads the reply only after it sent the whole request.
-    async with _service() as service, _connected("aiohttp", service, **PINNED) as (_, client):
-        replied = asyncio.Event()
+@each_library
+async def test_a_refusal_before_the_end_of_an_upload_reaches_the_app(library: str) -> None:
+    async with _service() as service, _connected(library, service, **PINNED) as (_, client):
+        refused = asyncio.Event()
 
-        async def early(_request: web.Request) -> web.Response:
-            replied.set()
-            return web.Response(headers={"content-type": RESPONSE_MEDIA_TYPE}, body=b"x")
+        async def refuse(request: web.Request) -> web.Response:
+            reader, start = StartReader(), None
+            while start is None:
+                _, start = reader.feed(await request.content.readany())
+            reply = service.server.authenticate(start, PSK).refuse(503)
+            refused.set()
+            return web.Response(headers={"content-type": RESPONSE_MEDIA_TYPE}, body=reply)
 
         async def body() -> AsyncIterator[bytes]:
-            yield b"a" * 70_000
-            await replied.wait()
-            await asyncio.sleep(0.2)
-            yield b"b"
+            await refused.wait()
+            yield b"the server does not need this"
 
-        service.on_post = early
-        with pytest.raises(TransportError) as captured:
-            await _post(client, service.origin + "/items", body())
-        assert captured.value.code == "network_error"
+        service.on_post = refuse
+        assert await asyncio.wait_for(_post(client, service.origin + "/items", body()), 5) == 503
 
 
 # The request body
@@ -557,7 +559,7 @@ async def test_a_close_during_start_sends_no_request(library: str, owner: str, m
 async def test_an_endpoint_close_ends_a_post_and_a_call_that_waits_for_a_connection(library: str) -> None:
     async with _service() as service, _connected(library, service, connections=1, **PINNED) as (endpoint, client):
         entered = asyncio.Event()
-        opened: list[BufferedStreamRequest] = []
+        opened: list[OpenedRequest] = []
 
         async def hold(request: web.Request) -> web.Response:
             opened.append(await service.open(request))
@@ -617,10 +619,10 @@ async def test_a_live_reply_ends_with_its_client_or_its_endpoint(library: str) -
 
         async def events(request: web.Request) -> web.StreamResponse:
             opened = await service.open(request)
-            sealer, start = opened.into_sealer(200, (Header("content-type", "text/event-stream"),))
+            writer, start = opened.right.begin(200, (Header("content-type", "text/event-stream"),))
             reply = web.StreamResponse(headers={"content-type": RESPONSE_MEDIA_TYPE})
             await reply.prepare(request)
-            await reply.write(start + sealer.seal_sse_block(b"data: 1\n\n"))
+            await reply.write(start + writer.seal_event(b"data: 1\n\n"))
             await asyncio.Event().wait()
             return reply
 
@@ -630,31 +632,31 @@ async def test_a_live_reply_ends_with_its_client_or_its_endpoint(library: str) -
             await _get(client, service.origin + "/items")
         first = await client.stream("GET", service.origin + "/items").__aenter__()
         second = await other.stream("GET", service.origin + "/items").__aenter__()
-        first_blocks, second_blocks = first.iter_sse(), second.iter_sse()
-        assert await anext(first_blocks) == await anext(second_blocks) == b"data: 1\n\n"
+        first_events, second_events = first.iter_sse(), second.iter_sse()
+        assert await anext(first_events) == await anext(second_events) == b"data: 1\n\n"
         await _close(client)
         with pytest.raises(StateError, match="closed"):
-            await asyncio.wait_for(anext(first_blocks), 3)
+            await asyncio.wait_for(anext(first_events), 3)
         await _close(endpoint)
         with pytest.raises(TransportError) as captured:
-            await asyncio.wait_for(anext(second_blocks), 3)
+            await asyncio.wait_for(anext(second_events), 3)
         assert captured.value.code == "network_error"
         await _close(other)
 
 
 @pytest.mark.asyncio
 @each_library
-@pytest.mark.parametrize(("owner", "phase"), [("client", "block"), ("endpoint", "start"), ("endpoint", "block")])
+@pytest.mark.parametrize(("owner", "phase"), [("client", "event"), ("endpoint", "start"), ("endpoint", "event")])
 async def test_a_close_wakes_a_call_that_reads_a_reply(library: str, owner: str, phase: str) -> None:
     async with _service() as service, _connected(library, service, **PINNED) as (endpoint, client):
         sent = asyncio.Event()
 
         async def events(request: web.Request) -> web.StreamResponse:
             opened = await service.open(request)
-            sealer, start = opened.into_sealer(200, (Header("content-type", "text/event-stream"),))
+            writer, start = opened.right.begin(200, (Header("content-type", "text/event-stream"),))
             reply = web.StreamResponse(headers={"content-type": RESPONSE_MEDIA_TYPE})
             await reply.prepare(request)
-            await reply.write(start + sealer.seal_sse_block(b"data: 1\n\n") if phase == "block" else start[:5])
+            await reply.write(start + writer.seal_event(b"data: 1\n\n") if phase == "event" else start[:5])
             sent.set()
             await asyncio.Event().wait()
             return reply
@@ -723,7 +725,7 @@ async def test_a_reply_with_a_bad_start_gives_its_connection_back(library: str) 
             await request.read()
             reply = web.StreamResponse(headers={"content-type": RESPONSE_MEDIA_TYPE})
             await reply.prepare(request)
-            await reply.write(bytes(200))
+            await reply.write(b"\xff" * 200)  # a nonce, and a chunk length over the limit
             await asyncio.Event().wait()
             return reply
 

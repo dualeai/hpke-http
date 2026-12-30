@@ -214,8 +214,8 @@ mod tests {
         Error, Limits,
         bhttp::{Form, Rest, read_request, read_response},
         coding::compress_event,
-        corpus_tests::hex,
         varint,
+        vectors::hex,
     };
 
     const REST: Rest = Rest {

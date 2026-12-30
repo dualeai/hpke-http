@@ -5,18 +5,35 @@
 mod boundary;
 
 use boundary::{
-    Fault, consumed_error, key_pairs, limits, parse_headers, parse_method, serialize_headers, text,
-    unix_seconds,
+    Fault, PartData, consumed_error, key_pairs, limits, parse_headers, read, request_head,
+    serialize_headers, text, unix_seconds,
 };
 use hpke_http::{
-    Client as CoreClient, Error, Limits, ReplayRequest, Request, RequestHead, Response,
-    ResponseCapability, ResponseMode, ResponseOpener, ResponseRecord, ResponseSealer,
-    ResponseToken, Server as CoreServer, ServerKey, StreamReplayToken, StreamRequestOpener,
-    StreamRequestRecord, StreamRequestSealer, StreamStartToken, TrustedRoots, generate_key_pair,
-    public_key_from_private,
+    Admitted, Authenticated, Client, Error, Limits, RequestReader, RequestStart, RequestWriter,
+    ResponsePart, ResponseReader, ResponseRight, ResponseWriter, Server, ServerKey, StartReader,
+    TrustedRoots, generate_key_pair, public_key_from_private,
 };
+use js_sys::Uint8Array;
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
+
+impl From<Fault> for JsValue {
+    fn from(fault: Fault) -> Self {
+        JsValue::from_str(&fault.0)
+    }
+}
+
+fn fail(error: impl Into<Fault>) -> JsValue {
+    error.into().into()
+}
+
+fn live<T>(value: &mut Option<T>) -> Result<&mut T, JsValue> {
+    Ok(value.as_mut().ok_or_else(consumed_error)?)
+}
+
+fn take<T>(value: &mut Option<T>) -> Result<T, JsValue> {
+    Ok(value.take().ok_or_else(consumed_error)?)
+}
 
 /// Values of the engine as text: see `boundary::facts`.
 #[wasm_bindgen]
@@ -84,11 +101,11 @@ impl WasmKeyPair {
 ///
 /// # Errors
 ///
-/// Returns a stable JavaScript error value for an invalid ID, if secure
-/// entropy is unavailable, or if the crypto library fails.
+/// Returns a stable JavaScript error value if secure entropy is unavailable, or if the crypto library
+/// fails.
 #[wasm_bindgen(js_name = generateKeyPair)]
-pub fn generate_wasm_key_pair(key_id: &[u8]) -> Result<WasmKeyPair, JsValue> {
-    let (private_key, public_key) = generate_key_pair(key_id).map_err(js_error)?.into_parts();
+pub fn generate_wasm_key_pair(key_id: u8) -> Result<WasmKeyPair, JsValue> {
+    let (private_key, public_key) = generate_key_pair(key_id).map_err(fail)?.into_parts();
     Ok(WasmKeyPair {
         private_key,
         public_key,
@@ -99,13 +116,13 @@ pub fn generate_wasm_key_pair(key_id: &[u8]) -> Result<WasmKeyPair, JsValue> {
 ///
 /// # Errors
 ///
-/// Returns a stable JavaScript error value for an invalid file or ID.
+/// Returns a stable JavaScript error value for an invalid file.
 #[wasm_bindgen(js_name = publicKeyFromPrivate)]
-pub fn public_key_from_wasm_private(private_key: String, key_id: &[u8]) -> Result<String, JsValue> {
+pub fn public_key_from_wasm_private(private_key: String, key_id: u8) -> Result<String, JsValue> {
     // Take an owned `String`, so that `Zeroizing` clears it on drop.
     // wasm-bindgen frees a `&str` copy without clearing it.
     let private_key = Zeroizing::new(private_key);
-    public_key_from_private(&private_key, key_id).map_err(js_error)
+    public_key_from_private(&private_key, key_id).map_err(fail)
 }
 
 /// Root public keys that can sign a server key.
@@ -122,7 +139,7 @@ impl WasmTrustedRoots {
     #[wasm_bindgen(constructor)]
     #[allow(clippy::needless_pass_by_value)]
     pub fn new(roots: Vec<String>) -> Result<WasmTrustedRoots, JsValue> {
-        TrustedRoots::new(&roots).map(Self).map_err(js_error)
+        TrustedRoots::new(&roots).map(Self).map_err(fail)
     }
 }
 
@@ -144,7 +161,7 @@ impl WasmServerKey {
     ) -> Result<WasmServerKey, JsValue> {
         ServerKey::from_record_at(record, &roots.0, unix_seconds(now_unix_s)?)
             .map(Self)
-            .map_err(js_error)
+            .map_err(fail)
     }
 
     /// Trust one server public key file.
@@ -153,14 +170,14 @@ impl WasmServerKey {
     ///
     /// Returns a stable JavaScript error value for an invalid file.
     pub fn pinned(public_key: &str) -> Result<WasmServerKey, JsValue> {
-        ServerKey::pinned(public_key).map(Self).map_err(js_error)
+        ServerKey::pinned(public_key).map(Self).map_err(fail)
     }
 
     /// Public key ID.
     #[wasm_bindgen(getter)]
     #[must_use]
-    pub fn key_id(&self) -> Vec<u8> {
-        self.0.key_id().to_vec()
+    pub fn key_id(&self) -> u8 {
+        self.0.key_id()
     }
 
     /// Unix second from which the key is not valid.
@@ -181,9 +198,7 @@ impl WasmServerKey {
 
 /// Native protocol client configuration.
 #[wasm_bindgen(js_name = Client)]
-pub struct WasmClient {
-    inner: CoreClient,
-}
+pub struct WasmClient(Client);
 
 #[wasm_bindgen(js_class = Client)]
 impl WasmClient {
@@ -199,323 +214,204 @@ impl WasmClient {
         psk_id: Vec<u8>,
         limits: &WasmLimits,
     ) -> Result<WasmClient, JsValue> {
-        let inner =
-            CoreClient::new(server_key.0.clone(), psk, psk_id, limits.0).map_err(js_error)?;
-        Ok(Self { inner })
+        Client::new(server_key.0.clone(), psk, psk_id, limits.0)
+            .map(Self)
+            .map_err(fail)
     }
 
-    /// Start a protected request without reading body bytes.
+    /// Protect one whole request.
     ///
     /// # Errors
+    ///
     /// Returns a validation, key time, entropy, or cryptographic error.
-    pub fn begin_stream(
-        &self,
-        method: &str,
-        authority: &str,
-        path: &str,
-        headers_json: &str,
-        now_unix_s: f64,
-    ) -> Result<WasmStreamRequestSealer, JsValue> {
-        let head = RequestHead {
-            method: parse_method(method)?,
-            authority: authority.as_bytes().to_vec(),
-            path: path.as_bytes().to_vec(),
-            headers: parse_headers(headers_json)?,
-        };
-        let (inner, first) = self
-            .inner
-            .begin_stream_at(&head, unix_seconds(now_unix_s)?)
-            .map_err(js_error)?;
-        Ok(WasmStreamRequestSealer {
-            inner: Some(inner),
-            first,
-        })
-    }
-
-    /// Protect one complete bounded request. The body is the copy that the glue
-    /// makes in WASM memory, so the request takes it without a second copy.
-    ///
-    /// # Errors
-    ///
-    /// Returns a stable JavaScript error value for a validation, key time, entropy, or
-    /// cryptographic failure.
     pub fn protect(
         &self,
         method: &str,
-        authority: &str,
-        path: &str,
+        authority: String,
+        path: String,
         headers_json: &str,
-        body: Vec<u8>,
+        body: &[u8],
         now_unix_s: f64,
-    ) -> Result<WasmProtectedRequest, JsValue> {
-        let request = Request {
-            method: parse_method(method)?,
-            authority: authority.as_bytes().to_vec(),
-            path: path.as_bytes().to_vec(),
-            headers: parse_headers(headers_json)?,
-            body,
-        };
-        let protected = self
-            .inner
-            .protect_at(&request, unix_seconds(now_unix_s)?)
-            .map_err(js_error)?;
-        let (envelope, response_token) = protected.into_parts();
-        Ok(WasmProtectedRequest {
-            envelope,
-            response_token: Some(response_token),
+    ) -> Result<WasmOutgoing, JsValue> {
+        let head = request_head(method, authority, path, headers_json)?;
+        let (bytes, reader) = self
+            .0
+            .protect_at(&head, body, unix_seconds(now_unix_s)?)
+            .map_err(fail)?;
+        Ok(WasmOutgoing {
+            bytes,
+            reader: Some(reader),
+            writer: None,
+        })
+    }
+
+    /// Start an upload in parts.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation, key time, entropy, or cryptographic error.
+    pub fn begin(
+        &self,
+        method: &str,
+        authority: String,
+        path: String,
+        headers_json: &str,
+        now_unix_s: f64,
+    ) -> Result<WasmOutgoing, JsValue> {
+        let head = request_head(method, authority, path, headers_json)?;
+        let (writer, reader, bytes) = self
+            .0
+            .begin_at(&head, unix_seconds(now_unix_s)?)
+            .map_err(fail)?;
+        Ok(WasmOutgoing {
+            bytes,
+            reader: Some(reader),
+            writer: Some(writer),
         })
     }
 }
 
-/// Native request writer. START, DATA, and END stay in the Rust engine.
-#[wasm_bindgen(js_name = StreamRequestSealer)]
-pub struct WasmStreamRequestSealer {
-    inner: Option<StreamRequestSealer>,
-    first: Vec<u8>,
+/// The start of one exchange: the first or all bytes to send, the reader of the reply, and the writer
+/// of an upload.
+#[wasm_bindgen(js_name = Outgoing)]
+pub struct WasmOutgoing {
+    bytes: Vec<u8>,
+    reader: Option<ResponseReader>,
+    writer: Option<RequestWriter>,
 }
 
-#[wasm_bindgen(js_class = StreamRequestSealer)]
-impl WasmStreamRequestSealer {
-    /// Move the protected START into one owned JavaScript byte array.
-    #[must_use]
-    pub fn take_start(&mut self) -> js_sys::Uint8Array {
-        js_sys::Uint8Array::from(std::mem::take(&mut self.first).as_slice())
+#[wasm_bindgen(js_class = Outgoing)]
+impl WasmOutgoing {
+    /// Move the bytes into one JavaScript array.
+    pub fn take_bytes(&mut self) -> Uint8Array {
+        Uint8Array::from(std::mem::take(&mut self.bytes).as_slice())
     }
 
-    /// Accept some clear bytes and return at most one protected DATA record.
+    /// Take the reader of the reply, once.
     ///
     /// # Errors
+    ///
+    /// Returns a state error after the first call.
+    pub fn take_reader(&mut self) -> Result<WasmResponseReader, JsValue> {
+        Ok(WasmResponseReader(take(&mut self.reader)?))
+    }
+
+    /// Take the writer of an upload, once.
+    ///
+    /// # Errors
+    ///
+    /// Returns a state error after the first call, and for a whole request.
+    pub fn take_writer(&mut self) -> Result<WasmRequestWriter, JsValue> {
+        Ok(WasmRequestWriter(Some(take(&mut self.writer)?)))
+    }
+}
+
+/// Writes the body of one upload.
+#[wasm_bindgen(js_name = RequestWriter)]
+pub struct WasmRequestWriter(Option<RequestWriter>);
+
+#[wasm_bindgen(js_class = RequestWriter)]
+impl WasmRequestWriter {
+    /// Return the protected bytes of the whole part.
+    ///
+    /// # Errors
+    ///
     /// Returns a state, length, or cryptographic error.
-    pub fn push(&mut self, input: &[u8]) -> Result<WasmStreamPush, JsValue> {
-        let (consumed, record) = self
-            .inner
-            .as_mut()
-            .ok_or_else(consumed_error)?
-            .push(input)
-            .map_err(js_error)?;
-        Ok(WasmStreamPush { consumed, record })
+    pub fn push(&mut self, part: &[u8]) -> Result<Uint8Array, JsValue> {
+        let bytes = live(&mut self.0)?.push(part).map_err(fail)?;
+        Ok(Uint8Array::from(bytes.as_slice()))
     }
 
-    /// Flush the last DATA part, seal END, and transfer the response right.
+    /// Return the last bytes.
     ///
     /// # Errors
+    ///
     /// Returns a state, length, or cryptographic error.
-    pub fn finish(&mut self) -> Result<WasmProtectedRequest, JsValue> {
-        let inner = self.inner.take().ok_or_else(consumed_error)?;
-        let (envelope, response_token) = inner.finish().map_err(js_error)?;
-        Ok(WasmProtectedRequest {
-            envelope,
-            response_token: Some(response_token),
-        })
+    pub fn finish(&mut self) -> Result<Uint8Array, JsValue> {
+        let bytes = take(&mut self.0)?.finish().map_err(fail)?;
+        Ok(Uint8Array::from(bytes.as_slice()))
     }
 }
 
-/// One incremental request write result.
-#[wasm_bindgen(js_name = StreamPush)]
-pub struct WasmStreamPush {
-    consumed: usize,
-    record: Option<Vec<u8>>,
-}
+/// One output of a reader: see `boundary::PartData`.
+#[wasm_bindgen(js_name = Part)]
+pub struct WasmPart(PartData);
 
-#[wasm_bindgen(js_class = StreamPush)]
-impl WasmStreamPush {
-    /// Number of clear source bytes accepted by this call.
+#[wasm_bindgen(js_class = Part)]
+impl WasmPart {
+    /// Number of input bytes that the reader used.
     #[wasm_bindgen(getter)]
     #[must_use]
-    pub fn consumed(&self) -> usize {
-        self.consumed
+    pub fn used(&self) -> u32 {
+        self.0.used
     }
 
-    /// Move the protected DATA record, if any.
-    #[must_use]
-    pub fn take_record(&mut self) -> Option<js_sys::Uint8Array> {
-        self.record
-            .take()
-            .map(|record| js_sys::Uint8Array::from(record.as_slice()))
-    }
-}
-
-/// Protected request plus its one-shot response token.
-#[wasm_bindgen(js_name = ProtectedRequest)]
-pub struct WasmProtectedRequest {
-    envelope: Vec<u8>,
-    response_token: Option<ResponseToken>,
-}
-
-#[wasm_bindgen(js_class = ProtectedRequest)]
-impl WasmProtectedRequest {
-    /// Move the request envelope into one owned JavaScript byte array.
-    #[must_use]
-    pub fn take_envelope(&mut self) -> js_sys::Uint8Array {
-        let envelope = std::mem::take(&mut self.envelope);
-        js_sys::Uint8Array::from(envelope.as_slice())
-    }
-
-    /// Transfer the response token to a checked record reader.
-    ///
-    /// # Errors
-    /// Returns a state error if this token was used.
-    pub fn into_opener(&mut self) -> Result<WasmResponseOpener, JsValue> {
-        let token = self.response_token.take().ok_or_else(consumed_error)?;
-        Ok(WasmResponseOpener(token.into_opener()))
-    }
-}
-
-/// One bounded checked response reader.
-#[wasm_bindgen(js_name = ResponseOpener)]
-pub struct WasmResponseOpener(ResponseOpener);
-
-#[wasm_bindgen(js_class = ResponseOpener)]
-impl WasmResponseOpener {
-    /// Consume input through at most one checked record.
-    ///
-    /// # Errors
-    /// Returns a parse, limit, order, or authentication error.
-    pub fn feed(&mut self, input: &[u8]) -> Result<WasmFeed, JsValue> {
-        let (consumed, record) = self.0.feed(input).map_err(js_error)?;
-        WasmFeed::new(consumed, record)
-    }
-
-    /// Check true outer-body EOF after END.
-    ///
-    /// # Errors
-    /// Returns an error when END is missing or the reader failed.
-    pub fn finish_eof(&mut self) -> Result<Option<WasmResponse>, JsValue> {
-        let response = self.0.finish_eof().map_err(js_error)?;
-        response.map(WasmResponse::from_core).transpose()
-    }
-}
-
-/// One result from the bounded response record reader.
-#[wasm_bindgen(js_name = FeedResult)]
-pub struct WasmFeed {
-    consumed: usize,
-    kind: u8,
-    status: u16,
-    headers_json: String,
-    mode: u8,
-    block: Vec<u8>,
-}
-
-impl WasmFeed {
-    fn new(consumed: usize, record: Option<ResponseRecord>) -> Result<Self, JsValue> {
-        let mut result = Self {
-            consumed,
-            kind: 0,
-            status: 0,
-            headers_json: String::new(),
-            mode: 0,
-            block: Vec::new(),
-        };
-        match record {
-            Some(ResponseRecord::Start(head)) => {
-                result.kind = 1;
-                result.status = head.status;
-                result.headers_json = serialize_headers(&head.headers)?;
-                result.mode = match head.mode {
-                    ResponseMode::Finite => 1,
-                    ResponseMode::Sse => 2,
-                };
-            }
-            Some(ResponseRecord::SseData(block)) => {
-                result.kind = 2;
-                result.block = block;
-            }
-            Some(ResponseRecord::End) => result.kind = 3,
-            None => {}
-        }
-        Ok(result)
-    }
-}
-
-#[wasm_bindgen(js_class = FeedResult)]
-impl WasmFeed {
-    /// Number of input bytes consumed.
+    /// 1: the head of an SSE reply. 2: clear bytes. 3: a whole finite reply.
     #[wasm_bindgen(getter)]
     #[must_use]
-    pub fn consumed(&self) -> usize {
-        self.consumed
+    pub fn kind(&self) -> u32 {
+        self.0.kind
     }
-    /// 0 means partial; 1 START, 2 SSE DATA, 3 END.
+
+    /// Status, for kinds 1 and 3.
     #[wasm_bindgen(getter)]
     #[must_use]
-    pub fn kind(&self) -> u8 {
-        self.kind
+    pub fn status(&self) -> u32 {
+        self.0.status
     }
-    /// Checked START status.
-    #[wasm_bindgen(getter)]
-    #[must_use]
-    pub fn status(&self) -> u16 {
-        self.status
-    }
-    /// Checked START field pairs in private JSON form.
+
+    /// Fields in private JSON form, for kinds 1 and 3.
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn headers_json(&self) -> String {
-        self.headers_json.clone()
+        self.0.headers_json.clone()
     }
-    /// Checked START mode: 1 finite, 2 SSE.
+
+    /// A copy of the clear bytes, for kinds 2 and 3.
     #[wasm_bindgen(getter)]
     #[must_use]
-    pub fn mode(&self) -> u8 {
-        self.mode
-    }
-    /// Clear SSE block bytes, only for kind 2.
-    #[wasm_bindgen(getter)]
-    #[must_use]
-    pub fn block(&self) -> js_sys::Uint8Array {
-        js_sys::Uint8Array::from(self.block.as_slice())
+    pub fn bytes(&self) -> Uint8Array {
+        Uint8Array::from(self.0.bytes.as_slice())
     }
 }
 
-/// Authenticated plaintext response returned by the native engine.
-///
-/// Its private JavaScript name must not shadow the platform `Response` used by
-/// wasm-bindgen's browser loader.
-#[wasm_bindgen(js_name = NativeResponse)]
-pub struct WasmResponse {
-    status: u16,
-    headers_json: String,
-    body: Vec<u8>,
+fn clear_part(output: Option<(u32, Vec<u8>)>) -> Option<WasmPart> {
+    output.map(|(used, bytes)| WasmPart(PartData::clear(used, bytes)))
 }
 
-#[wasm_bindgen(js_class = NativeResponse)]
-impl WasmResponse {
-    fn from_core(response: Response) -> Result<Self, JsValue> {
-        Ok(Self {
-            status: response.status,
-            headers_json: serialize_headers(&response.headers)?,
-            body: response.body,
-        })
+fn reply_part(output: Option<(u32, ResponsePart)>) -> Result<Option<WasmPart>, JsValue> {
+    let part = output.map(|(used, part)| PartData::reply(used, part));
+    Ok(part.transpose()?.map(WasmPart))
+}
+
+/// Reads the reply to one request.
+#[wasm_bindgen(js_name = ResponseReader)]
+pub struct WasmResponseReader(ResponseReader);
+
+#[wasm_bindgen(js_class = ResponseReader)]
+impl WasmResponseReader {
+    /// Return the next part, or `undefined` if the reader used all input.
+    ///
+    /// # Errors
+    ///
+    /// Returns a parse, limit, or authentication error.
+    pub fn feed(&mut self, input: &[u8]) -> Result<Option<WasmPart>, JsValue> {
+        reply_part(read(input, |rest| self.0.feed(rest))?)
     }
 
-    /// Return the final HTTP status code.
-    #[wasm_bindgen(getter)]
-    #[must_use]
-    pub fn status(&self) -> u16 {
-        self.status
-    }
-
-    /// Return headers as a private JSON boundary value.
-    #[wasm_bindgen(getter)]
-    #[must_use]
-    pub fn headers_json(&self) -> String {
-        self.headers_json.clone()
-    }
-
-    /// Return an owned copy of the response body.
-    #[wasm_bindgen(getter)]
-    #[must_use]
-    pub fn body(&self) -> js_sys::Uint8Array {
-        js_sys::Uint8Array::from(self.body.as_slice())
+    /// The end of the outer body: return the next part, or `undefined` if the reply is whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of `feed`, also for a cut reply.
+    pub fn finish(&mut self) -> Result<Option<WasmPart>, JsValue> {
+        reply_part(read(&[], |_| self.0.finish())?)
     }
 }
 
 /// Native protocol server configuration.
 #[wasm_bindgen(js_name = Server)]
-pub struct WasmServer {
-    inner: CoreServer,
-}
+pub struct WasmServer(Server);
 
 #[wasm_bindgen(js_class = Server)]
 impl WasmServer {
@@ -538,365 +434,357 @@ impl WasmServer {
         let private_key = Zeroizing::new(private_key);
         let accepted_keys = Zeroizing::new(accepted_keys);
         let accepted = key_pairs(&accepted_keys)?;
-        let inner = CoreServer::with_accepted_keys(&private_key, public_key, &accepted, limits.0)
-            .map_err(js_error)?;
-        Ok(Self { inner })
+        Server::with_accepted_keys(&private_key, public_key, &accepted, limits.0)
+            .map(Self)
+            .map_err(fail)
     }
 
     /// Raw key record of the advertised key, if it has one.
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn key_record(&self) -> Option<Vec<u8>> {
-        self.inner.key_record().map(<[u8]>::to_vec)
+        self.0.key_record().map(<[u8]>::to_vec)
     }
 
-    /// Return the total public prefix and START length when enough bytes arrived.
+    /// Check the start of a request. `psk` is `undefined` if the host does not know the PSK ID.
     ///
     /// # Errors
-    /// Returns a parse, version, suite, or size error.
-    pub fn stream_start_length(&self, input: &[u8]) -> Result<Option<usize>, JsValue> {
-        self.inner.stream_start_length(input).map_err(js_error)
-    }
-
-    /// Parse one exact public prefix and START before credential lookup.
     ///
-    /// # Errors
-    /// Returns a parse, version, suite, limit, or server key error.
-    pub fn preparse_stream(&self, first: &[u8]) -> Result<WasmPreparsedStreamRequest, JsValue> {
-        let preparsed = self.inner.preparse_stream(first).map_err(js_error)?;
-        Ok(WasmPreparsedStreamRequest {
-            psk_id: preparsed.credential.psk_id,
-            token: Some(preparsed.token),
-        })
-    }
-}
-
-/// A checked public START waiting for one PSK lookup.
-#[wasm_bindgen(js_name = PreparsedStreamRequest)]
-pub struct WasmPreparsedStreamRequest {
-    psk_id: Vec<u8>,
-    token: Option<StreamStartToken>,
-}
-
-#[wasm_bindgen(js_class = PreparsedStreamRequest)]
-impl WasmPreparsedStreamRequest {
-    /// Public PSK identifier.
-    #[wasm_bindgen(getter)]
-    #[must_use]
-    pub fn psk_id(&self) -> Vec<u8> {
-        self.psk_id.clone()
-    }
-
-    /// Authenticate START with the host-resolved PSK.
-    ///
-    /// # Errors
-    /// Returns a credential, time, authentication, or parse error.
+    /// Returns a refusal: see `Fault`.
     pub fn authenticate(
-        &mut self,
-        server: &WasmServer,
-        psk: Vec<u8>,
+        &self,
+        start: &mut WasmRequestStart,
+        psk: Option<Vec<u8>>,
         now_unix_s: f64,
-    ) -> Result<WasmAuthenticatedStreamRequest, JsValue> {
-        let psk = Zeroizing::new(psk);
-        let token = self.token.take().ok_or_else(consumed_error)?;
-        let authenticated = server
-            .inner
-            .authenticate_stream_at(token, &psk, unix_seconds(now_unix_s)?)
-            .map_err(js_error)?;
-        Ok(WasmAuthenticatedStreamRequest {
-            replay: authenticated.replay,
-            token: Some(authenticated.token),
+    ) -> Result<WasmAuthenticated, JsValue> {
+        let psk = psk.map(Zeroizing::new);
+        let now = unix_seconds(now_unix_s)?;
+        let psk = psk.as_ref().map(|psk| psk.as_slice());
+        self.0
+            .authenticate_at(take(&mut start.start)?, psk, now)
+            .map(|authenticated| WasmAuthenticated(Some(authenticated)))
+            .map_err(fail)
+    }
+}
+
+/// Reads the start of a request.
+#[wasm_bindgen(js_name = StartReader)]
+pub struct WasmStartReader(Option<StartReader>);
+
+#[wasm_bindgen(js_class = StartReader)]
+impl WasmStartReader {
+    /// Make a reader for one request.
+    #[wasm_bindgen(constructor)]
+    #[must_use]
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self(Some(StartReader::default()))
+    }
+
+    /// Return the start when it is complete, or `undefined` if the reader used all input.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal: see `Fault`.
+    pub fn feed(&mut self, input: &[u8]) -> Result<Option<WasmRequestStart>, JsValue> {
+        let reader = live(&mut self.0)?;
+        let output = read(input, |rest| reader.feed(rest))?;
+        Ok(output.map(|(used, start)| WasmRequestStart {
+            used,
+            start: Some(start),
+        }))
+    }
+
+    /// The end of the outer body, before `feed` gave the start.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal: see `Fault`.
+    pub fn finish(&mut self) -> Result<WasmRequestStart, JsValue> {
+        let start = take(&mut self.0)?.finish().map_err(fail)?;
+        Ok(WasmRequestStart {
+            used: 0,
+            start: Some(start),
         })
     }
 }
 
-/// Authenticated START waiting for one atomic replay decision.
-#[wasm_bindgen(js_name = AuthenticatedStreamRequest)]
-pub struct WasmAuthenticatedStreamRequest {
-    replay: ReplayRequest,
-    token: Option<StreamReplayToken>,
+/// The complete start of a request. No check used a key yet.
+#[wasm_bindgen(js_name = RequestStart)]
+pub struct WasmRequestStart {
+    used: u32,
+    start: Option<RequestStart>,
 }
 
-#[wasm_bindgen(js_class = AuthenticatedStreamRequest)]
-impl WasmAuthenticatedStreamRequest {
-    /// Stable replay identifier.
+#[wasm_bindgen(js_class = RequestStart)]
+impl WasmRequestStart {
+    /// Number of bytes of the last input that belong to the start.
     #[wasm_bindgen(getter)]
     #[must_use]
-    pub fn replay_id(&self) -> Vec<u8> {
-        self.replay.id.to_vec()
+    pub fn used(&self) -> u32 {
+        self.used
     }
 
-    /// Exclusive replay reservation deadline.
-    #[wasm_bindgen(getter)]
-    #[must_use]
-    #[allow(clippy::cast_precision_loss)]
-    pub fn retain_until_exclusive(&self) -> f64 {
-        self.replay.retain_until_exclusive as f64
-    }
-
-    /// Apply the host's atomic replay decision.
+    /// Public PSK ID.
     ///
     /// # Errors
-    /// Returns a replay or time error.
-    pub fn admit(
-        &mut self,
-        accepted: bool,
-        now_unix_s: f64,
-    ) -> Result<WasmOpenedStreamRequest, JsValue> {
-        let token = self.token.take().ok_or_else(consumed_error)?;
-        let opened = token
-            .admit_at(self.replay.decision(accepted), unix_seconds(now_unix_s)?)
-            .map_err(js_error)?;
-        WasmOpenedStreamRequest::from_core(opened.head, opened.reader)
+    ///
+    /// Returns a state error after `authenticate`.
+    #[wasm_bindgen(getter)]
+    pub fn psk_id(&self) -> Result<Vec<u8>, JsValue> {
+        let start = self.start.as_ref().ok_or_else(consumed_error)?;
+        Ok(start.psk_id().to_vec())
     }
 }
 
-/// Checked request head and incremental DATA reader.
-#[wasm_bindgen(js_name = OpenedStreamRequest)]
-pub struct WasmOpenedStreamRequest {
-    method: &'static str,
-    authority: String,
-    path: String,
-    headers_json: String,
-    reader: Option<StreamRequestOpener>,
+/// A request with a good start, before the answer of the replay store.
+#[wasm_bindgen(js_name = Authenticated)]
+pub struct WasmAuthenticated(Option<Authenticated>);
+
+impl WasmAuthenticated {
+    fn live(&self) -> Result<&Authenticated, JsValue> {
+        Ok(self.0.as_ref().ok_or_else(consumed_error)?)
+    }
 }
 
-impl WasmOpenedStreamRequest {
-    fn from_core(head: RequestHead, reader: StreamRequestOpener) -> Result<Self, JsValue> {
-        Ok(Self {
+#[wasm_bindgen(js_class = Authenticated)]
+impl WasmAuthenticated {
+    /// Key of one replay reservation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a state error after `admit` or `refuse`.
+    #[wasm_bindgen(getter)]
+    pub fn replay_id(&self) -> Result<Vec<u8>, JsValue> {
+        Ok(self.live()?.replay_id.to_vec())
+    }
+
+    /// Unix second at which the reservation can end.
+    ///
+    /// # Errors
+    ///
+    /// Returns a state error after `admit` or `refuse`.
+    #[wasm_bindgen(getter)]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn retain_until(&self) -> Result<f64, JsValue> {
+        Ok(self.live()?.retain_until as f64)
+    }
+
+    /// Give the answer of the replay store.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal: see `Fault`.
+    pub fn admit(&mut self, accepted: bool, now_unix_s: f64) -> Result<WasmAdmitted, JsValue> {
+        let now = unix_seconds(now_unix_s)?;
+        let Admitted {
+            head,
+            reader,
+            right,
+        } = take(&mut self.0)?.admit_at(accepted, now).map_err(fail)?;
+        Ok(WasmAdmitted {
             method: head.method.as_str(),
             authority: text(head.authority)?,
             path: text(head.path)?,
             headers_json: serialize_headers(&head.headers)?,
             reader: Some(reader),
+            right: Some(right),
         })
+    }
+
+    /// Return a protected reply with only a status, in place of `admit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a state, validation, or cryptographic error.
+    pub fn refuse(&mut self, status: u16) -> Result<Vec<u8>, JsValue> {
+        let reply = take(&mut self.0)?.right.protect(status, &[], b"");
+        reply.map_err(|(error, _)| fail(error))
     }
 }
 
-#[wasm_bindgen(js_class = OpenedStreamRequest)]
-impl WasmOpenedStreamRequest {
-    /// Authenticated method.
+/// A request that the replay store accepted.
+#[wasm_bindgen(js_name = Admitted)]
+pub struct WasmAdmitted {
+    method: &'static str,
+    authority: String,
+    path: String,
+    headers_json: String,
+    reader: Option<RequestReader>,
+    right: Option<ResponseRight>,
+}
+
+#[wasm_bindgen(js_class = Admitted)]
+impl WasmAdmitted {
+    /// Checked method.
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn method(&self) -> String {
         self.method.to_owned()
     }
 
-    /// Authenticated authority.
+    /// Checked authority.
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn authority(&self) -> String {
         self.authority.clone()
     }
 
-    /// Authenticated path.
+    /// Checked path.
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn path(&self) -> String {
         self.path.clone()
     }
 
-    /// Authenticated headers in private JSON boundary form.
+    /// Checked fields in private JSON form.
     #[wasm_bindgen(getter)]
     #[must_use]
     pub fn headers_json(&self) -> String {
         self.headers_json.clone()
     }
 
-    /// Feed any byte cut and release at most one checked DATA part or END.
+    /// Take the reader of the body, once.
     ///
     /// # Errors
-    /// Returns a parse, order, limit, or authentication error.
-    pub fn feed(&mut self, input: &[u8]) -> Result<WasmRequestFeed, JsValue> {
-        let reader = self.reader.as_mut().ok_or_else(consumed_error)?;
-        let (consumed, record) = reader.feed(input).map_err(js_error)?;
-        let (kind, block) = match record {
-            None => (0, Vec::new()),
-            Some(StreamRequestRecord::Data(block)) => (1, block),
-            Some(StreamRequestRecord::End) => (2, Vec::new()),
-        };
-        Ok(WasmRequestFeed {
-            consumed,
-            kind,
-            block,
-        })
+    ///
+    /// Returns a state error after the first call.
+    pub fn take_reader(&mut self) -> Result<WasmRequestReader, JsValue> {
+        Ok(WasmRequestReader(Some(take(&mut self.reader)?)))
     }
 
-    /// Read a body in memory up to true outer EOF, and check END.
+    /// Take the right to reply, once.
     ///
     /// # Errors
-    /// Returns a parse, order, limit, or authentication error.
-    pub fn read_to_end(&mut self, rest: &[u8]) -> Result<WasmRequestBody, JsValue> {
-        let reader = self.reader.take().ok_or_else(consumed_error)?;
-        let (body, capability) = reader.read_to_end(rest).map_err(js_error)?;
-        Ok(WasmRequestBody {
-            body,
-            right: Some(capability),
-        })
-    }
-
-    /// Check true outer EOF after END, then grant the response right.
     ///
-    /// # Errors
-    /// Returns an error when END is absent or a record is partial.
-    pub fn finish_eof(&mut self) -> Result<WasmResponseRight, JsValue> {
-        let reader = self.reader.take().ok_or_else(consumed_error)?;
-        let capability = reader.finish_eof().map_err(js_error)?;
-        Ok(WasmResponseRight {
-            response_capability: Some(capability),
-        })
-    }
-}
-
-/// One result from the checked DATA reader.
-#[wasm_bindgen(js_name = RequestFeed)]
-pub struct WasmRequestFeed {
-    consumed: usize,
-    kind: u8,
-    block: Vec<u8>,
-}
-
-#[wasm_bindgen(js_class = RequestFeed)]
-impl WasmRequestFeed {
-    /// Number of protected source bytes accepted.
-    #[wasm_bindgen(getter)]
-    #[must_use]
-    pub fn consumed(&self) -> usize {
-        self.consumed
-    }
-
-    /// 0 means partial, 1 means DATA, and 2 means END.
-    #[wasm_bindgen(getter)]
-    #[must_use]
-    pub fn kind(&self) -> u8 {
-        self.kind
-    }
-
-    /// Checked clear DATA part, present for kind 1.
-    #[wasm_bindgen(getter)]
-    #[must_use]
-    pub fn block(&self) -> js_sys::Uint8Array {
-        js_sys::Uint8Array::from(self.block.as_slice())
-    }
-}
-
-/// The whole checked body of one request, and its response right.
-#[wasm_bindgen(js_name = RequestBody)]
-pub struct WasmRequestBody {
-    body: Vec<u8>,
-    right: Option<ResponseCapability>,
-}
-
-#[wasm_bindgen(js_class = RequestBody)]
-impl WasmRequestBody {
-    /// The checked clear body.
-    #[wasm_bindgen(getter)]
-    #[must_use]
-    pub fn body(&self) -> js_sys::Uint8Array {
-        js_sys::Uint8Array::from(self.body.as_slice())
-    }
-
-    /// Take the response right, once.
-    ///
-    /// # Errors
     /// Returns a state error after the first call.
     pub fn take_right(&mut self) -> Result<WasmResponseRight, JsValue> {
-        Ok(WasmResponseRight {
-            response_capability: Some(self.right.take().ok_or_else(consumed_error)?),
-        })
+        Ok(WasmResponseRight(Some(take(&mut self.right)?)))
     }
 }
 
-/// The right of one checked request to send one protected reply.
+/// Reads the body of a request.
+#[wasm_bindgen(js_name = RequestReader)]
+pub struct WasmRequestReader(Option<RequestReader>);
+
+#[wasm_bindgen(js_class = RequestReader)]
+impl WasmRequestReader {
+    /// Return the next clear part, or `undefined` if the reader used all input.
+    ///
+    /// # Errors
+    ///
+    /// Returns a parse, limit, or authentication error.
+    pub fn feed(&mut self, input: &[u8]) -> Result<Option<WasmPart>, JsValue> {
+        let reader = live(&mut self.0)?;
+        Ok(clear_part(read(input, |rest| reader.feed(rest))?))
+    }
+
+    /// The end of the outer body: return the next clear part, or `undefined` if the request is whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of `feed`, also for a cut request.
+    pub fn finish(&mut self) -> Result<Option<WasmPart>, JsValue> {
+        let reader = live(&mut self.0)?;
+        Ok(clear_part(read(&[], |_| reader.finish())?))
+    }
+
+    /// Read a body that the host holds whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of `finish`.
+    pub fn read_to_end(&mut self, input: &[u8]) -> Result<Uint8Array, JsValue> {
+        let body = take(&mut self.0)?.read_to_end(input).map_err(fail)?;
+        Ok(Uint8Array::from(body.as_slice()))
+    }
+}
+
+/// The right to protect one reply.
 #[wasm_bindgen(js_name = ResponseRight)]
-#[derive(Default)]
-pub struct WasmResponseRight {
-    response_capability: Option<ResponseCapability>,
+pub struct WasmResponseRight(Option<ResponseRight>);
+
+impl WasmResponseRight {
+    /// Use the right up, but keep it if the engine gives it back with an error.
+    fn use_up<R>(
+        &mut self,
+        work: impl FnOnce(ResponseRight) -> Result<R, (Error, ResponseRight)>,
+    ) -> Result<R, JsValue> {
+        work(take(&mut self.0)?).map_err(|(error, right)| {
+            self.0 = Some(right);
+            fail(error)
+        })
+    }
 }
 
 #[wasm_bindgen(js_class = ResponseRight)]
 impl WasmResponseRight {
-    /// Consume the response capability and protect one response.
+    /// Protect one whole reply.
     ///
     /// # Errors
     ///
-    /// Returns a stable JavaScript error value for consumed state, invalid
-    /// response data, entropy failure, or cryptographic failure.
-    pub fn protect_response(
+    /// Returns a state, validation, or cryptographic error. An invalid reply keeps the right.
+    pub fn protect(
         &mut self,
         status: u16,
         headers_json: &str,
         body: &[u8],
-    ) -> Result<Vec<u8>, JsValue> {
-        let capability = self.response_capability.take().ok_or_else(consumed_error)?;
-        capability
-            .protect_finite_parts(status, parse_headers(headers_json)?, body)
-            .map_err(js_error)
+    ) -> Result<Uint8Array, JsValue> {
+        let headers = parse_headers(headers_json)?;
+        let bytes = self.use_up(|right| right.protect(status, &headers, body))?;
+        Ok(Uint8Array::from(bytes.as_slice()))
     }
 
-    /// Start a response record stream with checked status and fields.
+    /// Start an SSE reply.
     ///
     /// # Errors
-    /// Returns a state, validation, entropy, or cryptographic error.
-    pub fn start_response(
+    ///
+    /// Returns the errors of `protect`.
+    pub fn begin(
         &mut self,
         status: u16,
         headers_json: &str,
-    ) -> Result<WasmResponseSealer, JsValue> {
-        let capability = self.response_capability.take().ok_or_else(consumed_error)?;
-        let (inner, first) = capability
-            .into_sealer(status, parse_headers(headers_json)?)
-            .map_err(js_error)?;
-        Ok(WasmResponseSealer { inner, first })
+    ) -> Result<WasmResponseWriter, JsValue> {
+        let headers = parse_headers(headers_json)?;
+        let (writer, bytes) = self.use_up(|right| right.begin(status, &headers))?;
+        Ok(WasmResponseWriter {
+            bytes,
+            writer: Some(writer),
+        })
     }
 }
 
-/// One checked response writer for a finite body or complete SSE blocks.
-#[wasm_bindgen(js_name = ResponseSealer)]
-pub struct WasmResponseSealer {
-    inner: ResponseSealer,
-    first: Vec<u8>,
+/// Writes the events of one SSE reply.
+#[wasm_bindgen(js_name = ResponseWriter)]
+pub struct WasmResponseWriter {
+    bytes: Vec<u8>,
+    writer: Option<ResponseWriter>,
 }
 
-#[wasm_bindgen(js_class = ResponseSealer)]
-impl WasmResponseSealer {
-    /// Move the response prefix and START record into JavaScript.
-    pub fn take_start(&mut self) -> js_sys::Uint8Array {
-        js_sys::Uint8Array::from(std::mem::take(&mut self.first).as_slice())
+#[wasm_bindgen(js_class = ResponseWriter)]
+impl WasmResponseWriter {
+    /// Move the first bytes of the reply into one JavaScript array.
+    pub fn take_bytes(&mut self) -> Uint8Array {
+        Uint8Array::from(std::mem::take(&mut self.bytes).as_slice())
     }
 
-    /// Protect a finite body once. An empty body emits no DATA record.
+    /// Protect one whole event with LF line ends.
     ///
     /// # Errors
-    /// Returns a validation, limit, or cryptographic error.
-    pub fn seal_finite_body(&mut self, body: &[u8]) -> Result<Option<Vec<u8>>, JsValue> {
-        self.inner.seal_finite_body(body).map_err(js_error)
+    ///
+    /// Returns a state, shape, limit, or cryptographic error.
+    pub fn seal_event(&mut self, event: &[u8]) -> Result<Uint8Array, JsValue> {
+        let bytes = live(&mut self.writer)?.seal_event(event).map_err(fail)?;
+        Ok(Uint8Array::from(bytes.as_slice()))
     }
 
-    /// Protect one complete LF-normalized SSE block.
+    /// Return the last bytes.
     ///
     /// # Errors
-    /// Returns a shape, limit, or cryptographic error.
-    pub fn seal_sse_block(&mut self, block: &[u8]) -> Result<Vec<u8>, JsValue> {
-        self.inner.seal_sse_block(block).map_err(js_error)
-    }
-
-    /// Protect END. In finite mode, call `seal_finite_body` once first, even
-    /// for an empty body. The caller then ends the outer HTTP body.
     ///
-    /// # Errors
     /// Returns a state or cryptographic error.
-    pub fn finish(&mut self) -> Result<Vec<u8>, JsValue> {
-        self.inner.finish().map_err(js_error)
+    pub fn finish(&mut self) -> Result<Uint8Array, JsValue> {
+        let bytes = take(&mut self.writer)?.finish().map_err(fail)?;
+        Ok(Uint8Array::from(bytes.as_slice()))
     }
-}
-
-impl From<Fault> for JsValue {
-    fn from(fault: Fault) -> Self {
-        JsValue::from_str(&fault.0)
-    }
-}
-
-fn js_error(error: Error) -> JsValue {
-    Fault::from(error).into()
 }

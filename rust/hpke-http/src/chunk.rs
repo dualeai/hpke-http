@@ -36,9 +36,18 @@ impl Length {
         match usize::try_from(length) {
             Ok(0) => Ok(Some((Self::ToEnd, width))),
             Ok(length) if length <= MAX_CIPHERTEXT => Ok(Some((Self::Exact(length), width))),
-            _ => Err(Error::LimitExceeded),
+            // The format sets this bound, and no setting changes it.
+            _ => Err(Error::MalformedEnvelope),
         }
     }
+}
+
+/// Move bytes from `input` to `buffer`, until `buffer` has `size` bytes.
+pub(crate) fn fill(buffer: &mut Vec<u8>, input: &mut &[u8], size: usize) {
+    let missing = size.saturating_sub(buffer.len());
+    let (now, rest) = input.split_at(missing.min(input.len()));
+    buffer.extend_from_slice(now);
+    *input = rest;
 }
 
 /// Cuts a body into the ciphertexts of its chunks. It holds at most one chunk.
@@ -64,9 +73,7 @@ impl Splitter {
                     }
                 }
                 Some(Length::Exact(length)) => {
-                    let (now, later) = input.split_at(input.len().min(length - self.held.len()));
-                    self.held.extend_from_slice(now);
-                    *input = later;
+                    fill(&mut self.held, input, length);
                     if self.held.len() == length {
                         self.open = None;
                         return Ok(Some(std::mem::take(&mut self.held)));
@@ -74,7 +81,7 @@ impl Splitter {
                 }
                 Some(Length::ToEnd) => {
                     if input.len() > MAX_CIPHERTEXT - self.held.len() {
-                        return Err(Error::LimitExceeded);
+                        return Err(Error::MalformedEnvelope);
                     }
                     self.held.extend_from_slice(input);
                     *input = &[];
@@ -183,9 +190,9 @@ mod tests {
     };
     use crate::{
         Error,
-        corpus_tests::hex,
         crypto::TAG_LEN,
         hpke::{ENC_LEN, Opener, Sealer},
+        vectors::hex,
     };
 
     const NONCE_LEN: usize = 32;
@@ -355,7 +362,7 @@ mod tests {
             splitter.feed(&mut &vec![0; size - 1][..]).unwrap();
             assert_eq!(splitter.feed(&mut &[0][..]).is_ok(), valid);
         }
-        assert_eq!(Length::read(&[0xff; 8]), Err(Error::LimitExceeded));
+        assert_eq!(Length::read(&[0xff; 8]), Err(Error::MalformedEnvelope));
         // Wider forms of the same numbers.
         assert_eq!(Length::read(&[0x40, 0]), Ok(Some((Length::ToEnd, 2))));
         assert_eq!(Length::read(&[0x40, 20]), Ok(Some((Length::Exact(20), 2))));

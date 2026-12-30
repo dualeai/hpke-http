@@ -1,7 +1,10 @@
 //! Conversions that the WASM module and the Node add-on share.
 
+use std::fmt::Write as _;
+
 use hpke_http::{
-    CONNECTION_FIELDS, Error, HeaderField, Limits, MAX_KEY_RECORD_LEN, Method, VERSION,
+    CONNECTION_FIELDS, Error, HeaderField, Limits, MAX_KEY_RECORD_LEN, Method, Refusal,
+    RequestHead, ResponsePart, VERSION,
 };
 
 type NativeHeaders = Vec<(String, String)>;
@@ -21,16 +24,32 @@ impl From<Error> for Fault {
     }
 }
 
+/// A refusal has one more line before the message: the status, one space, and the reply as hexadecimal
+/// digits. An error that has only text is the one form that both modules can throw.
+impl From<Refusal> for Fault {
+    fn from(refusal: Refusal) -> Self {
+        let (code, status) = (refusal.error.code(), refusal.status);
+        let mut text = format!("{code}\n{status} ");
+        for byte in refusal.reply.unwrap_or_default() {
+            // A write to a String cannot fail.
+            let _ = write!(text, "{byte:02x}");
+        }
+        let _ = write!(text, "\n{}", refusal.error);
+        Self(text)
+    }
+}
+
 pub(crate) fn consumed_error() -> Fault {
     Fault::new("state_consumed", "continuation already consumed")
 }
 
 /// Values of the engine for the TypeScript code, with one space between them: version, largest key
-/// record, default body limit, and the connection fields.
+/// record, default body limit, the methods with commas, and the connection fields.
 pub(crate) fn facts() -> String {
     let max_body_len = Limits::default().max_body_len;
+    let methods = Method::ALL.map(Method::as_str).join(",");
     let fields = CONNECTION_FIELDS.join(" ");
-    format!("{VERSION} {MAX_KEY_RECORD_LEN} {max_body_len} {fields}")
+    format!("{VERSION} {MAX_KEY_RECORD_LEN} {max_body_len} {methods} {fields}")
 }
 
 /// Build checked limits. Missing values use the defaults of the engine.
@@ -89,8 +108,18 @@ pub(crate) fn unix_seconds(value: f64) -> Result<u64, Fault> {
     Ok(seconds)
 }
 
-pub(crate) fn parse_method(value: &str) -> Result<Method, Fault> {
-    Ok(Method::from_bytes(value.as_bytes())?)
+pub(crate) fn request_head(
+    method: &str,
+    authority: String,
+    path: String,
+    headers_json: &str,
+) -> Result<RequestHead, Fault> {
+    Ok(RequestHead {
+        method: Method::from_bytes(method.as_bytes())?,
+        authority: authority.into_bytes(),
+        path: path.into_bytes(),
+        headers: parse_headers(headers_json)?,
+    })
 }
 
 pub(crate) fn parse_headers(input: &str) -> Result<Vec<HeaderField>, Fault> {
@@ -117,4 +146,57 @@ pub(crate) fn serialize_headers(headers: &[HeaderField]) -> Result<String, Fault
 /// Read one authenticated text field. The engine lets only ASCII through.
 pub(crate) fn text(bytes: Vec<u8>) -> Result<String, Fault> {
     Ok(String::from_utf8(bytes).map_err(|_| Error::MalformedEnvelope)?)
+}
+
+/// What a reader of the engine gives, and the number of input bytes that it used for that.
+#[derive(Default)]
+pub(crate) struct PartData {
+    pub(crate) used: u32,
+    /// 1: the head of an SSE reply. 2: clear bytes. 3: a whole finite reply.
+    pub(crate) kind: u32,
+    pub(crate) status: u32,
+    pub(crate) headers_json: String,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl PartData {
+    pub(crate) fn clear(used: u32, bytes: Vec<u8>) -> Self {
+        Self {
+            used,
+            kind: 2,
+            bytes,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn reply(used: u32, part: ResponsePart) -> Result<Self, Fault> {
+        let (kind, status, headers, bytes) = match part {
+            ResponsePart::Head(head) => (1, head.status, head.headers, Vec::new()),
+            ResponsePart::Sse(bytes) => return Ok(Self::clear(used, bytes)),
+            ResponsePart::Finite(reply) => (3, reply.status, reply.headers, reply.body),
+        };
+        Ok(Self {
+            used,
+            kind,
+            status: status.into(),
+            headers_json: serialize_headers(&headers)?,
+            bytes,
+        })
+    }
+}
+
+/// Call a reader of the engine once. `None`: it used the whole input and needs more bytes.
+pub(crate) fn read<T, E>(
+    input: &[u8],
+    call: impl FnOnce(&mut &[u8]) -> Result<Option<T>, E>,
+) -> Result<Option<(u32, T)>, Fault>
+where
+    Fault: From<E>,
+{
+    let mut rest = input;
+    let Some(output) = call(&mut rest)? else {
+        return Ok(None);
+    };
+    let used = u32::try_from(input.len() - rest.len()).map_err(|_| Error::LimitExceeded)?;
+    Ok(Some((used, output)))
 }

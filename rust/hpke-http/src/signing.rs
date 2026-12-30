@@ -13,14 +13,14 @@
 //!
 //! fn main() -> Result<(), hpke_http::Error> {
 //!     let (root_private, root_public) = signing::generate_root_key_pair()?.into_parts();
-//!     let (private_key, public_key) = generate_key_pair(b"api-2026")?.into_parts();
+//!     let (private_key, public_key) = generate_key_pair(26)?.into_parts();
 //!     // 2050-01-01. `record` is the PEM text that the server gets.
 //!     let record = signing::sign_key_record(&root_private, &public_key, 2_524_608_000, 3600)?;
 //!     let server = Server::new(&private_key, &record, Limits::default())?;
 //!     // The server returns `body` for a key GET. The client checks it.
 //!     let body = server.key_record().unwrap_or_default();
 //!     let key = ServerKey::from_record(body, &TrustedRoots::new(&[root_public])?)?;
-//!     assert_eq!(key.key_id(), b"api-2026");
+//!     assert_eq!(key.key_id(), 26);
 //!     Ok(())
 //! }
 //! ```
@@ -37,7 +37,7 @@ pub use crate::pem::KeyFileKind;
 use crate::{
     Error, KeyPair,
     crypto::{Backend, PQ_SIGNATURE_LEN, aws_lc::AwsLc, random},
-    keys::{self, PublicFields, RECORD_CONTEXT, RecordFields, SPKI_PREFIX},
+    keys::{self, KeyConfig, RECORD_CONTEXT, RecordFields, SPKI_PREFIX},
     pem,
     signature::{self, LABEL},
 };
@@ -152,9 +152,7 @@ pub fn sign_key_record(
     if use_for_s == 0 {
         return Err(Error::InvalidConfiguration);
     }
-    let mut record = keys::server_public_bytes(server_public_key)?;
-    record.extend_from_slice(&expires_at.to_be_bytes());
-    record.extend_from_slice(&use_for_s.to_be_bytes());
+    let mut record = keys::signed_fields(server_public_key, expires_at, use_for_s)?;
     let signature = RootPrivate::from_bytes(&root.bytes)?.sign(&record, RECORD_CONTEXT)?;
     record.extend_from_slice(&signature);
     Ok(pem::encode(KeyFileKind::KeyRecord, &record).to_string())
@@ -169,7 +167,7 @@ pub struct KeyFile {
     /// All files of one key have the same value.
     pub fingerprint: [u8; 32],
     /// Server key ID, for a server public key or a key record.
-    pub key_id: Option<Vec<u8>>,
+    pub key_id: Option<u8>,
     /// Unix second from which clients refuse the key, for a key record.
     pub expires_at: Option<u64>,
     /// Seconds between two key GETs of a client, for a key record.
@@ -202,8 +200,8 @@ pub fn describe(file: &[u8]) -> Result<KeyFile, Error> {
         KeyFileKind::ServerPrivate => (keys::load_private(text)?.1, None),
         KeyFileKind::ServerPublic => {
             keys::server_public_bytes(text)?;
-            let fields = PublicFields::parse(&block.bytes)?;
-            (fields.key.to_vec(), Some(fields.key_id.to_vec()))
+            let config = KeyConfig::from_file(&block.bytes)?;
+            (config.key.to_vec(), Some(config.key_id))
         }
         KeyFileKind::KeyRecord => return describe_record(&block.bytes),
     };
@@ -221,8 +219,8 @@ fn describe_record(record: &[u8]) -> Result<KeyFile, Error> {
     let fields = RecordFields::parse(record)?;
     Ok(KeyFile {
         kind: KeyFileKind::KeyRecord,
-        fingerprint: AwsLc::sha256(&[fields.public.key]),
-        key_id: Some(fields.public.key_id.to_vec()),
+        fingerprint: AwsLc::sha256(&[fields.config.key]),
+        key_id: Some(fields.config.key_id),
         expires_at: Some(fields.expires_at),
         use_for_s: Some(fields.use_for_s),
         record: Some(record.to_vec()),

@@ -1,4 +1,4 @@
-//! Bounded-input policy for protocol version 4.
+//! The limits of one engine.
 
 use crate::Error;
 
@@ -10,7 +10,7 @@ pub const HARD_MAX_HEADER_BYTES: usize = 48 * 1024;
 pub const HARD_MAX_HEADER_COUNT: usize = 256;
 /// Largest value of [`Limits::max_target_len`] (8 KiB).
 pub const HARD_MAX_TARGET_LEN: usize = 8 * 1024;
-/// Largest size of a server key ID or a PSK ID, in bytes.
+/// Largest size of a PSK ID, in bytes.
 pub const HARD_MAX_ID_LEN: usize = 255;
 /// Largest value of [`Limits::max_request_bytes`] (4 GiB).
 pub const HARD_MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -21,17 +21,19 @@ pub const HARD_MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// which must be at least one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
-    /// Largest body that the engine holds whole: a finite reply, an SSE block, and the
-    /// request body of `Client::protect` and `StreamRequestOpener::read_to_end`. A
-    /// request must also fit `max_request_bytes`. Default: 8 MiB.
+    /// Largest clear body that the engine holds whole: a finite reply, an SSE event that
+    /// the server writes, and the request body of `Client::protect` and
+    /// `RequestReader::read_to_end`. A request must also fit `max_request_bytes`.
+    /// Default: 8 MiB.
     pub max_body_len: usize,
-    /// Largest sum of header name and value bytes in one message. Default: 16 KiB.
+    /// Largest sum of header name and value bytes in one message, with the fields that the
+    /// library writes. Default: 16 KiB.
     pub max_header_bytes: usize,
     /// Largest number of header fields in one message. Default: 64.
     pub max_header_count: usize,
     /// Largest sum of authority and path bytes. Default: 8 KiB.
     pub max_target_len: usize,
-    /// Largest clear request body over all DATA records. Default: 1 GiB.
+    /// Largest clear request body. Default: 1 GiB.
     pub max_request_bytes: u64,
 }
 

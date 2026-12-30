@@ -15,19 +15,19 @@ from hpke_http import (
     Header,
     Limits,
     ProtocolError,
-    Response,
     Server,
+    StartReader,
     StateError,
     TransportError,
 )
 from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
-from hpke_http.protocol import ProtectedRequest, StreamRequestSealer
+from hpke_http.protocol import RequestWriter, ResponseReader
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import RESPONSE_MEDIA_TYPE, filter_request_headers, filter_response_headers
-from tests.stream_request import open_stream_request
+from tests.exchange import open_request, refuse
 from tests.worker_gate import WorkerGate
 
-KEY_ID = b"primary-2026-09"
+KEY_ID = 7
 PSK = b"a 32-byte minimum test credential!"
 PSK_ID = b"tenant-42"
 
@@ -46,26 +46,23 @@ async def test_httpx_adapter_protects_complete_exchange_without_ambient_headers(
         assert "cookie" not in request.headers
         assert "x-default" not in request.headers
         assert "x-logical" not in request.headers
-        opened = open_stream_request(server, await request.aread(), PSK)
-        checked_request = opened.request
-        assert checked_request.path == "/items?limit=2"
-        assert json.loads(checked_request.body) == {"name": request_name}
-        assert all(field.name != "accept-encoding" for field in checked_request.headers)
-        assert Header("authorization", "Bearer inner-secret") in checked_request.headers
-        assert Header("cookie", "session=inner-secret") in checked_request.headers
-        assert Header("x-default", "logical-default") in checked_request.headers
-        assert Header("x-logical", "yes") in checked_request.headers
-        envelope = opened.protect_response(
-            Response(
-                status=201,
-                headers=(
-                    Header("content-type", "application/json"),
-                    Header("content-length", str(len(response_body))),
-                    Header("set-cookie", "first=1; Path=/"),
-                    Header("set-cookie", "second=2; Path=/"),
-                ),
-                body=response_body,
-            )
+        opened = open_request(server, await request.aread(), PSK)
+        assert opened.head.path == "/items?limit=2"
+        assert json.loads(opened.body) == {"name": request_name}
+        assert all(field.name != "accept-encoding" for field in opened.head.headers)
+        assert Header("authorization", "Bearer inner-secret") in opened.head.headers
+        assert Header("cookie", "session=inner-secret") in opened.head.headers
+        assert Header("x-default", "logical-default") in opened.head.headers
+        assert Header("x-logical", "yes") in opened.head.headers
+        envelope = opened.right.protect(
+            status=201,
+            headers=(
+                Header("content-type", "application/json"),
+                Header("content-length", str(len(response_body))),
+                Header("set-cookie", "first=1; Path=/"),
+                Header("set-cookie", "second=2; Path=/"),
+            ),
+            body=response_body,
         )
         return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=envelope)
 
@@ -134,6 +131,8 @@ def test_transport_filters_are_direction_aware_and_honor_connection_nominations(
         with pytest.raises(TransportError) as captured:
             filter_headers((("content-encoding", "gzip"),))
         assert captured.value.code == "inner_content_encoding"
+        # The engine writes this field itself, and refuses it from an adapter.
+        assert filter_headers((("content-encoding", "Identity"), ("x-app", "1"))) == (Header("x-app", "1"),)
 
     fields = (
         ("Connection", "X-Hop, X-Other"),
@@ -154,36 +153,6 @@ def test_transport_filters_are_direction_aware_and_honor_connection_nominations(
         Header("set-cookie", "first=1"),
         Header("set-cookie", "second=2"),
     )
-
-
-@pytest.mark.asyncio
-async def test_httpx_adapter_rejects_nonidentity_authenticated_content() -> None:
-    key_pair = make_local_keys(KEY_ID)
-    server = Server(key_pair.server_private_key, key_pair.key_record)
-
-    async def transport(request: httpx.Request) -> httpx.Response:
-        opened = open_stream_request(server, await request.aread(), PSK)
-        envelope = opened.protect_response(
-            Response(
-                status=200,
-                headers=(Header("content-encoding", "gzip"),),
-                body=b"compressed",
-            )
-        )
-        return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=envelope)
-
-    async with (
-        HPKEEndpoint(
-            "https://api.example.test/protected",
-            pinned_key=key_pair.server_public_key,
-            transport=httpx.MockTransport(transport),
-        ) as endpoint,
-        HPKEAsyncClient(endpoint, PSK, PSK_ID) as adapter,
-    ):
-        with pytest.raises(TransportError) as captured:
-            await adapter.get("https://api.example.test/items")
-    assert captured.value.code == "inner_content_encoding"
-    server.close()
 
 
 @pytest.mark.asyncio
@@ -235,8 +204,8 @@ async def test_httpx_adapter_bounds_unannounced_outer_response_bytes() -> None:
             closed = True
 
     async def transport(request: httpx.Request) -> httpx.Response:
-        opened = open_stream_request(server, await request.aread(), PSK)
-        envelope = opened.protect_response(Response(status=200, body=b"ab"))
+        opened = open_request(server, await request.aread(), PSK)
+        envelope = opened.right.protect(200, (), b"ab")
         response = httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, stream=OversizedStream(envelope))
         assert "content-length" not in response.headers
         return response
@@ -319,10 +288,9 @@ async def _parts(count: int) -> AsyncIterator[bytes]:
 
 
 @pytest.mark.asyncio
-async def test_httpx_a_bad_reply_after_the_upload_closes_the_response_right(monkeypatch: pytest.MonkeyPatch) -> None:
-    # MockTransport reads the whole body first, so the writer ends and gives its response right.
+async def test_httpx_a_bad_reply_after_the_upload_closes_its_reader(monkeypatch: pytest.MonkeyPatch) -> None:
     gate = WorkerGate()
-    monkeypatch.setattr(ProtectedRequest, "close", gate.watch("close", ProtectedRequest.close))
+    monkeypatch.setattr(ResponseReader, "close", gate.watch("close", ResponseReader.close))
     key_pair = make_local_keys(KEY_ID)
     async with (
         HPKEEndpoint(
@@ -334,7 +302,37 @@ async def test_httpx_a_bad_reply_after_the_upload_closes_the_response_right(monk
     ):
         with pytest.raises(TransportError):
             await client.post("https://api.example.test/upload", content=b"small")
-    assert len(gate.closed) == 1
+    assert gate.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [409, 421, 503])
+async def test_httpx_a_refusal_before_the_end_of_an_upload_reaches_the_app(status: int) -> None:
+    keys = make_local_keys(KEY_ID)
+
+    class EarlyReply(httpx.AsyncBaseTransport):
+        """Answer after the start of the request. MockTransport reads the whole body first."""
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            reader = StartReader()
+            async for part in cast(httpx.AsyncByteStream, request.stream):
+                _, start = reader.feed(part)
+                if start is not None:
+                    reply = refuse(server, start, PSK, status)
+                    return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=reply)
+            pytest.fail("the upload ended before its start")
+
+    with Server(keys.server_private_key, keys.key_record) as server:
+        async with (
+            HPKEEndpoint(
+                "https://api.example.test/protected", pinned_key=keys.server_public_key, transport=EarlyReply()
+            ) as endpoint,
+            HPKEAsyncClient(endpoint, PSK, PSK_ID) as client,
+            asyncio.timeout(5),
+        ):
+            # This upload does not end in the time of the test.
+            response = await client.post("https://api.example.test/upload", content=_parts(1 << 40))
+    assert (response.status_code, response.content) == (status, b"")
 
 
 class _BodyInItsOwnTask(httpx.AsyncBaseTransport):
@@ -360,10 +358,10 @@ class _BodyInItsOwnTask(httpx.AsyncBaseTransport):
 
 @pytest.mark.asyncio
 async def test_httpx_a_transport_that_sends_the_body_in_its_own_task(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Like httpx-aiohttp: the request closes the sealer when it ends, also while that task waits for a worker push.
+    # Like httpx-aiohttp: the request closes the writer when it ends, also while that task waits for a worker push.
     gate = WorkerGate()
-    monkeypatch.setattr(StreamRequestSealer, "push", gate.hold(StreamRequestSealer.push))
-    monkeypatch.setattr(StreamRequestSealer, "close", gate.watch("close", StreamRequestSealer.close))
+    monkeypatch.setattr(RequestWriter, "push", gate.hold(RequestWriter.push))
+    monkeypatch.setattr(RequestWriter, "close", gate.watch("close", RequestWriter.close))
     reply_now = asyncio.Event()
     key_pair = make_local_keys(KEY_ID)
     async with (
@@ -380,8 +378,8 @@ async def test_httpx_a_transport_that_sends_the_body_in_its_own_task(monkeypatch
             reply_now.set()
             # The request ends while the push is held.
             ended_before_the_push = bool((await asyncio.wait({task}, timeout=3))[0])
-            # The request closed its sealer when it ended: the held push can give no record.
-            closed_at_the_end = all(sealer in gate.closed for sealer in gate.held)
+            # The request closed its writer when it ended: the held push can give no bytes.
+            closed_at_the_end = all(writer in gate.closed for writer in gate.held)
         finally:
             gate.release.set()
         outcome = (await asyncio.gather(task, return_exceptions=True))[0]

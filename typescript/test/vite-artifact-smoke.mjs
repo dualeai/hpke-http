@@ -59,7 +59,7 @@ try {
       '    throw new Error("unknown browser mode");',
       '  }',
       '  if (!isInitialized()) throw new Error("browser WASM did not initialize");',
-      '  const keys = generateKeyPair(new TextEncoder().encode("vite-key"));',
+      '  const keys = generateKeyPair(7);',
       '  if (!keys.publicKey.includes("HPKE-HTTP SERVER PUBLIC KEY") || !keys.privateKey.includes("HPKE-HTTP SERVER PRIVATE KEY")) {',
       '    throw new Error("browser WASM returned invalid keys");',
       '  }',

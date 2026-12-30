@@ -1,11 +1,8 @@
-//! Requests, replies, and their fields, with the checks of hpke-http/4 on them.
-//!
-//! The form is not Binary HTTP (RFC 9292). A decoder checks each limit before it
-//! copies a field.
+//! Requests, replies, and their fields, with the HTTP rules of PROTOCOL.md, "Logical HTTP checks".
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::{Error, Limits, Method, bhttp::Field, varint};
+use crate::{Error, Limits, Method, bhttp::Field};
 
 /// Names of fields for one connection. The engine refuses them in each message, so an
 /// adapter removes them first.
@@ -36,9 +33,9 @@ pub struct HeaderField {
     pub value: Vec<u8>,
 }
 
-/// A complete plaintext request supplied to or returned by the engine.
+/// The head of a request: from the app on the client, and checked on the server.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Request {
+pub struct RequestHead {
     /// Supported HTTP method.
     pub method: Method,
     /// URI authority, such as `api.example.com` or `api.example.com:8443`.
@@ -47,57 +44,6 @@ pub struct Request {
     pub path: Vec<u8>,
     /// Ordered end-to-end HTTP fields.
     pub headers: Vec<HeaderField>,
-    /// Complete bounded request body. Empty bodies remain authenticated.
-    pub body: Vec<u8>,
-}
-
-/// Request fields without a body. Client input before protection and checked
-/// fields after server admission.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RequestHead {
-    /// Supported HTTP method.
-    pub method: Method,
-    /// URI authority.
-    pub authority: Vec<u8>,
-    /// Path and optional query.
-    pub path: Vec<u8>,
-    /// Ordered end-to-end HTTP fields.
-    pub headers: Vec<HeaderField>,
-}
-
-pub(crate) fn encode_stream_head(head: &RequestHead, limits: Limits) -> Result<Vec<u8>, Error> {
-    validate_target(head.method, &head.authority, &head.path, limits)?;
-    validate_fields(&head.headers, limits)?;
-    let fields = encode_fields(&head.headers);
-    let mut output = Vec::with_capacity(fields.len() + head.authority.len() + head.path.len() + 64);
-    varint::write_vec(&mut output, head.method.as_bytes());
-    varint::write_vec(&mut output, &head.authority);
-    varint::write_vec(&mut output, &head.path);
-    varint::write_vec(&mut output, &fields);
-    Ok(output)
-}
-
-/// Gives the Content-Length too.
-pub(crate) fn decode_stream_head(
-    mut input: &[u8],
-    limits: Limits,
-) -> Result<(RequestHead, Option<u64>), Error> {
-    let method = Method::from_bytes(read_vector(&mut input)?)?;
-    let authority = read_vector(&mut input)?;
-    let path = read_vector(&mut input)?;
-    validate_target(method, authority, path, limits).map_err(decode_error)?;
-    let headers = decode_fields(read_vector(&mut input)?, limits)?;
-    if !input.is_empty() {
-        return Err(Error::MalformedEnvelope);
-    }
-    let length = content_length(&headers).map_err(decode_error)?;
-    let head = RequestHead {
-        method,
-        authority: authority.to_vec(),
-        path: path.to_vec(),
-        headers,
-    };
-    Ok((head, length))
 }
 
 fn values<'a>(headers: &'a [HeaderField], name: &str) -> impl Iterator<Item = &'a [u8]> {
@@ -244,14 +190,14 @@ pub(crate) fn drop_coded_fields(headers: &mut Vec<HeaderField>) {
     headers.retain(|field| field.name != b"content-encoding" && field.name != b"content-length");
 }
 
-/// A complete plaintext response supplied to or returned by the engine.
+/// A whole finite reply.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Response {
     /// Final HTTP status code in the inclusive range 200 through 599.
     pub status: u16,
     /// Ordered end-to-end HTTP fields.
     pub headers: Vec<HeaderField>,
-    /// Complete bounded response body. Empty bodies remain authenticated.
+    /// Whole clear body.
     pub body: Vec<u8>,
 }
 
@@ -261,63 +207,6 @@ pub(crate) const fn decode_error(error: Error) -> Error {
         Error::InvalidConfiguration => Error::MalformedEnvelope,
         other => other,
     }
-}
-
-pub(crate) fn encode_fields(headers: &[HeaderField]) -> Vec<u8> {
-    let mut output = Vec::new();
-    for field in headers {
-        varint::write_vec(&mut output, &field.name);
-        varint::write_vec(&mut output, &field.value);
-    }
-    output
-}
-
-pub(crate) fn decode_fields(mut input: &[u8], limits: Limits) -> Result<Vec<HeaderField>, Error> {
-    let mut headers = Vec::new();
-    let mut header_bytes = 0;
-    while !input.is_empty() {
-        if headers.len() >= limits.max_header_count {
-            return Err(Error::LimitExceeded);
-        }
-        let name = read_vector(&mut input)?;
-        let value = read_vector(&mut input)?;
-        header_bytes += name.len() + value.len();
-        if header_bytes > limits.max_header_bytes {
-            return Err(Error::LimitExceeded);
-        }
-        if !valid_field(name, value) {
-            return Err(Error::MalformedEnvelope);
-        }
-        headers.push(HeaderField {
-            name: name.to_vec(),
-            value: value.to_vec(),
-        });
-    }
-    Ok(headers)
-}
-
-pub(crate) fn validate_request(request: &Request, limits: Limits) -> Result<(), Error> {
-    validate_target(request.method, &request.authority, &request.path, limits)?;
-    let body_len = request.body.len();
-    if body_len > limits.max_body_len {
-        return Err(Error::LimitExceeded);
-    }
-    validate_fields(&request.headers, limits)?;
-    if content_length(&request.headers)?.is_some_and(|length| length != body_len as u64) {
-        return Err(Error::InvalidConfiguration);
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_response_head(
-    status: u16,
-    headers: &[HeaderField],
-    limits: Limits,
-) -> Result<(), Error> {
-    if !(200..=599).contains(&status) {
-        return Err(Error::InvalidConfiguration);
-    }
-    validate_fields(headers, limits)
 }
 
 pub(crate) fn validate_target(
@@ -451,92 +340,4 @@ fn decode_path(path: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(decoded)
-}
-
-/// hpke-http/4 permits only the shortest form.
-fn read_varint(input: &mut &[u8]) -> Result<u64, Error> {
-    let (value, width) = varint::read(input)
-        .filter(|(value, width)| varint::length(*value) == *width)
-        .ok_or(Error::MalformedEnvelope)?;
-    *input = &input[width..];
-    Ok(value)
-}
-
-fn read_vector<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Error> {
-    let length = usize::try_from(read_varint(input)?).map_err(|_| Error::MalformedEnvelope)?;
-    let (value, rest) = input
-        .split_at_checked(length)
-        .ok_or(Error::MalformedEnvelope)?;
-    *input = rest;
-    Ok(value)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::decode_stream_head;
-    use crate::{Error, Limits};
-
-    #[test]
-    fn decoder_applies_its_own_limits() {
-        let exact = Limits {
-            max_header_count: 3,
-            max_header_bytes: 4,
-            max_target_len: 5,
-            ..Limits::default()
-        };
-        let mut small = [exact; 3];
-        small[0].max_header_count -= 1;
-        small[1].max_header_bytes -= 1;
-        small[2].max_target_len -= 1;
-        let head = b"\x04POST\x04a.io\x01/\x0a\x01a\0\x01b\0\x01c\x01x";
-        assert!(decode_stream_head(head, exact).is_ok());
-        for limits in small {
-            assert_eq!(
-                decode_stream_head(head, limits).err(),
-                Some(Error::LimitExceeded)
-            );
-        }
-    }
-
-    /// A client with a valid credential can seal any bytes, so the decoder checks all of them.
-    #[test]
-    fn stream_head_decoder_refuses_bad_clear_bytes() {
-        const METHOD: &[u8] = b"\x04POST";
-        const AUTHORITY: &[u8] = b"\x10api.example.test";
-        const PATH: &[u8] = b"\x06/items";
-        let decode = |parts: [&[u8]; 4]| decode_stream_head(&parts.concat(), Limits::default());
-        assert!(decode([METHOD, AUTHORITY, PATH, b"\0"]).is_ok());
-        for (name, parts) in [
-            (
-                "a length in two bytes",
-                [b"\x40\x04POST", AUTHORITY, PATH, b"\0"],
-            ),
-            (
-                "a path with two dots",
-                [METHOD, AUTHORITY, b"\x07/a/../b", b"\0"],
-            ),
-            (
-                "a field name with a capital",
-                [METHOD, AUTHORITY, PATH, b"\x07\x04Host\x01x"],
-            ),
-            (
-                "a field name with no value",
-                [METHOD, AUTHORITY, PATH, b"\x02\x01x"],
-            ),
-            (
-                "an authority with one bracket",
-                [METHOD, b"\x05[a.io", PATH, b"\0"],
-            ),
-            (
-                "a Content-Length that is not a number",
-                [METHOD, AUTHORITY, PATH, b"\x11\x0econtent-length\x01x"],
-            ),
-        ] {
-            assert_eq!(
-                decode(parts).err(),
-                Some(Error::MalformedEnvelope),
-                "{name}"
-            );
-        }
-    }
 }

@@ -1,11 +1,11 @@
 import type * as Native from "../_native/index.js";
 import { PACKAGE_VERSION } from "./_package-version.js";
-import type { Method } from "./method.js";
 
 /** npm package version used to reject a mismatched private native module. */
 export { PACKAGE_VERSION };
 
-export type { Method } from "./method.js";
+/** HTTP methods that the protocol supports. */
+export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS";
 
 /** One ordered end-to-end HTTP field. Repeated names remain separate entries. */
 export interface Header {
@@ -16,8 +16,8 @@ export interface Header {
   readonly value: string;
 }
 
-/** One complete bounded HTTPS request, for `Client.protect`. */
-export interface Request {
+/** The head of a request: from the app on the client, and checked on the server. */
+export interface RequestHead {
   /** Supported HTTP method. */
   readonly method: Method;
 
@@ -27,30 +27,48 @@ export interface Request {
   /** Absolute path plus optional query, or `*` for `OPTIONS`. */
   readonly path: string;
 
-  /** Ordered end-to-end fields. The default is an empty field section. */
+  /**
+   * Ordered end-to-end fields. The default is an empty field section. On the server, the first one is the `date`
+   * that the client library wrote.
+   */
   readonly headers?: readonly Header[];
-
-  /** Complete request body. The default is an empty body. */
-  readonly body?: Uint8Array;
 }
 
-/** Request fields without a body. Client input or checked server output after admission. */
-export type RequestHead = Omit<Request, "body">;
+/** The head of a reply with server-sent events (SSE). */
+export interface ResponseHead {
+  /** HTTP status, 200. */
+  readonly status: number;
 
-/** One complete bounded HTTP response before protection or after authentication. */
+  /** Ordered end-to-end fields. */
+  readonly headers: readonly Header[];
+}
+
+/** One whole finite reply. */
 export interface Response {
   /** Final status from 200 through 599. */
   readonly status: number;
 
-  /** Ordered end-to-end fields. The default is an empty field section. */
-  readonly headers?: readonly Header[];
+  /** Ordered end-to-end fields. */
+  readonly headers: readonly Header[];
 
-  /** Complete response body. The default is an empty body. */
-  readonly body?: Uint8Array;
+  /** Whole clear body. */
+  readonly body: Uint8Array;
 }
 
 /**
- * Optional per-engine limits. An omitted value selects the default of the engine.
+ * What a {@link ResponseReader} gives.
+ *
+ * - `head`: the head of an SSE reply.
+ * - `sse`: clear bytes of the event stream. An event can come in many parts.
+ * - `finite`: a whole reply of any other kind. It comes only after the end of the body.
+ */
+export type ResponsePart =
+  | ({ readonly kind: "head" } & ResponseHead)
+  | { readonly kind: "sse"; readonly bytes: Uint8Array }
+  | ({ readonly kind: "finite" } & Response);
+
+/**
+ * Optional limits of one client or server. An omitted value selects the default of the engine.
  * All sizes count bytes. Every value can be zero except `maxRequestBytes`,
  * which must be at least one. The engine refuses a value above its hard maximum.
  * The {@link https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits | limit table}
@@ -58,7 +76,7 @@ export interface Response {
  */
 export interface Limits {
   /**
-   * Body bytes of a finite reply, one SSE block, or a request body that the
+   * Body bytes of a finite reply, one SSE event that the server writes, or a request body that the
    * library holds whole: `Client.protect` and `readToEnd`.
    */
   readonly maxBodyLength?: number;
@@ -100,7 +118,6 @@ export type HpkeErrorCode =
   | "invalid_configuration"
   | "limit_exceeded"
   | "malformed_envelope"
-  | "unsupported_version"
   | "unsupported_suite"
   | "unsupported_method"
   | "unknown_recipient_key"
@@ -108,7 +125,6 @@ export type HpkeErrorCode =
   | "authentication_failed"
   | "replay_rejected"
   | "invalid_request_time"
-  | "replay_decision_mismatch"
   | "clock_unavailable"
   | "entropy_unavailable"
   | "untrusted_key"
@@ -132,7 +148,7 @@ export type HpkeErrorCode =
   | "discovery_expired";
 
 /**
- * The one error class of this package. Use `code` for control flow; the README lists the codes.
+ * Each failure of this package has this class. Use `code` for control flow; the README lists the codes.
  *
  * The message contains no plaintext, credential, or parser offset. The message of `native_error` is internal text:
  * do not send it to a peer.
@@ -140,7 +156,7 @@ export type HpkeErrorCode =
 export class HpkeError extends Error {
   /** Stable language-neutral failure code. */
   public readonly code: HpkeErrorCode;
-  /** HTTP status of a refused key GET. Only `discovery_status` sets it. */
+  /** HTTP status of a refused key GET or POST. Only `discovery_status` and `outer_status` set it. */
   public readonly statusCode?: number;
 
   public constructor(code: HpkeErrorCode, message: string, options?: ErrorOptions & { readonly statusCode?: number }) {
@@ -151,29 +167,49 @@ export class HpkeError extends Error {
   }
 }
 
-/** The object was closed or already used, or `openResponse` received an SSE reply. @internal */
+/**
+ * The server refuses a request. This error has what you send to the client.
+ *
+ * Without `reply`, send a plain reply with `status` and no body. With it, send `reply` as the body of an outer reply
+ * with status 200 and the type `RESPONSE_MEDIA_TYPE`; `status` is the status inside. `code` is for the log of the
+ * server: do not send it.
+ */
+export class RefusalError extends HpkeError {
+  /** Status of the plain reply, or of the reply inside `reply`. */
+  public readonly status: number;
+  /** Protected reply, if the start of the request opened. */
+  public readonly reply: Uint8Array | undefined;
+
+  public constructor(code: HpkeErrorCode, message: string, status: number, reply: Uint8Array | undefined) {
+    super(code, message);
+    this.name = "RefusalError";
+    this.status = status;
+    this.reply = reply;
+  }
+}
+
+/** The object was closed or already used. @internal */
 export function stateError(): HpkeError {
   return new HpkeError("state_consumed", "continuation already consumed");
 }
 
 /** What the WASM module and the Node add-on both have. */
-type NativeModule = Omit<typeof Native, "Response" | "__napiBindingTarget">;
+type NativeModule = Omit<typeof Native, "__napiBindingTarget">;
 
 /** Values of the Rust engine, see `facts` in `boundary.rs`. */
 interface Facts {
   readonly maxKeyRecordLength: number;
   readonly defaultMaxBodyLength: number;
+  readonly methods: readonly string[];
   readonly connectionFields: readonly string[];
 }
 
 let nativeModule: NativeModule | undefined;
 let engineFacts: Facts | undefined;
-const serverHandles = new WeakMap<Server, Native.Server>();
-const serverLimits = new WeakMap<Server, number>();
 
 /** @internal */
 export function installNative(module: NativeModule): void {
-  const [version, keyRecord, body, ...connectionFields] = module.facts().split(" ");
+  const [version, keyRecord, body, methods = "", ...connectionFields] = module.facts().split(" ");
   if (version !== PACKAGE_VERSION) {
     throw new HpkeError("initialization_failed", `hpke-http ${PACKAGE_VERSION} has an engine of version ${String(version)}`);
   }
@@ -181,7 +217,12 @@ export function installNative(module: NativeModule): void {
     throw new HpkeError("initialization_failed", "hpke-http was already initialized with another module");
   }
   nativeModule = module;
-  engineFacts = { maxKeyRecordLength: Number(keyRecord), defaultMaxBodyLength: Number(body), connectionFields };
+  engineFacts = {
+    maxKeyRecordLength: Number(keyRecord),
+    defaultMaxBodyLength: Number(body),
+    methods: methods.split(","),
+    connectionFields,
+  };
 }
 
 /** @internal */
@@ -196,26 +237,73 @@ export function isInitialized(): boolean {
 }
 
 /**
+ * The native object of one wrapper, until it is used up, closed, or ended by an error.
+ *
+ * `free` clears its secrets and gives the memory of the browser module back, because no garbage collector does it.
+ */
+class Handle<T extends { free(): void }> {
+  #native: T | undefined;
+
+  public constructor(native: T) { this.#native = native; }
+
+  /** Call the native object. It stays open, also after an error. */
+  public call<R>(work: (native: T) => R): R {
+    const native = this.#native;
+    if (native === undefined) { throw stateError(); }
+    return callNative(() => work(native));
+  }
+
+  /** Call a reader or a writer. An error ends it. */
+  public step<R>(work: (native: T) => R): R {
+    try {
+      return this.call(work);
+    } catch (error: unknown) {
+      this.free();
+      throw error;
+    }
+  }
+
+  /** Make the last call. */
+  public end<R>(work: (native: T) => R): R {
+    try {
+      return this.call(work);
+    } finally {
+      this.free();
+    }
+  }
+
+  public free(): void {
+    this.#native?.free();
+    this.#native = undefined;
+  }
+}
+
+/** Read an object that has only values to take, then free it. */
+function unpack<T extends { free(): void }, R>(native: T, read: (native: T) => R): R {
+  try {
+    return callNative(() => read(native));
+  } finally {
+    native.free();
+  }
+}
+
+/**
  * Generate a server key pair with Web Crypto or operating-system entropy.
  *
- * Use a new key ID for each key. An operator signs the public key with the
- * Python command `python -m hpke_http.keys sign`.
+ * An operator signs the public key with the Python command `python -m hpke_http.keys sign`.
  *
- * @param keyId - Public ID with 1 to 255 bytes.
- * @throws {@link HpkeError} with `invalid_configuration` for an invalid ID,
+ * @param keyId - Number from 0 to 255. It is public, and each request shows it. Give an ID to a new key only after
+ * you deleted the old private key with this ID.
+ * @throws {@link HpkeError} with `invalid_configuration` for another ID,
  * `entropy_unavailable` when secure entropy fails, or `crypto_failure` if the
  * crypto library fails.
  */
-export function generateKeyPair(keyId: Uint8Array): KeyPair {
-  const pair = callNative(() => requireNative().generateKeyPair(ownedBytes(keyId, "keyId")));
-  try {
-    return {
-      privateKey: pair.private_key,
-      publicKey: pair.public_key,
-    };
-  } finally {
-    pair.free();
-  }
+export function generateKeyPair(keyId: number): KeyPair {
+  const id = checkKeyId(keyId);
+  return unpack(callNative(() => requireNative().generateKeyPair(id)), (pair) => ({
+    privateKey: pair.private_key,
+    publicKey: pair.public_key,
+  }));
 }
 
 /**
@@ -224,27 +312,26 @@ export function generateKeyPair(keyId: Uint8Array): KeyPair {
  * A server private key file holds no key ID. So give the ID of this key: the ID
  * in its public key file or key record. With that ID, the result is the public
  * key file that {@link generateKeyPair} gave for this key. Another ID gives a
- * file for the same key, not a new key. Use a new key ID for each key.
+ * file for the same key, not a new key.
  *
  * The call needs no root key. It uses no random source, so the same key and
  * ID always give the same text.
  *
  * @param privateKey - PEM text of the server private key file.
- * @param keyId - Public ID of this key, with 1 to 255 bytes.
+ * @param keyId - Public ID of this key, from 0 to 255.
  * @throws {@link HpkeError} with `invalid_configuration` for an invalid file or ID.
  */
-export function publicKeyFromPrivate(privateKey: string, keyId: Uint8Array): string {
-  return callNative(() =>
-    requireNative().publicKeyFromPrivate(text(privateKey, "privateKey"), ownedBytes(keyId, "keyId")),
-  );
+export function publicKeyFromPrivate(privateKey: string, keyId: number): string {
+  const [pem, id] = [text(privateKey, "privateKey"), checkKeyId(keyId)];
+  return callNative(() => requireNative().publicKeyFromPrivate(pem, id));
 }
 
 const serverKeys = new WeakMap<ServerKey, Native.ServerKey>();
 
 /** The server public key that a client encrypts to. It holds no secret and needs no close. */
 export class ServerKey {
-  /** Public ID of this key. */
-  public readonly keyId: Uint8Array;
+  /** Public ID of this key, from 0 to 255. */
+  public readonly keyId: number;
 
   /** Unix second from which the key is not valid. A pinned key has none. */
   public readonly expiresAt: number | undefined;
@@ -272,14 +359,9 @@ export class ServerKey {
    */
   public static fromRecord(record: Uint8Array, trustedRoots: readonly string[]): ServerKey {
     const module = requireNative();
-    const roots = callNative(() => new module.TrustedRoots(textList(trustedRoots, "trustedRoots")));
-    try {
-      return new ServerKey(callNative(
-        () => module.ServerKey.from_record(ownedBytes(record, "record"), roots, currentUnixSeconds()),
-      ));
-    } finally {
-      roots.free();
-    }
+    const bytes = ownedBytes(record, "record");
+    const roots = nativeRoots(module, trustedRoots);
+    return new ServerKey(unpack(roots, () => module.ServerKey.from_record(bytes, roots, currentUnixSeconds())));
   }
 
   /**
@@ -295,28 +377,31 @@ export class ServerKey {
   }
 }
 
+function nativeRoots(module: NativeModule, trustedRoots: readonly string[]): Native.TrustedRoots {
+  const roots = textList(trustedRoots, "trustedRoots");
+  return callNative(() => new module.TrustedRoots(roots));
+}
+
 /** @internal Reject a wrong root list before the first key GET. */
 export function checkTrustedRoots(trustedRoots: readonly string[]): void {
-  const module = requireNative();
-  callNative(() => new module.TrustedRoots(textList(trustedRoots, "trustedRoots"))).free();
+  nativeRoots(requireNative(), trustedRoots).free();
 }
 
 /**
  * Reusable client configuration for one server key and one explicit PSK identity.
  *
- * With a key from a record, `protect` and `beginStream` throw `expired_key` after
+ * With a key from a record, `protect` and `begin` throw `expired_key` after
  * the use time or from the end date. Then get a new record and make a new client.
  */
 export class Client {
-  #native: Native.Client | undefined;
-  readonly #maximumBody: number;
+  readonly #handle: Handle<Native.Client>;
 
   /**
    * Validate and copy one client credential configuration.
    *
    * @param serverKey - Key from `ServerKey.fromRecord` or `ServerKey.pinned`.
-   * @param psk - Secret of at least 32 bytes with at least 32 bytes of entropy.
-   * @param pskId - Non-empty public opaque identifier, at most 255 bytes and not equal to `psk`.
+   * @param psk - Secret with at least 32 random bytes. Use 48.
+   * @param pskId - Public identifier with 1 to 255 bytes, not equal to `psk`.
    * @param limits - Optional limits applied to every request and response.
    * @throws {@link HpkeError} with `invalid_configuration` for an invalid PSK,
    * ID, or limit. A key, PSK, or ID of the wrong type throws `TypeError`.
@@ -332,64 +417,55 @@ export class Client {
     if (nativeKey === undefined) {
       throw new TypeError("serverKey must come from ServerKey.fromRecord or ServerKey.pinned");
     }
-    const normalized = normalizeLimits(limits);
-    const nativeLimits = makeLimits(module, normalized);
-    this.#maximumBody = maximumBodyLength(normalized);
-    try {
-      this.#native = callNative(
-        () =>
-          new module.Client(
-            nativeKey,
-            ownedBytes(psk, "psk"),
-            ownedBytes(pskId, "pskId"),
-            nativeLimits,
-          ),
-      );
-    } finally {
-      nativeLimits.free();
-    }
+    const [secret, id] = [ownedBytes(psk, "psk"), ownedBytes(pskId, "pskId")];
+    this.#handle = new Handle(unpack(
+      nativeLimits(module, limits),
+      (checked) => new module.Client(nativeKey, secret, id, checked),
+    ));
   }
 
   /**
-   * Start one protected request. The body can arrive in any byte cuts.
+   * Protect one whole request. `bytes` is the outer body, and `reader` reads the reply.
+   *
+   * Each call gives other bytes. To send a request again, call `protect` again; do not send the same bytes again.
    *
    * @throws {@link HpkeError} with `expired_key`, `unsupported_method`,
    * `invalid_configuration` for an invalid field, or `limit_exceeded`.
    */
-  public beginStream(head: RequestHead): StreamRequestSealer {
-    const native = requireHandle(this.#native);
-    return new StreamRequestSealer(callNative(() => native.begin_stream(
-      head.method,
-      head.authority,
-      head.path,
-      encodeHeaders(head.headers),
-      currentUnixSeconds(),
-    )));
+  public protect(
+    head: RequestHead,
+    body: Uint8Array = EMPTY_BYTES,
+  ): { readonly bytes: Uint8Array; readonly reader: ResponseReader } {
+    const bytes = bodyBytes(body);
+    const outgoing = this.#handle.call((native) => native.protect(
+      head.method, head.authority, head.path, encodeHeaders(head.headers), bytes, currentUnixSeconds(),
+    ));
+    return unpack(outgoing, (parts) => ({
+      bytes: parts.take_bytes(),
+      reader: new ResponseReader(parts.take_reader()),
+    }));
   }
 
   /**
-   * Protect one complete request and return its one-shot response transaction.
+   * Start an upload in parts. Send `first`, then the bytes of `writer`. `reader` reads the reply.
    *
-   * Each call creates a fresh envelope. Retries must call `protect` again.
+   * `first` holds the whole head, so the server can refuse the request before the upload. Read the reply also while
+   * you send.
    *
    * @throws {@link HpkeError} with `expired_key`, `unsupported_method`,
    * `invalid_configuration` for an invalid field, or `limit_exceeded`.
    */
-  public protect(request: Request): ProtectedRequest {
-    const native = requireHandle(this.#native);
-    const body = bodyBytes(request.body ?? EMPTY_BYTES);
-    checkLength(body.byteLength, this.#maximumBody);
-    const protectedRequest = callNative(() =>
-      native.protect(
-        request.method,
-        request.authority,
-        request.path,
-        encodeHeaders(request.headers),
-        body,
-        currentUnixSeconds(),
-      ),
-    );
-    return new ProtectedRequest(protectedRequest);
+  public begin(
+    head: RequestHead,
+  ): { readonly first: Uint8Array; readonly writer: RequestWriter; readonly reader: ResponseReader } {
+    const outgoing = this.#handle.call((native) => native.begin(
+      head.method, head.authority, head.path, encodeHeaders(head.headers), currentUnixSeconds(),
+    ));
+    return unpack(outgoing, (parts) => ({
+      first: parts.take_bytes(),
+      writer: new RequestWriter(parts.take_writer()),
+      reader: new ResponseReader(parts.take_reader()),
+    }));
   }
 
   /**
@@ -397,213 +473,170 @@ export class Client {
    *
    * It cannot clear arrays that the caller passed to the constructor.
    */
-  public close(): void {
-    this.#native?.free();
-    this.#native = undefined;
-  }
+  public close(): void { this.#handle.free(); }
 }
 
-/** Protected request bytes plus the one-shot capability that opens its response. */
-export class ProtectedRequest {
-  #native: Native.ProtectedRequest | undefined;
-  /** Owned copy of the complete protected request envelope. */
-  public readonly envelope: Uint8Array;
+/** Writes the body of one upload. An error closes it: then abort the POST. */
+export class RequestWriter {
+  readonly #handle: Handle<Native.RequestWriter>;
 
-  public constructor(native: Native.ProtectedRequest) {
-    this.#native = native;
-    this.envelope = native.take_envelope();
-  }
+  public constructor(native: Native.RequestWriter) { this.#handle = new Handle(native); }
 
-  /** Return whether the response capability was used or discarded. */
-  public get consumed(): boolean {
-    return this.#native === undefined;
+  /**
+   * Return the protected bytes of the whole part. Send them at once.
+   *
+   * Each call has a cost of its own, so join parts of a few bytes before. In a browser each call copies the part.
+   *
+   * @throws {@link HpkeError} with `limit_exceeded` for more bytes than `content-length` or the limit.
+   */
+  public push(part: Uint8Array): Uint8Array {
+    const bytes = bodyBytes(part);
+    return this.#handle.step((writer) => writer.push(bytes));
   }
 
   /**
-   * Check a complete finite reply. Collect the HTTP body to its real EOF first.
-   * This uses the response right, also after an error. An SSE reply throws `HpkeError` with `state_consumed`.
+   * Return the last bytes, and close the writer. Without them the server refuses the request.
+   *
+   * @throws {@link HpkeError} with `invalid_configuration` for a body shorter than `content-length`.
    */
-  public openResponse(envelope: Uint8Array): Response {
-    const opener = this.intoOpener();
-    try {
-      let offset = 0;
-      while (offset < envelope.byteLength) {
-        const { consumed, record } = opener.feed(envelope.subarray(offset, Math.min(offset + 64 * 1024, envelope.byteLength)));
-        if (record?.kind === "start" && record.mode === "sse") {
-          throw stateError();
-        }
-        if (consumed === 0) {
-          throw new HpkeError("malformed_envelope", "response reader made no progress");
-        }
-        offset += consumed;
+  public finish(): Uint8Array { return this.#handle.end((writer) => writer.finish()); }
+
+  /** Stop the upload. The server then refuses the request. */
+  public close(): void { this.#handle.free(); }
+}
+
+/** A reader of the engine that gives one part for each call. */
+interface PartReader {
+  feed(input: Uint8Array): Native.Part | undefined;
+  finish(): Native.Part | undefined;
+  free(): void;
+}
+
+/** Call a reader until it needs more bytes. */
+function* feedParts<T>(
+  handle: Handle<PartReader>, data: Uint8Array, convert: (part: Native.Part) => T,
+): Generator<T, void, undefined> {
+  // The browser module copies each cut, also the bytes after the part that it gives. So start with a small cut, and
+  // double it while the reader needs more bytes.
+  let offset = 0;
+  let size = FIRST_CUT;
+  while (true) {
+    const cut = bodyBytes(data).subarray(offset, offset + size);
+    const part = handle.step((reader) => reader.feed(cut));
+    if (part === undefined) {
+      offset += cut.byteLength;
+      if (offset >= data.byteLength) { return; }
+      size = Math.min(size * 2, MAX_CUT);
+    } else {
+      offset += part.used;
+      size = FIRST_CUT;
+      yield unpack(part, convert);
+    }
+  }
+}
+
+/** Call a reader until it says that the message is whole. */
+function* finishParts<T>(handle: Handle<PartReader>, convert: (part: Native.Part) => T): Generator<T, void, undefined> {
+  while (true) {
+    const part = handle.step((reader) => reader.finish());
+    if (part === undefined) {
+      handle.free();
+      return;
+    }
+    yield unpack(part, convert);
+  }
+}
+
+function clearBytes(part: Native.Part): Uint8Array { return part.bytes; }
+
+function responsePart(part: Native.Part): ResponsePart {
+  switch (part.kind) {
+    case 1:
+      return { kind: "head", status: part.status, headers: decodeHeaders(part.headers_json) };
+    case 2:
+      return { kind: "sse", bytes: part.bytes };
+    default:
+      return { kind: "finite", status: part.status, headers: decodeHeaders(part.headers_json), body: part.bytes };
+  }
+}
+
+/** Reads the reply to one request, from body parts of any size. An error closes it. */
+export class ResponseReader {
+  readonly #handle: Handle<Native.ResponseReader>;
+
+  public constructor(native: Native.ResponseReader) { this.#handle = new Handle(native); }
+
+  /** Give each part that `data` completes. Loop to the end: the loop does the work. */
+  public feed(data: Uint8Array): Generator<ResponsePart, void, undefined> {
+    return feedParts(this.#handle, data, responsePart);
+  }
+
+  /**
+   * Call at the end of the outer body. Give each last part, then close the reader.
+   *
+   * The reply is whole only when the loop ends with no error. Do not call it for a body that a lost connection cut.
+   */
+  public finish(): Generator<ResponsePart, void, undefined> { return finishParts(this.#handle, responsePart); }
+
+  /** Stop the check of the reply. */
+  public close(): void { this.#handle.free(); }
+}
+
+const requestStarts = new WeakMap<RequestStart, Handle<Native.RequestStart>>();
+
+/** The complete start of a request. No check used a key yet. */
+export class RequestStart {
+  /** The PSK ID, for the lookup of the PSK. Nothing proved it yet. */
+  public readonly pskId: Uint8Array;
+
+  public constructor(native: Native.RequestStart) {
+    this.pskId = native.psk_id;
+    requestStarts.set(this, new Handle(native));
+  }
+
+  /** Drop the request. */
+  public close(): void { requestStarts.get(this)?.free(); }
+}
+
+/** Reads the start of a request, from body parts of any size. */
+export class StartReader {
+  readonly #handle: Handle<Native.StartReader> = new Handle(new (requireNative().StartReader)());
+
+  /**
+   * Return the start when it is complete, and the bytes of `data` that are left: give them to
+   * {@link RequestReader.feed}. `undefined` means that the start needs more bytes.
+   *
+   * @throws {@link RefusalError} with status 400 and no `reply`.
+   */
+  public feed(data: Uint8Array): { readonly start: RequestStart; readonly rest: Uint8Array } | undefined {
+    const bytes = bodyBytes(data);
+    for (let offset = 0; offset < bytes.byteLength; offset += MAX_CUT) {
+      const native = this.#handle.step((reader) => reader.feed(bytes.subarray(offset, offset + MAX_CUT)));
+      if (native !== undefined) {
+        this.close();
+        const rest = bytes.subarray(offset + native.used);
+        return { start: new RequestStart(native), rest };
       }
-      const response = opener.finishEof();
-      if (response === undefined) {
-        throw new HpkeError("malformed_envelope", "finite response body is missing");
-      }
-      return response;
-    } finally {
-      opener.close();
     }
-  }
-
-  /** Transfer the one response right to a live checked record reader. */
-  public intoOpener(): ResponseOpener {
-    const native = requireHandle(this.#native);
-    try {
-      return new ResponseOpener(callNative(() => native.into_opener()));
-    } finally {
-      this.close();
-    }
-  }
-
-  /** Discard the response capability. This method is idempotent. */
-  public close(): void {
-    this.#native?.free();
-    this.#native = undefined;
-  }
-}
-
-/** One checked request writer. Rust owns all record and compression state. */
-export class StreamRequestSealer {
-  #native: Native.StreamRequestSealer | undefined;
-  /** Protected prefix and START bytes. Send these first. */
-  public readonly start: Uint8Array;
-
-  public constructor(native: Native.StreamRequestSealer) {
-    this.#native = native;
-    this.start = native.take_start();
+    return undefined;
   }
 
   /**
-   * Accept clear body bytes and return at most one protected DATA record.
-   * Pass `input.subarray(consumed)` to the next call until all bytes are used.
-   * No record means that the writer waits for more bytes. Bytes above
-   * `maxRequestBytes` or Content-Length throw `limit_exceeded`. After an error,
-   * close the writer and abort the POST.
+   * Call at the end of the outer body, if `feed` gave no start.
+   *
+   * @throws {@link RefusalError} with status 400 and no `reply` for a start that is cut.
    */
-  public push(input: Uint8Array): { readonly consumed: number; readonly record?: Uint8Array } {
-    // The WASM module copies its input. Keep that copy to one record at most.
-    const result = callNative(() => requireHandle(this.#native).push(bodyBytes(input.subarray(0, 64 * 1024))));
-    try {
-      const record = result.take_record();
-      return record === undefined ? { consumed: result.consumed } : { consumed: result.consumed, record };
-    } finally {
-      result.free();
-    }
-  }
+  public finish(): RequestStart { return new RequestStart(this.#handle.end((reader) => reader.finish())); }
 
-  /**
-   * Seal final DATA, if any, and END, then receive the one-use response right.
-   * This closes the writer. Fewer bytes than Content-Length throw `invalid_configuration`.
-   */
-  public finish(): StreamFinishedRequest {
-    const native = requireHandle(this.#native);
-    try {
-      return new StreamFinishedRequest(callNative(() => native.finish()));
-    } finally {
-      this.close();
-    }
-  }
-
-  /** Discard the writer without END. */
-  public close(): void {
-    this.#native?.free();
-    this.#native = undefined;
-  }
-}
-
-/** Final DATA, if any, and END bytes, with the one-use response right. */
-export class StreamFinishedRequest {
-  #native: Native.ProtectedRequest | undefined;
-  /** Final DATA, if any, and END bytes. Send these before outer EOF. */
-  public readonly end: Uint8Array;
-
-  public constructor(native: Native.ProtectedRequest) {
-    this.#native = native;
-    this.end = native.take_envelope();
-  }
-
-  /** Transfer the response right to a checked record reader. */
-  public intoOpener(): ResponseOpener {
-    const native = requireHandle(this.#native);
-    try {
-      return new ResponseOpener(callNative(() => native.into_opener()));
-    } finally {
-      this.close();
-    }
-  }
-
-  /** Discard the response right. */
-  public close(): void {
-    this.#native?.free();
-    this.#native = undefined;
-  }
-}
-
-/** One checked response record. SSE DATA holds one clear complete block. */
-export type CheckedRecord =
-  | { readonly kind: "start"; readonly status: number; readonly headers: readonly Header[]; readonly mode: "finite" | "sse" }
-  | { readonly kind: "sse_data"; readonly block: Uint8Array }
-  | { readonly kind: "end" };
-
-/** One response reader that accepts any byte cuts. */
-export class ResponseOpener {
-  #native: Native.ResponseOpener | undefined;
-
-  public constructor(native: Native.ResponseOpener) { this.#native = native; }
-
-  /**
-   * Consume at most one record. In a browser each call copies its input, so pass
-   * at most 64 KiB. Pass `input.subarray(consumed)` to the next call until all
-   * bytes are used. Finite DATA returns no public record. After an error, close
-   * this reader.
-   */
-  public feed(input: Uint8Array): { readonly consumed: number; readonly record?: CheckedRecord } {
-    const native = requireHandle(this.#native);
-    const result = callNative(() => native.feed(bodyBytes(input)));
-    try {
-      let record: CheckedRecord | undefined;
-      switch (result.kind) {
-        case 1:
-          record = { kind: "start", status: result.status, headers: decodeHeaders(result.headers_json), mode: result.mode === 2 ? "sse" : "finite" };
-          break;
-        case 2:
-          record = { kind: "sse_data", block: result.block };
-          break;
-        case 3:
-          record = { kind: "end" };
-          break;
-      }
-      return record === undefined ? { consumed: result.consumed } : { consumed: result.consumed, record };
-    } finally {
-      result.free();
-    }
-  }
-
-  /**
-   * Call after the transport reports real outer body EOF. Check END and return
-   * a finite response, if any. This method cannot observe transport EOF itself.
-   * Without END it throws `malformed_envelope`. Close the reader after an error.
-   */
-  public finishEof(): Response | undefined {
-    const native = requireHandle(this.#native);
-    const response = callNative(() => native.finish_eof());
-    this.close();
-    return response === undefined ? undefined : responseFromNative(response);
-  }
-
-  /** Stop without a complete-response claim. */
-  public close(): void {
-    this.#native?.free();
-    this.#native = undefined;
-  }
+  /** Stop reading. */
+  public close(): void { this.#handle.free(); }
 }
 
 /** Reusable server with one advertised key and other accepted keys. */
 export class Server {
   /** The public key record: a copy, so that `close()` does not take it away. */
   readonly #keyRecord: Uint8Array | undefined;
+  readonly #handle: Handle<Native.Server>;
 
   /**
    * Validate and copy one server key configuration.
@@ -627,346 +660,199 @@ export class Server {
     acceptedKeys: ReadonlyArray<readonly [string, string]> = [],
   ) {
     const module = requireNative();
-    const normalized = normalizeLimits(limits);
-    const nativeLimits = makeLimits(module, normalized);
-    try {
-      const native = callNative(
-        () =>
-          new module.Server(
-            text(privateKey, "privateKey"),
-            text(publicKey, "publicKey"),
-            textList(acceptedKeys.flatMap((pair) => [pair[0], pair[1]]), "acceptedKeys"),
-            nativeLimits,
-          ),
-      );
-      // A copy owned by JavaScript: the add-on can give a view of native memory that close() frees.
-      this.#keyRecord = native.key_record?.slice();
-      serverHandles.set(this, native);
-      serverLimits.set(this, maximumBodyLength(normalized));
-    } finally {
-      nativeLimits.free();
-    }
+    const [secret, record] = [text(privateKey, "privateKey"), text(publicKey, "publicKey")];
+    const accepted = textList(acceptedKeys.flatMap((pair) => [pair[0], pair[1]]), "acceptedKeys");
+    this.#handle = new Handle(unpack(
+      nativeLimits(module, limits),
+      (checked) => new module.Server(secret, record, accepted, checked),
+    ));
+    this.#keyRecord = this.#handle.call((native) => native.key_record);
   }
 
   /** Raw key record for a key GET, or `undefined` without a signed record. It stays readable after `close()`. */
-  public get keyRecord(): Uint8Array | undefined {
-    return this.#keyRecord?.slice();
-  }
-
-  /** Return the byte length of the public prefix and START, or `undefined` if more bytes are needed. */
-  public streamStartLength(input: Uint8Array): number | undefined {
-    // No START is longer, also at the hard limits.
-    return callNative(() => requireServerHandle(this).stream_start_length(input.subarray(0, 128 * 1024)));
-  }
+  public get keyRecord(): Uint8Array | undefined { return this.#keyRecord?.slice(); }
 
   /**
-   * Read one exact START before the host resolves its public PSK ID.
+   * Check the start of a request. This uses `start` up, but a `TypeError` for `psk` does not.
    *
-   * @throws {@link HpkeError} with `malformed_envelope`, `unsupported_version`,
-   * `unsupported_suite`, `unknown_recipient_key`, or `limit_exceeded`.
+   * @param psk - The PSK of `start.pskId`, or `undefined` if there is none.
+   * @throws {@link RefusalError} with status 422 and no `reply` if the start
+   * does not open. With status 503 and no `reply` for a fault of the server:
+   * `invalid_credential` for a PSK that is too short or equals its ID, or
+   * `entropy_unavailable`. With a `reply` for a request that opens and is not good.
    */
-  public preparseStream(first: Uint8Array): PreparsedStreamRequest {
-    checkLength(first.byteLength, 128 * 1024);
-    return new PreparsedStreamRequest(
-      callNative(() => requireServerHandle(this).preparse_stream(ownedBytes(first, "first"))),
-      this,
-    );
+  public authenticate(start: RequestStart, psk: Uint8Array | undefined): Authenticated {
+    const secret = psk === undefined ? undefined : ownedBytes(psk, "psk");
+    const handle = requestStarts.get(start);
+    if (handle === undefined) { throw new TypeError("start must come from a StartReader"); }
+    return new Authenticated(this.#handle.call((server) =>
+      handle.end((native) => server.authenticate(native, secret, currentUnixSeconds())),
+    ));
   }
 
-  /**
-   * Release the native private-key copies and revoke pending pre-authentication stages.
-   * This method is idempotent and cannot clear key text that the caller holds.
-   */
-  public close(): void {
-    const native = serverHandles.get(this);
-    native?.free();
-    serverHandles.delete(this);
-    serverLimits.delete(this);
-  }
+  /** Release the native private-key copies. This method is idempotent and cannot clear key text that the caller holds. */
+  public close(): void { this.#handle.free(); }
 }
 
-/** Parsed START waiting for the host's PSK lookup and tag check. */
-export class PreparsedStreamRequest {
-  #native: Native.PreparsedStreamRequest | undefined;
-  readonly #server: Server;
-  /** Untrusted public PSK ID for lookup before START authentication; not the PSK. */
-  public readonly pskId: Uint8Array;
-
-  public constructor(native: Native.PreparsedStreamRequest, server: Server) {
-    this.#native = native;
-    this.#server = server;
-    this.pskId = native.psk_id;
-  }
-
-  /**
-   * Authenticate START with the PSK resolved for `pskId`. An error also uses this stage.
-   *
-   * @throws {@link HpkeError} with `invalid_credential` for a PSK that is too
-   * short or equals its ID, `authentication_failed`, or `invalid_request_time`.
-   */
-  public authenticate(psk: Uint8Array): AuthenticatedStreamRequest {
-    const native = requireHandle(this.#native);
-    try {
-      return new AuthenticatedStreamRequest(callNative(() => native.authenticate(
-        requireServerHandle(this.#server), ownedBytes(psk, "psk"), currentUnixSeconds(),
-      )), requireHandle(serverLimits.get(this.#server)));
-    } finally {
-      this.close();
-    }
-  }
-
-  /** Discard this stage. */
-  public close(): void {
-    this.#native?.free();
-    this.#native = undefined;
-  }
-}
-
-/**
- * Authenticated START waiting for atomic replay admission.
- * The host must reserve `replayId` atomically if absent and keep it until
- * `retainUntilExclusive`. The reservation may expire at that Unix second.
- * Report an uncertain store result as `accepted: false`.
- */
-export class AuthenticatedStreamRequest {
-  #native: Native.AuthenticatedStreamRequest | undefined;
-  readonly #maximumBody: number;
-  /** Stable 32-byte key for one replay reservation. */
+/** A request with a good start. It gives no clear byte before {@link Authenticated.admit}. */
+export class Authenticated {
+  readonly #handle: Handle<Native.Authenticated>;
+  /** The 32-byte key for one reservation in the replay store. */
   public readonly replayId: Uint8Array;
-  /** Unix second when the replay reservation may expire. */
-  public readonly retainUntilExclusive: number;
+  /**
+   * The Unix second at which the reservation can end. Add the largest clock difference between the workers and the
+   * store.
+   */
+  public readonly retainUntil: number;
 
-  public constructor(native: Native.AuthenticatedStreamRequest, maximumBody: number) {
-    this.#native = native;
-    this.#maximumBody = maximumBody;
+  public constructor(native: Native.Authenticated) {
+    this.#handle = new Handle(native);
     this.replayId = native.replay_id;
-    this.retainUntilExclusive = native.retain_until_exclusive;
+    this.retainUntil = native.retain_until;
   }
 
   /**
-   * Apply the replay result before its deadline and release checked fields on success.
+   * Give the answer of the replay store. This uses the object up.
    *
-   * @throws {@link HpkeError} with `replay_rejected` if `accepted` is false, or
-   * `invalid_request_time` from `retainUntilExclusive`.
+   * `accepted` is `true` only if the store had no entry for `replayId` and holds it now.
+   *
+   * @throws {@link RefusalError} with a `reply`.
    */
-  public admit(options: { readonly accepted: boolean }): OpenedStreamRequest {
-    const native = requireHandle(this.#native);
-    try {
-      return new OpenedStreamRequest(callNative(() => native.admit(
-        isAccepted(options.accepted), currentUnixSeconds(),
-      )), this.#maximumBody);
-    } finally {
-      this.close();
-    }
+  public admit(options: { readonly accepted: boolean }): Admitted {
+    const accepted = isAccepted(options.accepted);
+    return unpack(this.#handle.end((native) => native.admit(accepted, currentUnixSeconds())), (native) => ({
+      head: {
+        method: native.method as Method,
+        authority: native.authority,
+        path: native.path,
+        headers: decodeHeaders(native.headers_json),
+      },
+      reader: new RequestReader(native.take_reader()),
+      right: new ResponseRight(native.take_right()),
+    }));
   }
 
-  /** Discard this stage. */
-  public close(): void {
-    this.#native?.free();
-    this.#native = undefined;
+  /** Return a protected reply with only a status, for example 503 for a store that fails. This uses the object up. */
+  public refuse(status: number): Uint8Array {
+    const checked = checkStatus(status);
+    return this.#handle.end((native) => native.refuse(checked));
   }
+
+  /** Drop the request. */
+  public close(): void { this.#handle.free(); }
 }
 
-/** One checked upload record. Clear DATA must be stored until END and EOF. */
-export type CheckedRequestRecord =
-  | { readonly kind: "data"; readonly block: Uint8Array }
-  | { readonly kind: "end" };
-
-/**
- * Checked START and an incremental DATA reader. Check the host target policy
- * and hold DATA from the app until END and real outer EOF.
- */
-export class OpenedStreamRequest {
-  #native: Native.OpenedStreamRequest | undefined;
-  readonly #maximumBody: number;
-  /** Authenticated request fields, available after replay admission. */
-  public readonly head: RequestHead;
-
-  public constructor(native: Native.OpenedStreamRequest, maximumBody: number) {
-    this.#native = native;
-    this.#maximumBody = maximumBody;
-    this.head = {
-      method: native.method as Method,
-      authority: native.authority,
-      path: native.path,
-      headers: decodeHeaders(native.headers_json),
-    };
-  }
-
-  /**
-   * Check at most one DATA or END record from any byte cut. Pass
-   * `input.subarray(consumed)` again until all bytes are used. The replay ID is
-   * already used at this point.
-   *
-   * @throws {@link HpkeError} with `authentication_failed`, `malformed_envelope`,
-   * or `limit_exceeded`.
-   */
-  public feed(input: Uint8Array): { readonly consumed: number; readonly record?: CheckedRequestRecord } {
-    const result = callNative(() => requireHandle(this.#native).feed(bodyBytes(input.subarray(0, 64 * 1024))));
-    try {
-      let record: CheckedRequestRecord | undefined;
-      if (result.kind === 1) { record = { kind: "data", block: result.block }; }
-      if (result.kind === 2) { record = { kind: "end" }; }
-      return record === undefined ? { consumed: result.consumed } : { consumed: result.consumed, record };
-    } finally {
-      result.free();
-    }
-  }
-
-  /**
-   * Read a body that you hold whole, and check END. This uses the object. `rest`
-   * is each byte after START, up to real outer EOF. The body must fit
-   * `maxBodyLength`, because it stays in memory.
-   *
-   * @throws {@link HpkeError} with the codes of `feed` and `finishEof`, and
-   * `invalid_configuration` after a call of `feed`: use one of the two.
-   */
-  public readToEnd(rest: Uint8Array): { readonly body: Uint8Array; readonly right: StreamResponseRight } {
-    const native = requireHandle(this.#native);
-    const bytes = bodyBytes(rest);
-    try {
-      const result = callNative(() => native.read_to_end(bytes));
-      try {
-        return { body: result.body, right: new StreamResponseRight(result.take_right(), this.#maximumBody) };
-      } finally {
-        result.free();
-      }
-    } finally {
-      this.close();
-    }
-  }
-
-  /**
-   * Call after the transport reports real outer EOF. Check END and grant the
-   * one-use response right. This method cannot observe transport EOF itself.
-   *
-   * @throws {@link HpkeError} with `malformed_envelope` without END.
-   */
-  public finishEof(): StreamResponseRight {
-    const native = requireHandle(this.#native);
-    try {
-      return new StreamResponseRight(callNative(() => native.finish_eof()), this.#maximumBody);
-    } finally {
-      this.close();
-    }
-  }
-
-  /** Discard the upload and its response right. */
-  public close(): void {
-    this.#native?.free();
-    this.#native = undefined;
-  }
+/** A request that the replay store accepted. Compare `head.authority` with your policy now. */
+export interface Admitted {
+  /** Checked head. Its first field is the `date` of the client. */
+  readonly head: RequestHead & Required<Pick<RequestHead, "headers">>;
+  /** Reads the body. */
+  readonly reader: RequestReader;
+  /** Protects the reply. It does not need the body, so a refusal can come before the end of an upload. */
+  readonly right: ResponseRight;
 }
 
 /**
- * The one-use right to protect the reply to one request. `finishEof()` and
- * `readToEnd()` give it after checked END and real outer EOF seen by the caller.
+ * Reads the body of a request, from body parts of any size.
+ *
+ * An error closes it: `authentication_failed`, `malformed_envelope`, or `limit_exceeded`. Then send
+ * `right.protect(400)`.
  */
-export class StreamResponseRight {
-  #native: Native.ResponseRight | undefined;
-  readonly #maximumBody: number;
+export class RequestReader {
+  readonly #handle: Handle<Native.RequestReader>;
 
-  public constructor(native: Native.ResponseRight, maximumBody: number) {
-    this.#native = native;
-    this.#maximumBody = maximumBody;
-  }
+  public constructor(native: Native.RequestReader) { this.#handle = new Handle(native); }
 
-  /** Return whether the response right was used or discarded. */
-  public get responseConsumed(): boolean {
-    return this.#native === undefined;
+  /** Give the clear bytes in `data`. Loop to the end: the loop does the work. */
+  public feed(data: Uint8Array): Generator<Uint8Array, void, undefined> {
+    return feedParts(this.#handle, data, clearBytes);
   }
 
   /**
-   * Protect a complete finite response. An error after status validation
-   * closes this right. Close it after any error; do not send a partial reply.
-   * An SSE content type throws `invalid_configuration`.
+   * Call at the end of the outer body. Give the last clear bytes, then close the reader.
+   *
+   * The request is whole only when the loop ends with no error. Only then give it to the app.
    */
-  public protectResponse(response: Response): Uint8Array {
-    const native = requireHandle(this.#native);
-    validateResponseStatus(response.status);
-    try {
-      const body = bodyBytes(response.body ?? EMPTY_BYTES);
-      checkLength(body.byteLength, this.#maximumBody);
-      return callNative(() => native.protect_response(
-        response.status, encodeHeaders(response.headers), body,
-      ));
-    } finally {
-      this.close();
-    }
-  }
+  public finish(): Generator<Uint8Array, void, undefined> { return finishParts(this.#handle, clearBytes); }
 
   /**
-   * Start a checked response stream. `Content-Type: text/event-stream` selects SSE:
-   * use `sealSseBlock`. It needs status 200, no Content-Length, and no
-   * Content-Encoding. For other types call `sealFiniteBody` once. An error after
-   * status validation closes this right. Close it after any error.
+   * Read a body that you hold whole, and close the reader. `data` has all bytes after the start.
+   *
+   * The clear body must fit `maxBodyLength`, because it stays in memory.
    */
-  public startResponse(status: number, headers: readonly Header[]): ResponseSealer {
-    const native = requireHandle(this.#native);
-    validateResponseStatus(status);
-    try {
-      return new ResponseSealer(callNative(() => native.start_response(status, encodeHeaders(headers))));
-    } finally {
-      this.close();
-    }
+  public readToEnd(data: Uint8Array): Uint8Array {
+    const bytes = bodyBytes(data);
+    return this.#handle.end((native) => native.read_to_end(bytes));
   }
 
-  /** Discard the response right. */
-  public close(): void {
-    this.#native?.free();
-    this.#native = undefined;
-  }
+  /** Stop reading. */
+  public close(): void { this.#handle.free(); }
 }
 
 /**
- * One checked response writer for a finite body or complete LF-normalized SSE
- * blocks. A failed native seal or finish leaves the writer unable to send END.
- * Close it and abort any partial outer response after such an error.
+ * The right to protect one reply to one request.
+ *
+ * A reply that is not valid gives an error and keeps the right, so you can send another one.
  */
-export class ResponseSealer {
-  #native: Native.ResponseSealer | undefined;
-  /** Protected response prefix and START bytes. Send these first. */
-  public readonly start: Uint8Array;
+export class ResponseRight {
+  readonly #handle: Handle<Native.ResponseRight>;
 
-  public constructor(native: Native.ResponseSealer) {
-    this.#native = native;
-    this.start = native.take_start();
-  }
+  public constructor(native: Native.ResponseRight) { this.#handle = new Handle(native); }
 
-  /** Protect a finite body once. An empty body emits no DATA record. */
-  public sealFiniteBody(body: Uint8Array): Uint8Array | undefined {
-    return callNative(() => requireHandle(this.#native).seal_finite_body(ownedBytes(body, "body")));
-  }
-
-  /** Protect one complete LF-normalized SSE block, including its final blank line. */
-  public sealSseBlock(block: Uint8Array): Uint8Array {
-    return callNative(() => requireHandle(this.#native).seal_sse_block(ownedBytes(block, "block")));
+  /**
+   * Protect one whole reply. To refuse a request, give a status and nothing more.
+   *
+   * `HEAD` and statuses 204, 205, and 304 have no body. An SSE reply throws `invalid_configuration`; use `begin`.
+   */
+  public protect(status: number, headers: readonly Header[] = [], body: Uint8Array = EMPTY_BYTES): Uint8Array {
+    const [checked, bytes] = [checkStatus(status), bodyBytes(body)];
+    const reply = this.#handle.call((native) => native.protect(checked, encodeHeaders(headers), bytes));
+    this.close();
+    return reply;
   }
 
   /**
-   * Protect END. For a finite reply, call `sealFiniteBody` once first, even
-   * when the body is empty. The caller must then end the outer HTTP body.
+   * Start an SSE reply. Send `first`, then the bytes of `writer`.
+   *
+   * It needs status 200, `content-type: text/event-stream`, no `content-length`, and a method other than `HEAD`.
    */
-  public finish(): Uint8Array {
-    const native = requireHandle(this.#native);
-    try { return callNative(() => native.finish()); }
-    finally { this.close(); }
+  public begin(
+    status: number, headers: readonly Header[],
+  ): { readonly first: Uint8Array; readonly writer: ResponseWriter } {
+    const checked = checkStatus(status);
+    const native = this.#handle.call((right) => right.begin(checked, encodeHeaders(headers)));
+    this.close();
+    return { first: native.take_bytes(), writer: new ResponseWriter(native) };
   }
 
-  /** Discard the writer without END. This method is idempotent. */
-  public close(): void {
-    this.#native?.free();
-    this.#native = undefined;
+  /** Drop the right. */
+  public close(): void { this.#handle.free(); }
+}
+
+/** Writes the events of one SSE reply. An error closes it: then abort the outer reply. */
+export class ResponseWriter {
+  readonly #handle: Handle<Native.ResponseWriter>;
+
+  public constructor(native: Native.ResponseWriter) { this.#handle = new Handle(native); }
+
+  /** Protect one whole event with LF line ends, and with its final blank line. Send the bytes at once. */
+  public sealEvent(event: Uint8Array): Uint8Array {
+    const bytes = bodyBytes(event);
+    return this.#handle.step((writer) => writer.seal_event(bytes));
   }
+
+  /** Return the last bytes, and close the writer. Without them the client reports a cut stream. */
+  public finish(): Uint8Array { return this.#handle.end((writer) => writer.finish()); }
+
+  /** Stop with no end. The client then reports a cut stream. */
+  public close(): void { this.#handle.free(); }
 }
 
 const EMPTY_BYTES = new Uint8Array();
 
-function validateResponseStatus(status: number): void {
-  if (!Number.isSafeInteger(status) || status < 200 || status > 599) {
-    throw new HpkeError("invalid_configuration", "response status must be an integer from 200 through 599");
-  }
-}
+// The input of one native call.
+const MAX_CUT = 64 * 1024;
+const FIRST_CUT = 4 * 1024;
 
 function requireNative(): NativeModule {
   if (nativeModule === undefined) {
@@ -977,18 +863,20 @@ function requireNative(): NativeModule {
   return nativeModule;
 }
 
-function makeLimits(module: NativeModule, limits: Limits): Native.Limits {
-  return callNative(
-    () =>
-      new module.Limits(
-        limits.maxBodyLength,
-        limits.maxHeaderBytes,
-        limits.maxHeaderCount,
-        limits.maxTargetLength,
-        limits.maxRequestBytes,
-      ),
-  );
+/** The native modules cut a number to its low bits, so check its range here. */
+function wholeNumber(value: number, name: string, minimum: number, maximum: number): number {
+  if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
+    throw new HpkeError(
+      "invalid_configuration",
+      `${name} must be an integer from ${String(minimum)} through ${String(maximum)}`,
+    );
+  }
+  return value;
 }
+
+function checkKeyId(value: number): number { return wholeNumber(value, "keyId", 0, 255); }
+
+function checkStatus(value: number): number { return wholeNumber(value, "status", 200, 599); }
 
 /** A copy of the engine, because `createHpkeFetch` works before `initialize()`. A test compares it. @internal */
 export const MAXIMUM_LIMITS: Readonly<Required<Limits>> = {
@@ -1004,18 +892,22 @@ export function normalizeLimits(limits: Limits): Limits {
   const normalized: { -readonly [Name in keyof Limits]: number } = {};
   for (const name of Object.keys(MAXIMUM_LIMITS) as (keyof Limits)[]) {
     const value = limits[name];
-    if (value === undefined) { continue; }
-    const minimum = name === "maxRequestBytes" ? 1 : 0;
-    const maximum = MAXIMUM_LIMITS[name];
-    if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
-      throw new HpkeError(
-        "invalid_configuration",
-        `${name} must be an integer from ${String(minimum)} through ${String(maximum)}`,
-      );
+    if (value !== undefined) {
+      normalized[name] = wholeNumber(value, name, name === "maxRequestBytes" ? 1 : 0, MAXIMUM_LIMITS[name]);
     }
-    normalized[name] = value;
   }
   return normalized;
+}
+
+function nativeLimits(module: NativeModule, limits: Limits): Native.Limits {
+  const checked = normalizeLimits(limits);
+  return callNative(() => new module.Limits(
+    checked.maxBodyLength,
+    checked.maxHeaderBytes,
+    checked.maxHeaderCount,
+    checked.maxTargetLength,
+    checked.maxRequestBytes,
+  ));
 }
 
 function currentUnixSeconds(): number {
@@ -1026,26 +918,9 @@ function currentUnixSeconds(): number {
   return seconds;
 }
 
-function requireHandle<T>(handle: T | undefined): T {
-  if (handle === undefined) {
-    throw stateError();
-  }
-  return handle;
-}
-
-function requireServerHandle(server: Server): Native.Server {
-  return requireHandle(serverHandles.get(server));
-}
-
 /** @internal */
 export function maximumBodyLength(limits: Limits): number {
   return limits.maxBodyLength ?? requireFacts().defaultMaxBodyLength;
-}
-
-function checkLength(length: number, maximum: number): void {
-  if (length > maximum) {
-    throw new HpkeError("limit_exceeded", "limit exceeded");
-  }
 }
 
 function callNative<T>(operation: () => T): T {
@@ -1056,16 +931,24 @@ function callNative<T>(operation: () => T): T {
   }
 }
 
+/** Read the text of an error: see `Fault` in `boundary.rs`. */
 function mapNativeError(error: unknown): Error {
   // WASM throws a text. The Node add-on can only throw an Error with that text.
   const raw = typeof error === "string"
     ? error
     : error instanceof Error && "code" in error && error.code === "GenericFailure" ? error.message : undefined;
-  if (raw !== undefined) {
-    const [, code = "native_error", message = raw] = /^([a-z_]+)\n([^]*)$/.exec(raw) ?? [];
-    return new HpkeError(code as HpkeErrorCode, message);
+  if (raw === undefined) {
+    return error instanceof Error ? error : new HpkeError("native_error", String(error));
   }
-  return error instanceof Error ? error : new HpkeError("native_error", String(error));
+  const [, code, status, reply = "", message = ""] = /^([a-z_]+)\n(?:(\d{3}) ([0-9a-f]*)\n)?([^]*)$/.exec(raw) ?? [];
+  if (code === undefined) { return new HpkeError("native_error", raw); }
+  if (status === undefined) { return new HpkeError(code as HpkeErrorCode, message); }
+  const bytes = reply === "" ? undefined : fromHex(reply);
+  return new RefusalError(code as HpkeErrorCode, message, Number(status), bytes);
+}
+
+function fromHex(digits: string): Uint8Array {
+  return Uint8Array.from(digits.match(/../g) ?? [], (pair) => Number.parseInt(pair, 16));
 }
 
 /**
@@ -1123,16 +1006,4 @@ function encodeHeaders(headers: readonly Header[] | undefined): string {
 function decodeHeaders(json: string): readonly Header[] {
   const fields = JSON.parse(json) as [string, string][];
   return Object.freeze(fields.map(([name, value]) => Object.freeze({ name, value })));
-}
-
-function responseFromNative(native: Native.Response): Response {
-  try {
-    return {
-      status: native.status,
-      headers: decodeHeaders(native.headers_json),
-      body: native.body,
-    };
-  } finally {
-    native.free();
-  }
 }
