@@ -871,21 +871,68 @@ async def test_a_peer_that_leaves_ends_the_call_with_no_error(started: bool) -> 
 
 
 @pytest.mark.asyncio
-async def test_asgi_middleware_discards_head_body_and_preserves_length_metadata() -> None:
+@pytest.mark.parametrize("field", [("content-length", "7"), ("content-type", "text/event-stream")])
+async def test_asgi_middleware_discards_head_body_and_preserves_the_fields(field: tuple[str, str]) -> None:
     async def app(scope: Scope, _receive: Receive, send: Send) -> None:
         assert scope["method"] == "HEAD"
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 200,
-                "headers": [(b"content-length", b"7")],
-            }
-        )
+        headers = [(field[0].encode(), field[1].encode())]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
         await send({"type": "http.response.body", "body": b"ignored", "more_body": False})
 
     with _exchange(app, RequestHead(Method.HEAD, "api.example.test", "/items")) as (middleware, wire, reader):
         messages = await _invoke(middleware, wire)
-        assert read_reply(reader, messages[1]["body"]) == Response(200, (Header("content-length", "7"),))
+        assert read_reply(reader, messages[1]["body"]) == Response(200, (Header(*field),))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", [Method.GET, Method.HEAD])
+async def test_a_reply_with_no_end_stops_at_the_body_limit(method: Method) -> None:
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        while True:
+            await send({"type": "http.response.body", "body": bytes(1 << 20), "more_body": True})
+            await asyncio.sleep(0)
+
+    with _exchange(app, RequestHead(method, "api.example.test", "/items")) as (middleware, wire, reader):
+        messages = await asyncio.wait_for(_invoke(middleware, wire), 5)
+        assert read_reply(reader, messages[1]["body"]) == Response(500)
+
+
+@pytest.mark.asyncio
+async def test_head_does_not_wait_for_the_end_of_an_event_stream() -> None:
+    sent: list[Message] = []
+    replied = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        headers = [(b"content-type", b"text/event-stream")]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        try:
+            # An app that waits only in send must not stop the event loop.
+            while True:
+                await send({"type": "http.response.body", "body": b"data: x\n\n", "more_body": True})
+        finally:
+            stopped.set()
+
+    async def outer_send(message: Message) -> None:
+        sent.append(message)
+        if message["type"] == "http.response.body" and not message["more_body"]:
+            replied.set()
+
+    with _exchange(app, RequestHead(Method.HEAD, "api.example.test", "/events")) as (middleware, wire, reader):
+        parts = iter([{"type": "http.request", "body": wire, "more_body": False}])
+
+        async def receive() -> Message:
+            if (part := next(parts, None)) is not None:
+                return part
+            # ASGI: a host gives this event after the end of the reply.
+            await replied.wait()
+            return {"type": "http.disconnect"}
+
+        await asyncio.wait_for(_invoke(middleware, wire, receive=receive, send=outer_send), 5)
+        assert read_reply(reader, sent[1]["body"]) == Response(200, (Header("content-type", "text/event-stream"),))
+    assert stopped.is_set()
+    assert len(sent) == 2
 
 
 @pytest.mark.asyncio

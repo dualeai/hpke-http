@@ -518,6 +518,10 @@ class _ResponseSink:
             raise _ResponseCaptureError("application emitted an invalid ASGI response sequence")
         chunk = _as_bytes(message.get("body", b""))
         more_body = bool(message.get("more_body", False))
+        if self._method == "HEAD" and self.end_attempted:
+            # The reply to HEAD on an event stream is out. An app that waits only here must let the watcher end it.
+            await self._turn.used(len(chunk))
+            return
         if self._sse is not None:
             await self._send_sse_body(*self._sse, chunk, more_body=more_body)
         else:
@@ -535,6 +539,11 @@ class _ResponseSink:
             raise _ResponseCaptureError("application emitted non-ASCII response headers") from error
         filtered = filter_response_headers(self._headers)
         if any(field.name == "content-type" and media_type(field.value) == "text/event-stream" for field in filtered):
+            if self._method == "HEAD":
+                # The stream can have no end, and nobody reads it. So the whole reply goes out now. The host then says
+                # that the peer left, and that ends the app as at the end of an SSE read.
+                await self._send_outer(self._right.protect(self._status, filtered, b""), more_body=False)
+                return
             filtered = tuple(field for field in filtered if field.name != "content-length")
             writer, first = await run_native(self._right.begin, self._status, filtered)
             # The call ended during the worker call. Nobody else gets this writer, so close it. Then _send_outer raises.
