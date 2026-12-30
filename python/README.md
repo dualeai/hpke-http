@@ -3,30 +3,27 @@
 **Post-quantum encryption for HTTPX, aiohttp, and ASGI apps: a proxy that decrypts HTTPS still cannot read the calls.**
 
 A CDN or reverse proxy can route your calls, but cannot read the app method, path,
-query, headers, body, or reply. Each side refuses a changed message. Each key
-exchange and each key signature uses a post-quantum method together with a classic
-one. So traffic that an attacker saves today stays secret, even from a future
-quantum computer. One Rust engine does all the cryptography in the Python,
-TypeScript, and Rust packages.
+query, headers, body, or reply. Each side refuses a changed message. A post-quantum
+method and a classic one work together, so traffic that an attacker saves today stays
+secret, even from a future quantum computer.
 
-Use it when you control both the client and the server, and can give each client a
-secret pre-shared key (PSK).
+Use it when you control both the client and the server, can give each client a secret
+pre-shared key (PSK), and can run a replay store. All server workers share this store: it
+remembers each request, so that the server refuses a copy.
 
-- Send JSON, forms, files, or byte streams with async HTTPX or aiohttp.
+- Call with async HTTPX or aiohttp: send JSON, forms, files, or byte streams, and read
+  complete replies or live server-sent events (SSE).
 - Protect a FastAPI or Starlette app with `HPKEMiddleware`. Your app gets a request
-  only after the whole request passes its checks.
-- Read complete replies after all checks pass, or live server-sent events (SSE)
-  one checked event at a time.
+  only after the whole request passes its checks. The browser and Node.js clients of the
+  [TypeScript package](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md)
+  can call it too.
 - Open and serve protected WebSockets with aiohttp and `HPKEMiddleware`.
-- Trust only server keys that your root key signed, and refuse a copy of an earlier
-  request.
 - Make and sign the keys with the included command, `python -m hpke_http.keys`.
-- Serve the browser and Node.js clients of the
-  [TypeScript package](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md) too.
 
 For an existing app, go to [HTTPX](#send-requests-with-httpx),
-[aiohttp](#send-requests-with-aiohttp), [ASGI middleware](#protect-an-asgi-app), or
-[troubleshooting](#troubleshooting).
+[aiohttp](#send-requests-with-aiohttp), [ASGI middleware](#protect-an-asgi-app),
+[SSE replies](#read-an-sse-reply), [WebSockets](#open-a-websocket), or
+[errors](#errors).
 
 ## Install the published package
 
@@ -40,8 +37,8 @@ python -m pip install 'hpke-http[httpx,aiohttp,fastapi]~=6.0'
 Keep only the extras you need. The `fastapi` extra installs Starlette and multipart
 support, but not FastAPI or an ASGI server.
 
-To move from an older version, read
-[how to move](https://github.com/dualeai/hpke-http/blob/main/README.md#move-from-an-older-version):
+To move from an older version, read [how to
+move](https://github.com/dualeai/hpke-http/blob/main/README.md#move-from-an-older-version):
 version 6 cannot talk to it.
 
 ### Runtime support
@@ -51,8 +48,7 @@ PyPy. Wheels cover Linux x86-64 and AArch64 with glibc 2.28 or newer
 (`manylinux_2_28`), and macOS universal2. Other Linux and macOS targets build from
 source, with Rust 1.100 or newer and a C compiler.
 
-The clients and the middleware run on asyncio only. They fail under trio, even
-though Starlette and FastAPI can run on trio.
+The clients and the middleware run on asyncio only, not on trio.
 
 ## App URLs and the endpoint
 
@@ -62,11 +58,15 @@ client.get("https://api.example.test/items?limit=2")
        with the app method, path, query, headers, and body encrypted inside
 ```
 
-Your app gets the original request, and your client gets the original reply.
-[App URLs and the endpoint](https://github.com/dualeai/hpke-http/blob/main/README.md#app-urls-and-the-endpoint)
-explains the terms. See also [what observers can see](https://github.com/dualeai/hpke-http/blob/main/README.md#what-observers-can-see)
-and the [protection limits](https://github.com/dualeai/hpke-http/blob/main/README.md#protection-limits)
-that your app must still handle.
+Your app gets the original request, and your client gets the original reply. Before the
+first call, the client gets the signed server key with a GET at the endpoint URL: the
+**key GET**. [App URLs and the
+endpoint](https://github.com/dualeai/hpke-http/blob/main/README.md#app-urls-and-the-endpoint)
+explains the terms. See also [what observers can
+see](https://github.com/dualeai/hpke-http/blob/main/README.md#what-observers-can-see) and
+the [protection
+limits](https://github.com/dualeai/hpke-http/blob/main/README.md#protection-limits) that
+your app must still handle.
 
 ## Run a local round trip
 
@@ -148,7 +148,7 @@ an `async def` function.
 
 ## Protect an ASGI app
 
-First read [what a real service needs](https://github.com/dualeai/hpke-http/blob/main/README.md#use-the-library):
+First read [what a real service needs](https://github.com/dualeai/hpke-http/blob/main/README.md#what-a-real-service-needs):
 it shows how to make the keys, and lists the server duties. Make each pre-shared key
 (PSK) with `secrets.token_bytes(48)`, and give it a PSK ID. Load the same keys and
 PSKs in each worker. Pass each key file as text, and each PSK as raw bytes: decode
@@ -170,7 +170,7 @@ protected_app = HPKEMiddleware(
 Start `protected_app`, not `app`, in your ASGI server. Clients accept only HTTPS
 URLs: use TLS in the ASGI server or in a proxy in front of it. `HPKEMiddleware`
 raises `ProtocolError` if the private key and the record do not belong together.
-From your monitoring, run `show` on the live record, as in
+From your monitoring, run `python -m hpke_http.keys show` on the live record, as in
 [change or replace a key](https://github.com/dualeai/hpke-http/blob/main/README.md#change-or-replace-a-key):
 the middleware does not check the signature or the end date of the record.
 
@@ -189,25 +189,23 @@ You supply two functions. Both can be async:
   store that all workers and all endpoints with the same server keys and PSKs
   share. Return `True` only for its first use. Keep the ID until `deadline`, a Unix
   time in seconds, plus the largest clock difference between your workers and the
-  store, even across restarts. If the store fails or gives no clear answer, raise an
-  error.
+  store, even across restarts. If the store fails, raise an error. Each result other than
+  `True` also refuses the request.
 
-If a callback raises another error than `LookupError`, the client gets a 503: see
+If `resolve_psk` raises another error, or `admit_replay` raises any error, the client
+gets a 503: see
 [refusals](https://github.com/dualeai/hpke-http/blob/main/README.md#refusals-of-the-server).
 
 ### Routing and server setup
 
 Options of `HPKEMiddleware`:
 
-- `transport_path`: the path of the endpoint URL that your clients use. Give the
-  full ASGI path, including any mount prefix.
-- `expected_authority`: the host and port in the app URLs of your clients. Set it when a
-  proxy changes the `Host` header, or when the clients set `target_origin`. For
-  example, `target_origin="https://service.example.test:8443"` in the client needs
-  `expected_authority="service.example.test:8443"` here (no scheme or path).
-- `accepted_keys`: other pairs of a private key and its record or public key, for a
-  [key change](https://github.com/dualeai/hpke-http/blob/main/README.md#new-server-key).
-- `limits`: see [limits and storage](#limits-and-upload-storage).
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `transport_path` | Required | The path of the endpoint URL that your clients use. Give the full ASGI path, with any mount prefix. |
+| `expected_authority` | The outer `Host` header | The host and port in the app URLs of your clients, with no scheme or path. Set it when a proxy changes `Host`, or when the clients set `target_origin`: `target_origin="https://service.example.test:8443"` needs `expected_authority="service.example.test:8443"`. |
+| `accepted_keys` | No other key | Other pairs of a private key and its record or public key, for a [key change](https://github.com/dualeai/hpke-http/blob/main/README.md#new-server-key) |
+| `limits` | `Limits()` | See [limits and storage](#limits-and-upload-storage) |
 
 Rules for your app:
 
@@ -216,21 +214,13 @@ Rules for your app:
   refuse an outer reply with one.
 - Shutdown: if your server or your app does not use lifespan events, call
   `protected_app.close()`.
-- Cancel: if the ASGI server cancels the outer request, the middleware cancels the
-  task of your app and waits until it ends.
-- App tasks: a task that your app starts must not use `send` or `receive` after the
-  outer request ends. A late `send` raises `OSError`, and a late `receive` gives
-  `http.disconnect`.
 
 ### Serve SSE
 
-Return status 200 and `Content-Type: text/event-stream`. End each event with a blank
-line; the middleware drops an incomplete last event. If your app cancels a `send`, for
-example with a timeout, before the middleware starts to seal it, the reply goes on
-without that message. A cancel at a later point ends the reply with no last chunk, so
-the client gets an error and the next `send` raises `OSError`. The one exception is a
-cancel after the server took the last part: the client then has the whole reply. Add
-the route to `app`, not to `protected_app`:
+Add the route to `app`, not to `protected_app`. Return status 200 and
+`Content-Type: text/event-stream`. End each event with a blank line: the middleware drops
+an incomplete last event. Do not cancel a `send`, for example with a timeout: the reply
+can then be cut, and the client gets an error.
 
 ```python
 from starlette.responses import StreamingResponse
@@ -262,9 +252,10 @@ async def live(websocket):
 routes = [WebSocketRoute("/live", live)]
 ```
 
-Set the message limit of your ASGI server to the largest message of a client, and turn
-its compression off, because encrypted bytes do not get smaller. For uvicorn, which
-needs the `websockets` package:
+Set the message limit of your ASGI server to the largest **outer** message of a client, the
+value below. It is enough for longer app messages too, because they go out in parts. Turn
+its compression off, because encrypted bytes do not get smaller. For uvicorn, which needs
+the `websockets` package:
 
 ```sh
 uvicorn service:protected_app --ws-max-size 67485 --ws-per-message-deflate false
@@ -274,8 +265,8 @@ uvicorn service:protected_app --ws-max-size 67485 --ws-per-message-deflate false
   `send_denial_response()` gives it your whole reply.
 - When your route returns, the socket ends with code 1000. When it raises an error, the
   code is 1011, and the ASGI server logs the error.
-- If the connection is lost, your route gets code 1006. The middleware does not cancel
-  the route.
+- If the connection is lost, or the client breaks the protocol, your route gets code 1006,
+  and the middleware writes no log. It does not cancel the route.
 - The middleware ends a socket with code 1001 before it is one hour old, so that no key
   is in use for longer. Your client must then open a new one.
 - `max_body_len` limits each message of the client. A longer one ends the socket with
@@ -307,8 +298,8 @@ Expose `Content-Encoding`: the client must see a coding that a proxy adds.
 
 ## Send requests with HTTPX
 
-You need three values.
-[Use the library](https://github.com/dualeai/hpke-http/blob/main/README.md#use-the-library)
+You need three values. [What a real service
+needs](https://github.com/dualeai/hpke-http/blob/main/README.md#what-a-real-service-needs)
 explains them:
 
 - `root`: the text of the root public key file. Ship it with your code.
@@ -332,7 +323,7 @@ async with HPKEEndpoint(url, trusted_roots=[root]) as endpoint:
 
 `post()` and the other request methods wait for a **finite reply** (any reply that
 is not SSE) and return a checked `httpx.Response`. Use HTTPX `content`, `data`,
-`json`, or `files`. Give a binary `content` as `bytes` or as an async body source.
+`json`, or `files`. Give a binary `content` as `bytes` or as an async iterable of `bytes`.
 
 For an SSE reply, call `client.stream()` while the client is open. Supply
 `handle_event` to decode and process each event:
@@ -345,13 +336,13 @@ async with client.stream("GET", "https://api.example.test/events", timeout=30.0)
         handle_event(event)
 ```
 
-The live reply has its own type, not `httpx.Response`: see its
-[API and reader rules](#read-an-sse-reply).
+The reply of `stream()` has its own type, not `httpx.Response`: see its [API and reader
+rules](#read-an-sse-reply).
 
 ## Send requests with aiohttp
 
-This example uses the `url`, `root`, `psk`, and `psk_id` of the
-[HTTPX example](#send-requests-with-httpx).
+This example uses the `url`, `root`, `psk`, and `psk_id` of the [HTTPX
+example](#send-requests-with-httpx).
 
 ```python
 import aiohttp
@@ -398,26 +389,28 @@ if socket.close_code == 1006:
 - If the app refuses the socket, you get an `HPKEWebSocketRefusedError` with the `status`,
   `headers`, and `body` of its reply. It is an `aiohttp.WSServerHandshakeError`.
 - The library sends pings, but does not connect again. A server ends each socket with
-  code 1001 before it is one hour old: then open a new one.
+  code 1001 before it is one hour old: then open a new one. After a lost socket, first wait
+  a random time, and longer after each new failure (RFC 6455, section 7.2.3).
 
 HTTPX has no WebSocket.
 
 ## Read an SSE reply
 
-Both live replies have `headers`, `mode`, `read()`, and `iter_sse()`.
+In both libraries, the reply of `stream()` has `headers`, `mode`, `read()`, and `iter_sse()`.
 HTTPX uses `status_code`; aiohttp uses `status`.
 
 - Check `mode`, then read the body once: `iter_sse()` for SSE, or
   `await response.read()` for a finite reply. A finite reply is whole and checked
   when `stream()` gives it.
-- Each event passes its checks before you receive it, and its lines end with a line
-  feed (LF). Parse it under the
-  [SSE rules](https://html.spec.whatwg.org/multipage/server-sent-events.html#interpreting-an-event-stream).
+- Each event passes its checks before you receive it, and its lines end with a line feed
+  (LF). Parse it under the [SSE
+  rules](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation).
 - A later read can fail after earlier events reached your app. Only a read to the
   end proves that the reply is complete.
 - If you leave the context early, the stream stops. To continue, send a new request:
   the clients do not reconnect.
-- `request()`, `get()`, and the other finite methods raise `StateError` for SSE.
+- `request()`, `get()`, and the other request methods raise `StateError` for an SSE reply:
+  use `stream()`.
 
 ## Pinned keys
 
@@ -432,13 +425,13 @@ async with HPKEEndpoint(url, pinned_key=server_public_key) as endpoint:
         response.raise_for_status()
 ```
 
-The aiohttp `HPKEEndpoint` takes `pinned_key` in the same way. A pin needs no GET and
-no root. It has no end date and no automatic refresh: update it when the key changes.
+The aiohttp `HPKEEndpoint` takes `pinned_key` in the same way. A pin needs no key GET
+and no root. It has no end date and no automatic refresh: update it when the key changes.
 Give `HPKEEndpoint` either `trusted_roots` or `pinned_key`, not both.
 
-To make a server key pair from code, call `generate_key_pair(key_id)` with a key ID
-from 0 to 255. For the root,
-use `generate_root_key_pair()` and `sign_key_record()` from `hpke_http.keys`.
+To make a server key pair from code, call `hpke_http.generate_key_pair(key_id)` with a key ID
+from 0 to 255. For the root, use `generate_root_key_pair()` and `sign_key_record()`
+from `hpke_http.keys`.
 
 ## Client behavior
 
@@ -452,43 +445,39 @@ port) as the endpoint. If the app has another origin, such as behind a gateway, 
   `timeout`.
 - aiohttp requests accept `params`, `headers`, `data`, `json`, and `timeout`. The
   session has only part of the `ClientSession` API.
-- Credentials: put bearer tokens in `headers`. The client encrypts them. A proxy can
-  read the outer request, so the clients keep default credentials out of it: they
-  turn off or refuse default `auth`, cookie settings, and proxy credentials from the
-  environment. The aiohttp `HPKEEndpoint` also refuses `middlewares`, `trace_configs`,
-  and `request_class`: each can add credentials.
+- Credentials: put bearer tokens in `headers`: the client encrypts them. A proxy can read
+  the outer request, so `HPKEEndpoint` refuses each option that can add credentials to it:
+  `auth`, `headers`, cookies, `trust_env`, for HTTPX also `event_hooks`, and for aiohttp also
+  `middlewares`, `trace_configs`, and `request_class`.
 - Redirects: you get an app redirect as its 3xx reply; the clients do not follow it.
-- Headers: the clients remove transport fields, such as `Connection` and `Host`.
-  Other headers must obey the
-  [field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#method-target-and-field-rules).
+- Headers: the clients remove transport fields, such as `Connection` and `Host`. Do not
+  set `Date`: the library writes it, and refuses yours. The clients also refuse a
+  `Content-Encoding` other than identity. Other headers must obey the [field
+  rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#method-target-and-field-rules).
 
 ### Keys and transport
 
 Make one `HPKEEndpoint` for each endpoint URL, and keep it open across calls. Use it
 on one event loop only. It holds the HTTP connections, and gives its clients the same
 server key until the key's **lease** ends (one hour by default; the key record sets
-it). The key GET sends no bearer token, cookies, or PSK ID.
+it).
 
-Set HTTPX TLS, pool, and timeout options, and aiohttp connector and session options,
-on `HPKEEndpoint`, for a [pinned key](#pinned-keys) too. Set HTTPX default `headers`
-and `params` on `HPKEAsyncClient`.
+Set the options of the HTTP library on `HPKEEndpoint`: TLS, pool, and timeout for HTTPX, or
+connector and session for aiohttp. Set default `headers` and `params` of the app requests
+on `HPKEAsyncClient`.
 
-For your own transport, `get_key()` returns a `hpke_http.middleware.KeyLease` with
+For your own transport, `await endpoint.get_key()` returns a `hpke_http.middleware.KeyLease` with
 `server_key` and `valid()`. Check `valid()` just before you start a POST.
 
 ### Timeouts
 
-- Key GET: only the `get_timeout_s` of `HPKEEndpoint` (10 seconds by default). A GET
-  that takes longer raises `TimeoutError`.
-- POST: the `timeout` of the request, or else the `timeout` option of `HPKEEndpoint`.
-  Without both, the default of the HTTP library applies: 5 seconds without data for
-  HTTPX, and 5 minutes in total for aiohttp. A POST that takes longer raises
-  `TransportError` with `network_error`.
-- `stream()`: give `timeout=`, as the SSE examples do. Without it, a live reply has
-  no read timeout, and with aiohttp no total timeout.
-- `ws_connect()`: `open_timeout_s` (30 seconds by default) limits the time from the end of
-  the key GET to the answer of the app. After it, `TimeoutError`.
-- Whole call: use your own deadline, such as `asyncio.wait_for()`.
+| Limit of | Set it with | Default | Error |
+| --- | --- | --- | --- |
+| Key GET | `get_timeout_s` of `HPKEEndpoint` | 10 seconds | `TimeoutError` |
+| POST and its reply | `timeout` of the request, or else of `HPKEEndpoint` | HTTPX: 5 seconds without data. aiohttp: 5 minutes in total. | `TransportError` with `network_error` |
+| Live reply of `stream()` | `timeout` of the call, as in the SSE examples | No read timeout, and with aiohttp no total timeout | `TransportError` with `network_error` |
+| Opening of a WebSocket | `open_timeout_s` of `ws_connect()` | 30 seconds, from the end of the key GET to the answer of the app | `TimeoutError` |
+| Whole call | Your own deadline, such as `asyncio.wait_for()` | None | The error of your deadline |
 
 ### Cleanup and retries
 
@@ -496,12 +485,9 @@ Use `async with` to close clients, endpoints, and live replies. For manual clean
 
 - HTTPX: call `await client.aclose()`, then `await endpoint.aclose()`.
 - aiohttp: call `await session.close()`, then `await endpoint.close()`.
-- A closed client gives no reply: its open calls and live replies raise `StateError`.
-  A call that waits for your body source or for the server raises it after that wait.
-- A closed endpoint stops all its clients. A call that has not sent its POST raises
-  `StateError`. A call that waits for its reply, and an open live reply, raise
-  `TransportError` with `network_error`. A call that still connects, or that waits for
-  your body source, can end later, with one of these two errors.
+- If you close a client or an endpoint, each of its open calls and live replies raises
+  `StateError`, or `TransportError` with `network_error`. A call that waits for your body
+  source or for the server can raise it only after that wait.
 - An open WebSocket: `await socket.close()` ends it well. A close of its client or its
   endpoint cuts it, and both sides get code 1006.
 - Async body sources: the client does not close your async iterable. Put the cleanup
@@ -511,8 +497,8 @@ Use `async with` to close clients, endpoints, and live replies. For manual clean
 
 Keep few copies of secrets: Python cannot erase `bytes` in place.
 
-The clients never retry protected POSTs. See
-[retry safety](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety).
+The clients never retry protected POSTs. See [retry
+safety](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety).
 
 ## Limits and upload storage
 
@@ -527,10 +513,9 @@ from hpke_http import Limits
 limits = Limits(max_request_bytes=64 * 1024 * 1024, max_body_len=4 * 1024 * 1024)
 ```
 
-`max_request_bytes` is for each request body. `max_body_len` is for finite replies,
-for each SSE event that a server writes, for each received WebSocket message, and for a
-request body that the library holds whole: `Client.protect()` and `read_to_end()`. The
-limits count clear bytes, before compression.
+`max_request_bytes` is for each request body. `max_body_len` is for what the library holds
+whole: a finite reply, an SSE event, a received WebSocket message, or the request body of
+`Client.protect()` and `read_to_end()`. Both count clear bytes, before compression.
 
 The middleware keeps a checked upload in memory up to 256 KiB. A larger upload goes
 to a temporary file, which holds clear bytes. While an upload arrives, the middleware
@@ -538,22 +523,25 @@ also holds up to 256 KiB of its encrypted bytes. A large ASGI body chunk can sti
 more memory. Your app gets the upload in messages of up to 256 KiB. The limits of your
 app for forms, files, and replies still apply.
 
-## Low-level requests
+## Low-level API
 
 The clients and the middleware call the low-level API for you. Use it only for your
 own HTTP transport. Call `close()` on each low-level object when you finish. Threads
 can share a `Client` or a `Server`. Use each other object from one thread at a time.
 
 For a WebSocket of your own, start with `Client.connect()` and
-`Server.authenticate_socket()`. The text of the module `hpke_http.protocol` gives the
+`Server.authenticate_socket()`. The docstring of the module `hpke_http.protocol` gives the
 steps, and the [socket rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#socket)
 give the timers and the close codes.
 
-### Send a request
+### Low-level client
 
-Send the POST with the content type `hpke_http.REQUEST_MEDIA_TYPE`. With a key GET,
-pass its body to `ServerKey.from_record(body, trusted_roots)` in place of
-`ServerKey.pinned()`, and make a new `Client` when the lease ends.
+Send the POST with the content type `hpke_http.REQUEST_MEDIA_TYPE` and the other
+[fields of the POST](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#https-binding).
+
+The example has a pinned key. With a key GET, pass its body to
+`ServerKey.from_record(body, trusted_roots)` in place of `ServerKey.pinned()`. Make a new
+`Client` when the lease ends: `use_for_s` seconds after the start of the GET.
 
 For a whole body, `client.protect(head, body)` returns the bytes of the POST body and a
 `ResponseReader` for the one reply. For an upload in parts, use `begin()`. In the
@@ -586,12 +574,17 @@ the end of the body. Both give parts, so loop to their end:
 
 Only a loop over `finish()` that ends with no error proves that the reply is complete.
 
-### Receive a request
+### Low-level server
+
+First read [what a real service needs](https://github.com/dualeai/hpke-http/blob/main/README.md#what-a-real-service-needs):
+it lists the server duties that your code must do.
 
 Return `Server.key_record` for GET, as `application/octet-stream`, with
-`Cache-Control: no-store`. The server has one path for each POST, small or large. This
+`Cache-Control: no-store`. The steps are the same for each POST, small or large. This
 example reads a small one: `body` is the complete body of the outer request, within your
-size limit. You supply the functions that it calls:
+size limit. You supply the functions that it calls. `target_is_allowed` checks the app
+host, port, and path. `run_app` returns the status, a list of `Header`, and the body as
+`bytes`:
 
 ```python
 from hpke_http import ProtocolError, RefusalError, Server, StartReader
@@ -620,24 +613,34 @@ async def handle_post(body):
     await send_reply(right.protect(status, headers, reply))
 ```
 
-- **PSK:** give `authenticate()` `None` for an ID that you do not know, so that the
-  client cannot learn which check failed.
+- **PSK:** give `authenticate()` `None` for an ID that you do not know. The client then
+  gets the same refusal as for a wrong PSK.
 - **Replay ID:** keep it until `retain_until` plus the largest clock difference between
   your workers and the store. If the store fails, send `authenticated.refuse(503)`.
 - **Refusal:** if `reply` is `None`, send a plain reply with `status` and no body. If
   not, send `reply` as a protected reply.
 - **Protected reply:** send status 200, the content type `hpke_http.RESPONSE_MEDIA_TYPE`,
-  and `Cache-Control: no-store, no-transform`.
-- **Large body:** pass each part of the HTTP body to `StartReader.feed()` until it gives
-  the start. Pass the other bytes to `reader.feed()`. After the end of the HTTP body,
-  loop over `reader.finish()`. Store the clear bytes, and call the app only after that
-  loop ends. Your code limits the memory that it uses.
-- **SSE:** `right.begin(200, headers)` returns a writer and the first bytes to send. Cut
-  the app output into events with `SseSplitter(max_body_len)`, and send
-  `writer.seal_event()` of each event. Then send `writer.finish()`, and end the outer
-  HTTP body.
+  `Cache-Control: no-store, no-transform`, and `Incremental: ?1`.
 
-## Troubleshooting
+#### Receive a large body
+
+1. Pass each part of the HTTP body to `StartReader.feed()` until it gives the start.
+2. Call `authenticate()` and `admit()`, and check the target, as in the example. You can
+   refuse the request now, before the end of the upload.
+3. Loop over `reader.feed()` with the bytes that are left, and then with each later part.
+   Put the clear bytes in temporary storage. Your code limits the memory that it uses.
+4. After the end of the HTTP body, loop over `reader.finish()`. Only then call the app.
+
+#### Write an SSE reply
+
+1. Call `right.begin(200, headers)`. It returns a writer and the first bytes to send.
+   `headers` is a list of `Header(name, value)` with lowercase names. It needs
+   `Header("content-type", "text/event-stream")`, and no `content-length`.
+2. Cut the app output into events with `SseSplitter(max_body_len)`, and send
+   `writer.seal_event()` of each event.
+3. Send `writer.finish()`, then end the outer HTTP body.
+
+## Errors
 
 A 4xx or 5xx reply of your app is a normal reply: call `raise_for_status()` to raise
 on it. That exception can hold the clear app URL: keep it out of logs. The middleware
@@ -648,11 +651,13 @@ A failed call raises one of these:
 
 | Error | Meaning |
 | --- | --- |
-| `TransportError` | The key GET, the POST, the outer WebSocket, or the app URL is wrong. See its `code`. `status_code` is set for `discovery_status` and `outer_status`, `close_code` for `outer_closed`. |
-| `ProtocolError` | A check of the engine failed. See its `code`. |
+| `TransportError` | The key GET, its key record, the POST, the outer WebSocket, a URL that you gave, or the `Content-Encoding` of the app is wrong. See its `code`. `status_code` is set for `discovery_status` and `outer_status`, `close_code` for `outer_closed`. |
+| `ProtocolError` | The engine (the Rust core that encrypts and checks) refused a message or a value. See its `code`. |
 | `StateError` (`state_consumed`) | A kind of `ProtocolError`: the object is closed or used, another call uses it, or the body reader does not fit the reply |
-| `RefusalError` | A kind of `ProtocolError`, for low-level servers: `status` and `reply` are what you send. For a WebSocket, `close_code` is the code of the outer socket. |
+| `RefusalError` | A kind of `ProtocolError`, for low-level servers: `status` and `reply` are what you send. For a WebSocket, `close_code` is the code of the outer WebSocket. |
+| `SocketFaultError` | A kind of `ProtocolError`, for low-level sockets: the peer sent a bad message. Send a Close with its `close_code`. |
 | `HPKEWebSocketRefusedError` | aiohttp: the app or the server refused a WebSocket |
+| `aiohttp.ClientConnectionResetError` | You sent a message on a WebSocket that ended |
 | `TypeError`, `ValueError` | An argument is not valid |
 | `TimeoutError` | The key GET, the `open_timeout_s` of a WebSocket, or your own deadline. See [timeouts](#timeouts). |
 | `CancelledError` | Your own cancel |
@@ -663,11 +668,11 @@ The [table of error codes](https://github.com/dualeai/hpke-http/blob/main/README
 ## Security
 
 Report a vulnerability privately, not in a public issue: see the
-[security policy](https://github.com/dualeai/hpke-http/blob/main/SECURITY.md). It
-also lists the supported releases.
+[security policy](https://github.com/dualeai/hpke-http/blob/main/SECURITY.md).
 
 ## License
 
-The library uses the [Apache 2.0 license](https://github.com/dualeai/hpke-http/blob/main/LICENSE).
-The wheels also hold compiled code of other projects: see the
-[third-party licenses](https://github.com/dualeai/hpke-http/blob/main/README.md#third-party-licenses).
+The library uses the [Apache 2.0
+license](https://github.com/dualeai/hpke-http/blob/main/LICENSE). The wheels also hold
+compiled code of other projects: see the [third-party
+licenses](https://github.com/dualeai/hpke-http/blob/main/README.md#third-party-licenses).
