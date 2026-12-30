@@ -15,29 +15,18 @@ _CONNECTION_FIELDS = frozenset(_native.CONNECTION_FIELDS)  # The engine refuses 
 
 
 class TransportError(RuntimeError):
-    """The target, the key GET, or the outer exchange of a protected call failed.
+    """A URL, the key GET, its key record, or the outer exchange of a protected call is wrong.
 
-    ``code`` is stable and safe for control flow. ``invalid_target`` and
-    ``inner_content_encoding`` are faults of the app request or reply.
-    ``network_error``, ``outer_status``, ``outer_content_type``, and
-    ``outer_content_encoding`` are faults of the protected POST. A socket has
-    ``network_error``, ``outer_status`` for a handshake that fails,
-    ``outer_subprotocol`` for a server that does not know this protocol, and
-    ``outer_closed`` for a server that closes before its answer with a code of
-    this protocol: 1011, or 4400 to 4499.
-
-    Key GET failures use ``discovery_network``, ``discovery_status``,
-    ``discovery_response``, or ``discovery_expired``. The last code means that
-    the lease ended before the POST or the socket started.
+    Use ``code`` in your program. The table of error codes gives the cause of each ``code``:
+    https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes
 
     ``status_code`` is set only for ``outer_status`` and ``discovery_status``,
-    and ``close_code`` only for ``outer_closed``.
+    and ``close_code`` only for ``outer_closed``: 1011, or 4400 to 4499.
 
-    Each other fault is a :class:`hpke_http.ProtocolError`: a key record that no
-    trusted root signed (``untrusted_key``), its other faults (``expired_key``
-    and ``unsupported_key_record``), a body over its limit, and a field of the
-    app request that the engine refuses, such as a path with ``%2F``
-    (``invalid_configuration``).
+    Each other fault that the engine finds is a :class:`hpke_http.ProtocolError`,
+    such as a body over its limit, or a field of the app request that it refuses,
+    for example a path with ``%2F`` (``invalid_configuration``). A key GET over its
+    time limit raises ``TimeoutError``.
     """
 
     def __init__(

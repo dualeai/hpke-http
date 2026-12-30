@@ -7,12 +7,12 @@ export { PACKAGE_VERSION };
 /** HTTP methods that the protocol supports. */
 export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS";
 
-/** One ordered end-to-end HTTP field. Repeated names remain separate entries. */
+/** One HTTP field. A repeated name gives one entry for each value, in order. */
 export interface Header {
-  /** Lower-case HTTP token name. */
+  /** The name, in lowercase: the engine refuses `Content-Type`. */
   readonly name: string;
 
-  /** Canonical ASCII value without leading or trailing optional whitespace. */
+  /** Only printable ASCII and tabs, with no space or tab at the start or end. */
   readonly value: string;
 }
 
@@ -109,10 +109,8 @@ export interface KeyPair {
 }
 
 /**
- * Each failure code of this package. The README lists them with their meaning.
- *
- * The first group comes from the Rust engine (`rust/hpke-http/src/error.rs`), the second from this package, and the
- * third from the Fetch and WebSocket adapters.
+ * Each failure code of this package. See the
+ * {@link https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes | table of error codes}.
  */
 export type HpkeErrorCode =
   | "invalid_configuration"
@@ -151,9 +149,11 @@ export type HpkeErrorCode =
   | "discovery_expired";
 
 /**
- * Each failure of this package has this class. Use `code` for control flow; the README lists the codes.
+ * An error of this package. Use `code` for control flow: see the
+ * {@link https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes | table of error codes}. A wrong argument
+ * can also throw `TypeError` or `RangeError`, and a time limit gives a `DOMException` named `TimeoutError`.
  *
- * The message contains no plaintext, credential, or parser offset. The message of `native_error` is internal text:
+ * The message contains no clear text and no credential. The message of `native_error` is internal text:
  * do not send it to a peer.
  */
 export class HpkeError extends Error {
@@ -257,7 +257,7 @@ export function requireFacts(): Facts {
   return engineFacts as Facts;
 }
 
-/** Return whether a verified private native module is ready for use. */
+/** Return whether `initialize()` is complete. */
 export function isInitialized(): boolean {
   return nativeModule !== undefined;
 }
@@ -341,9 +341,6 @@ export function generateKeyPair(keyId: number): KeyPair {
  * key file that {@link generateKeyPair} gave for this key. Another ID gives a
  * file for the same key, not a new key.
  *
- * The call needs no root key. It uses no random source, so the same key and
- * ID always give the same text.
- *
  * @param privateKey - PEM text of the server private key file.
  * @param keyId - Public ID of this key, from 0 to 255.
  * @throws {@link HpkeError} with `invalid_configuration` for an invalid file or ID.
@@ -363,7 +360,10 @@ export class ServerKey {
   /** Unix second from which the key is not valid. A pinned key has none. */
   public readonly expiresAt: number | undefined;
 
-  /** Seconds for which a client can use this key, from the `fromRecord` call. A pinned key has none. */
+  /**
+   * The lease in seconds. A client counts it from the `fromRecord` call: for your own GET, count it from before the
+   * GET. A pinned key has none.
+   */
   public readonly useForSeconds: number | undefined;
 
   private constructor(native: Native.ServerKey) {
@@ -418,7 +418,7 @@ export function checkTrustedRoots(trustedRoots: readonly string[]): void {
  * A client for one server key and one PSK. Use it for many requests and sockets.
  *
  * With a key from a record, `protect`, `begin`, and `connect` throw `expired_key`
- * after the use time or from the end date. Then get a new record and make a new client.
+ * after the lease or from the end date. Then get a new record and make a new client.
  */
 export class Client {
   readonly #handle: Handle<Native.Client>;
@@ -509,9 +509,7 @@ export class Client {
   }
 
   /**
-   * Release native credential copies. This method is idempotent.
-   *
-   * It cannot clear arrays that the caller passed to the constructor.
+   * Clear the copy of the PSK that this client holds. It cannot clear your own array. A second call has no effect.
    */
   public close(): void { this.#handle.free(); }
 }
@@ -600,19 +598,23 @@ function responsePart(part: Native.Part): ResponsePart {
   }
 }
 
-/** Reads the reply to one request, from body parts of any size. An error closes it. */
+/**
+ * Reads the reply to one request, from body parts of any size.
+ *
+ * An error closes it: `authentication_failed`, `malformed_envelope`, or `limit_exceeded`.
+ */
 export class ResponseReader {
   readonly #handle: Handle<Native.ResponseReader>;
 
   public constructor(native: Native.ResponseReader) { this.#handle = new Handle(native); }
 
-  /** Give each part that `data` completes. Loop to the end: the loop does the work. */
+  /** Yields each part that `data` completes. Loop to the end: the loop does the work. */
   public feed(data: Uint8Array): Generator<ResponsePart, void, undefined> {
     return feedParts(this.#handle, data, responsePart);
   }
 
   /**
-   * Call at the end of the outer body. Give each last part, then close the reader.
+   * Call this at the end of the outer body. It yields each last part, and then closes the reader.
    *
    * The reply is whole only when the loop ends with no error. Do not call it for a body that a lost connection cut.
    */
@@ -754,7 +756,7 @@ export class Server {
     return this.#handle.call((server) => handle.end((native) => work(server, native, secret, currentUnixSeconds())));
   }
 
-  /** Release the native private-key copies. This method is idempotent and cannot clear key text that the caller holds. */
+  /** Release the private keys that this server holds. It cannot clear your own key text. A second call has no effect. */
   public close(): void { this.#handle.free(); }
 }
 
@@ -809,7 +811,7 @@ export class Authenticated {
   public close(): void { this.#handle.free(); }
 }
 
-/** A request that the replay store accepted. Compare `head.authority` with your policy now. */
+/** A request that the replay store accepted. Compare the authority and the path of `head` with your policy now. */
 export interface Admitted {
   /** Checked head. Its first field is the `date` of the client. */
   readonly head: RequestHead & Required<Pick<RequestHead, "headers">>;
@@ -830,13 +832,13 @@ export class RequestReader {
 
   public constructor(native: Native.RequestReader) { this.#handle = new Handle(native); }
 
-  /** Give the clear bytes in `data`. Loop to the end: the loop does the work. */
+  /** Yields the clear bytes in `data`. Loop to the end: the loop does the work. */
   public feed(data: Uint8Array): Generator<Uint8Array, void, undefined> {
     return feedParts(this.#handle, data, clearBytes);
   }
 
   /**
-   * Call at the end of the outer body. Give the last clear bytes, then close the reader.
+   * Call this at the end of the outer body. It yields the last clear bytes, and then closes the reader.
    *
    * The request is whole only when the loop ends with no error. Only then give it to the app.
    */
@@ -869,7 +871,8 @@ export class ResponseRight {
   /**
    * Protect one whole reply. To refuse a request, give a status and nothing more.
    *
-   * `HEAD` and statuses 204, 205, and 304 have no body. An SSE reply throws `invalid_configuration`; use `begin`.
+   * `HEAD` and statuses 204, 205, and 304 have no body. An SSE reply throws `invalid_configuration`; use `begin`. But
+   * for `HEAD`, use `protect` for each reply, also with `content-type: text/event-stream`.
    */
   public protect(status: number, headers: readonly Header[] = [], body: Uint8Array = EMPTY_BYTES): Uint8Array {
     const [checked, bytes] = [checkStatus(status), bodyBytes(body)];
@@ -902,7 +905,11 @@ export class ResponseWriter {
 
   public constructor(native: Native.ResponseWriter) { this.#handle = new Handle(native); }
 
-  /** Protect one whole event with LF line ends, and with its final blank line. Send the bytes at once. */
+  /**
+   * Protect one whole event with LF line ends, and with its final blank line. Send the bytes at once.
+   *
+   * @throws {@link HpkeError} with `malformed_envelope` for bytes that are not one event, or `limit_exceeded`.
+   */
   public sealEvent(event: Uint8Array): Uint8Array {
     const bytes = bodyBytes(event);
     return this.#handle.step((writer) => writer.seal_event(bytes));
@@ -1054,7 +1061,8 @@ export class AuthenticatedSocket {
 }
 
 /**
- * A socket request that the replay store accepted. Compare `head.authority` with your policy, and ask the app.
+ * A socket request that the replay store accepted. Compare the authority and the path of `head` with your policy,
+ * and ask the app.
  *
  * An answer that is not valid gives an error and keeps the object, so you can send another one.
  */
@@ -1102,7 +1110,8 @@ export class SocketReader {
   public constructor(native: Native.SocketReader) { this.#handle = new Handle(native); }
 
   /**
-   * Read one outer message. `undefined`: a message goes on. Give an empty array for a text message, which is a fault.
+   * Read one outer message. `undefined` means that a message goes on. Each outer message must be binary: if one is
+   * text, give an empty array, and the reader reports the fault.
    *
    * @throws {@link HpkeError} with a `closeCode` for bytes that are not good. Send `writer.end(closeCode)` if you
    * did not end this direction, then close the outer WebSocket with 4400. The reader is closed.

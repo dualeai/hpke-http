@@ -43,11 +43,11 @@ pub fn check_client(psk: &[u8], psk_id: &[u8], limits: Limits) -> Result<(), Err
 impl Client {
     /// Make a client.
     ///
-    /// `psk` has at least 32 secret random bytes: use 48, as the server key has that strength. The
-    /// client clears it from memory when you drop the client. `psk_id` has 1 to 255 bytes, is public,
-    /// and cannot be the PSK.
+    /// `psk` has at least 32 secret random bytes: use 48, the hash size of the suite. The client clears
+    /// it from memory when you drop the client. `psk_id` has 1 to 255 bytes, is public, and cannot be
+    /// the PSK.
     ///
-    /// Each call that starts a request gives [`Error::ExpiredKey`] after the use time or the end date of
+    /// Each call that starts a request gives [`Error::ExpiredKey`] after the lease or the end date of
     /// a key from a key record. Get a new record then.
     ///
     /// # Errors

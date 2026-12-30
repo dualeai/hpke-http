@@ -15,7 +15,7 @@ pub const HARD_MAX_ID_LEN: usize = 255;
 /// Largest value of [`Limits::max_request_bytes`] (4 GiB).
 pub const HARD_MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Per-engine limits. Set values within the hard limits.
+/// Limits of one client or server. Each value has a hard maximum.
 ///
 /// All sizes count bytes. Each value can be zero except `max_request_bytes`,
 /// which must be at least one.

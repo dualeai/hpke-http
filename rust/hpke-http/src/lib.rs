@@ -9,8 +9,7 @@
 //! [server duties](https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties).
 //!
 //! A protected message is Oblivious HTTP (RFC 9458) in the chunked form, with HPKE in PSK mode. The
-//! writer compresses the content with zstd when that makes it shorter, so the encrypted size depends
-//! on the content: see the
+//! writer compresses the content with zstd, so the encrypted size depends on the content: see the
 //! [protection limits](https://github.com/dualeai/hpke-http/blob/main/README.md#protection-limits).
 //! The PSK ID is public, and nothing proves it until [`Server::authenticate`] returns.
 //!
@@ -42,8 +41,9 @@
 //! 1. [`StartReader`] reads the start of the request from body parts of any size.
 //! 2. [`Server::authenticate`] checks it with the PSK that you find with [`RequestStart::psk_id`].
 //! 3. Reserve [`Authenticated::replay_id`] in your replay store, and give the answer to
-//!    [`Authenticated::admit`]. No clear byte leaves the engine before.
-//! 4. Compare [`RequestHead::authority`] with your policy.
+//!    [`Authenticated::admit`]. If the store fails, call [`Authenticated::refuse`] with 503. No clear
+//!    byte leaves the engine before that.
+//! 4. Compare [`RequestHead::authority`] and [`RequestHead::path`] with your policy.
 //! 5. [`RequestReader`] reads the body. Give the request to the app only after its end.
 //! 6. [`ResponseRight`] protects one reply: a whole one, or SSE event by event.
 //!
@@ -56,8 +56,8 @@
 //! # Complete transaction
 //!
 //! This example passes the bytes directly, in place of HTTP bodies. The fixed PSK
-//! and `admit(true)` are example data: use a PSK with at least 32 bytes of
-//! entropy, and the answer of your replay store. After a lost reply, follow the
+//! and `admit(true)` are example data: use a PSK of 48 random bytes, and the
+//! answer of your replay store. After a lost reply, follow the
 //! [retry rules](https://github.com/dualeai/hpke-http/blob/main/README.md#retry-safety).
 //!
 //! ```
@@ -157,13 +157,13 @@
 //! }
 //! ```
 //!
-//! # Socket
+//! # WebSocket
 //!
-//! A socket uses a WebSocket with the subprotocol [`SOCKET_PROTOCOL`]. Each outer message is binary.
-//! [`Client::connect`] gives the first one, and [`Server::authenticate_socket`] checks it. After the
-//! answer, each side has a [`SocketWriter`] and a [`SocketReader`]. The
-//! [protocol specification](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#socket) gives the
-//! timers and the close codes, which are the work of the host:
+//! A **socket** is a protected WebSocket. It runs inside an outer WebSocket with the subprotocol
+//! [`SOCKET_PROTOCOL`], and each outer message is binary. [`Client::connect`] gives the first one, and
+//! [`Server::authenticate_socket`] checks it. After the answer, each side has a [`SocketWriter`] and a
+//! [`SocketReader`]. The timers and the close codes are the work of your code: see the
+//! [protocol specification](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#socket).
 //!
 //! ```
 //! use hpke_http::{

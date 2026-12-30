@@ -14,10 +14,10 @@ from hpke_http.transport import TransportError
 
 @dataclass(frozen=True, slots=True)
 class KeyLease:
-    """One server key. Its signed record sets the lease; a pinned key has no record, so its lease does not end.
+    """One server key and its lease. The key record sets the lease; that of a pinned key does not end.
 
-    The source starts the lease before GET. Call ``valid()`` when you use
-    the key, since the lease can end after this object is returned.
+    The lease starts before the key GET. Call ``valid()`` just before you use the
+    key, because the lease can end at any time.
     """
 
     server_key: ServerKey

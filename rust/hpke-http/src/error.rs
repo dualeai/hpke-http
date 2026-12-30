@@ -4,7 +4,7 @@ use thiserror::Error;
 
 /// Errors returned by the protocol engine.
 ///
-/// Messages contain no credentials, plaintext, ciphertext, or parser offsets.
+/// Messages contain no credentials, clear text, or encrypted bytes.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[non_exhaustive]
 pub enum Error {
@@ -53,7 +53,7 @@ pub enum Error {
     /// No trusted root signed the key record.
     #[error("no trusted root signed this server key")]
     UntrustedKey,
-    /// The end date or the use time of the server key passed.
+    /// The end date or the lease of the server key passed.
     #[error("the server key is expired")]
     ExpiredKey,
     /// The key record has a version or a key type that this implementation does not support.

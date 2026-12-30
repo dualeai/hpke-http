@@ -5,7 +5,7 @@ export * from "./api.js";
 let initialization: Promise<void> | undefined;
 
 /**
- * Load and verify the native add-on of this system exactly once.
+ * Load and check the native add-on of this package.
  *
  * Wait for this promise before you use other functions of this package. It
  * rejects with `HpkeError` (`initialization_failed`) if the add-on does not load or does not

@@ -116,11 +116,11 @@ class EndpointCore(ABC):
             await reply.close()
 
     async def get_key(self) -> KeyLease:
-        """Get a lease and share a needed GET with other callers.
+        """Return the server key with its lease. Callers that need it at the same time share one key GET.
 
-        The lease has ``server_key`` and ``valid()``.
-        Its remaining life can end before the caller starts a POST. A pinned key
-        needs no GET, and its lease does not end. A closed endpoint raises
+        The lease has ``server_key`` and ``valid()``. The lease can end before you
+        start a POST: call ``valid()`` just before. A pinned key needs no GET, and
+        its lease does not end. A closed endpoint raises
         ``StateError``, also in a caller that waits for the GET. A GET that takes
         longer than ``get_timeout_s`` raises ``TimeoutError``.
         """
@@ -147,7 +147,7 @@ class Closable(Protocol):
 
 
 class CheckedReply:
-    """Checked response head plus one context-owned body reader.
+    """A reply of ``stream()``: its checked head, and its body, which you read one time.
 
     ``mode`` is ``"sse"`` or ``"finite"``. The wrong reader or a second reader
     raises ``StateError``.

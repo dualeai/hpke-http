@@ -32,8 +32,8 @@ pub struct Refusal {
     /// The body of an outer reply with status 200 and [`crate::RESPONSE_MEDIA_TYPE`]. `None`: send a plain
     /// reply with `status` and no body.
     ///
-    /// For a socket, this is one message: send it, if there is one, and close the outer socket with
-    /// [`Self::close_code`].
+    /// For a socket, this is one message: send it, if there is one, and close the outer WebSocket
+    /// with [`Self::close_code`].
     pub reply: Option<Vec<u8>>,
 }
 
@@ -244,8 +244,8 @@ impl Server {
         self.keys.first()?.record.as_deref()
     }
 
-    /// Check the start of a request. `psk` is the PSK of [`RequestStart::psk_id`], or `None` if the host
-    /// has no such ID.
+    /// Check the start of a request. `psk` is the PSK of [`RequestStart::psk_id`], or `None` if you
+    /// have no such ID.
     ///
     /// # Errors
     ///
@@ -420,7 +420,8 @@ fn date_refusal(right: ResponseRight, now: u64) -> Refusal {
 pub struct Authenticated<A = Admitted> {
     /// Reserve this ID in the one replay store of all workers, until [`Self::retain_until`].
     pub replay_id: [u8; 32],
-    /// Unix second. Add the largest clock difference between the workers and the store.
+    /// Keep the replay ID until this Unix second, plus the largest clock difference between the workers and
+    /// the store.
     pub retain_until: u64,
     admitted: A,
 }
@@ -433,7 +434,7 @@ impl<A> fmt::Debug for Authenticated<A> {
     }
 }
 
-/// A request that the replay store accepted. Compare the authority with your policy now.
+/// A request that the replay store accepted. Compare the authority and the path with your policy now.
 #[derive(Debug)]
 pub struct Admitted {
     /// The head, with the `date` of the client in front of the fields of the app.
@@ -590,7 +591,7 @@ impl ResponseRight {
     /// # Errors
     ///
     /// Returns [`Error::InvalidConfiguration`] or [`Error::LimitExceeded`] for a reply that is not valid, with
-    /// the right, so that the host can send another one.
+    /// the right, so that you can send another one.
     pub fn protect(
         mut self,
         status: u16,
@@ -602,8 +603,8 @@ impl ResponseRight {
             .map_err(|error| (error, self))
     }
 
-    /// Start an SSE reply: status 200, `content-type: text/event-stream` and no `content-length`. Gives the
-    /// first bytes of the outer body too.
+    /// Start an SSE reply: status 200, `content-type: text/event-stream`, no `content-length`, and a method other
+    /// than HEAD. For HEAD, use [`Self::protect`]. Gives the first bytes of the outer body too.
     ///
     /// # Errors
     ///

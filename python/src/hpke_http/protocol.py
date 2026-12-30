@@ -12,8 +12,10 @@ A server does these steps:
 1. :class:`StartReader` reads the start of the request.
 2. :meth:`Server.authenticate` checks it with the PSK of ``start.psk_id``.
 3. Reserve ``authenticated.replay_id`` in the replay store. Give the answer to
-   :meth:`Authenticated.admit`.
-4. Compare ``admitted.head.authority`` with your policy.
+   :meth:`Authenticated.admit`. If the store fails, call
+   :meth:`Authenticated.refuse` with 503.
+4. Compare ``admitted.head.authority`` and ``admitted.head.path`` with your
+   policy.
 5. ``admitted.reader`` reads the body. Give the request to the app only after
    the loop over ``reader.finish()`` ends.
 6. ``admitted.right`` protects one reply.
@@ -21,12 +23,13 @@ A server does these steps:
 Steps 1 to 3 can raise :class:`RefusalError`. It has what you send to the
 client. To refuse a request in a later step, send ``right.protect(status)``.
 
-A socket uses a WebSocket that you open. :meth:`Client.connect` gives its first
-message, and :meth:`SocketOpening.read` reads the answer. The server uses
+A socket is a protected WebSocket. It runs inside an outer WebSocket that you
+open. :meth:`Client.connect` gives the first message, and
+:meth:`SocketOpening.read` reads the answer. The server uses
 :meth:`RequestStart.from_message`, :meth:`Server.authenticate_socket`, and
 :class:`AdmittedSocket`. Then each side has a :class:`SocketReader` and a
 :class:`SocketWriter`. The timers and the close codes are your work: see
-"Socket" in PROTOCOL.md.
+https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#socket.
 
 Threads can share one ``Client`` or ``Server``. Their ``close()`` stops new
 calls; a call that runs at that time still ends normally. Use each other object
@@ -67,11 +70,10 @@ class Method(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class Header:
-    """One ordered end-to-end HTTP field.
+    """One HTTP field. A repeated name gives one entry for each value, in order.
 
-    ``name`` must be a lower-case HTTP token. ``value`` must be canonical ASCII
-    without leading or trailing optional whitespace. Repeated names remain
-    separate fields and keep their order.
+    ``name`` is in lowercase: the engine refuses ``Content-Type``. ``value`` has only
+    printable ASCII and tabs, with no space or tab at its start or end.
     """
 
     name: str
@@ -116,11 +118,13 @@ class Limits:
     """Limits of one client or server, in bytes. The defaults come from the engine.
 
     ``max_body_len`` is for a finite reply, one SSE event that the server
-    writes, one message that a socket receives, and a request body that the
-    library holds whole: ``Client.protect`` and ``read_to_end``.
-    ``max_target_len`` is for the authority and the path together. A client or
-    a server refuses a value above the hard maximum of the engine: see the
-    limit table in PROTOCOL.md.
+    writes or ``iter_sse()`` gives, one message that a socket receives, and a
+    request body that the library holds whole: ``Client.protect`` and
+    ``read_to_end``. ``max_header_bytes`` and ``max_header_count`` are for all
+    fields of one message. ``max_target_len`` is for the authority and the path
+    together, and ``max_request_bytes`` for the clear body of one request. A
+    client or a server refuses a value above its hard maximum: see
+    https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits.
     """
 
     max_body_len: int = _native.DEFAULT_MAX_BODY_LEN
@@ -146,17 +150,11 @@ class KeyPair:
 
 
 class ProtocolError(Exception):
-    """Stable protocol error with a language-neutral ``code``.
+    """A check of the engine failed, or a value that you gave is not valid. See ``code``.
 
-    Configuration and parsing codes are ``invalid_configuration``,
-    ``limit_exceeded``, ``malformed_envelope``, ``unsupported_suite``, and
-    ``unsupported_method``. Credential and authentication codes are
-    ``unknown_recipient_key``, ``invalid_credential``, and
-    ``authentication_failed``. Replay and time codes are ``replay_rejected``,
-    ``invalid_request_time``, and ``clock_unavailable``. Server key codes
-    are ``untrusted_key``, ``expired_key``, and ``unsupported_key_record``.
-    Platform and local failures are ``entropy_unavailable`` and
-    ``crypto_failure``. :class:`StateError` has ``state_consumed``.
+    ``code`` has the same text in each language, so use it in your program. The table of
+    error codes gives the cause of each one:
+    https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes
     """
 
     def __init__(self, code: str, message: str) -> None:
@@ -203,7 +201,7 @@ class RefusalError(ProtocolError):
     ``code`` is for the log of the server. Do not send it.
 
     On a socket, send ``reply`` as a message, if there is one, and close the
-    outer socket with ``close_code``.
+    outer WebSocket with ``close_code``.
     """
 
     def __init__(self, code: str, message: str, status: int, reply: bytes | None, close_code: int) -> None:
@@ -236,9 +234,6 @@ def public_key_from_private(private_key: str, key_id: int) -> str:
     ID in its public key file or key record. With that ID, the result is the
     public key file that :func:`generate_key_pair` gave for this key. Another
     ID gives a file for the same key, not a new key.
-
-    The call needs no root key. It uses no random source, so the same key and
-    ID always give the same text.
 
     Raises:
         ProtocolError: ``invalid_configuration`` if the text is not one valid
@@ -305,7 +300,11 @@ class ServerKey:
 
     @property
     def use_for_s(self) -> int | None:
-        """Seconds for which a client keeps this key after a key GET, or ``None`` for a pinned key."""
+        """The lease in seconds, or ``None`` for a pinned key.
+
+        A :class:`Client` counts it from the :meth:`from_record` call. For your own
+        GET, count it from before the GET.
+        """
         return self._inner.use_for_s
 
 
@@ -314,7 +313,7 @@ class Client:
 
     ``server_key`` comes from :meth:`ServerKey.from_record` or
     :meth:`ServerKey.pinned`. A key from a record gives ``expired_key`` after
-    its use time or end date. The PSK has at least 32 secret random bytes: use
+    its lease or end date. The PSK has at least 32 secret random bytes: use
     48. Its public ID has 1 to 255 bytes and must not equal it. The client
     copies both; a close cannot clear byte strings that the caller keeps.
 
@@ -352,25 +351,48 @@ class Client:
         return inner
 
     def protect(self, head: RequestHead, body: bytes = b"") -> tuple[bytes, ResponseReader]:
-        """Protect one whole request. Give the outer body and the reader of the reply.
+        """Protect one whole request. Return the outer body and the reader of the reply.
 
         Each call gives other bytes. To send a request again, call this method
         again; do not send the same bytes again.
+
+        Raises:
+            ProtocolError: ``expired_key`` after the lease or the end date of the key,
+                ``invalid_configuration`` for a field that is not valid or a body
+                that does not have the size in ``content-length``, or
+                ``limit_exceeded``.
+            ValueError: If the authority or the path has a character that is not ASCII.
+            StateError: If the client is closed.
         """
         wire, reader = _call(self._open().protect, *_export_head(head), _as_bytes(body))
         return wire, ResponseReader(reader)
 
     def begin(self, head: RequestHead) -> tuple[RequestWriter, ResponseReader, bytes]:
-        """Start an upload in parts. Give the writer, the reader of the reply, and the first bytes to send.
+        """Start an upload in parts. Return the writer, the reader of the reply, and the first bytes to send.
 
         The first bytes hold the whole head, so the server can refuse the
         request before the upload. Read the reply also while you send.
+
+        Raises:
+            ProtocolError: ``expired_key`` after the lease or the end date of the key,
+                ``invalid_configuration`` for a field that is not valid, or
+                ``limit_exceeded``.
+            ValueError: If the authority or the path has a character that is not ASCII.
+            StateError: If the client is closed.
         """
         writer, reader, first = _call(self._open().begin, *_export_head(head))
         return RequestWriter(writer), ResponseReader(reader), first
 
     def connect(self, head: SocketHead) -> tuple[SocketOpening, bytes]:
-        """Start a socket. Return the state that waits for the answer, and the first message to send."""
+        """Start a socket. Return the state that waits for the answer, and the first message to send.
+
+        Raises:
+            ProtocolError: ``expired_key`` after the lease or the end date of the key,
+                ``invalid_configuration`` for a field that is not valid, or
+                ``limit_exceeded``.
+            ValueError: If the authority or the path has a character that is not ASCII.
+            StateError: If the client is closed.
+        """
         opening, first = _call(
             self._open().connect,
             _ascii(head.authority, "authority"),
@@ -381,13 +403,13 @@ class Client:
 
     @property
     def closed(self) -> bool:
-        """Whether the native configuration and its PSK were released."""
+        """Whether this client is closed."""
         return self._inner is None
 
     def close(self) -> None:
-        """Release the native configuration and clear its copy of the PSK.
+        """Close the client and clear its copy of the PSK.
 
-        A call that runs in another thread at that time keeps them until it ends.
+        A call that runs in another thread at that time keeps the copy until it ends.
         """
         self._inner = None
 
@@ -446,11 +468,15 @@ class ResponseReader:
         self._inner = inner
 
     def feed(self, data: bytes) -> Iterator[ResponsePart]:
-        """Give each part that ``data`` completes. Loop to the end: the loop does the work."""
+        """Yield each part that ``data`` completes. Loop to the end: the loop does the work.
+
+        An error closes the reader: ``authentication_failed``, ``malformed_envelope``,
+        or ``limit_exceeded``.
+        """
         return map(_import_part, _feed(self._inner.feed, _as_bytes(data)))
 
     def finish(self) -> Iterator[ResponsePart]:
-        """Call at the end of the outer body. Give each last part.
+        """Call this at the end of the outer body. It yields each last part.
 
         The reply is whole only when the loop ends with no error. Do not call
         it for a body that a lost connection cut.
@@ -532,11 +558,11 @@ class Server:
 
     @property
     def closed(self) -> bool:
-        """Whether the native private keys were released."""
+        """Whether this server is closed."""
         return self._inner is None
 
     def close(self) -> None:
-        """Release the native private keys.
+        """Close the server and release its private keys.
 
         A call that runs in another thread at that time keeps them until it ends.
         """
@@ -657,7 +683,7 @@ class RequestReader:
         self._inner = inner
 
     def feed(self, data: bytes) -> Iterator[bytes]:
-        """Give the clear bytes in ``data``. Loop to the end: the loop does the work.
+        """Yield the clear bytes in ``data``. Loop to the end: the loop does the work.
 
         The error codes are ``authentication_failed``, ``malformed_envelope``,
         and ``limit_exceeded``. Then send ``right.protect(400)``.
@@ -665,7 +691,7 @@ class RequestReader:
         return _feed(self._inner.feed, _as_bytes(data))
 
     def finish(self) -> Iterator[bytes]:
-        """Call at the end of the outer body. Give the last clear bytes.
+        """Call this at the end of the outer body. It yields the last clear bytes.
 
         The request is whole only when the loop ends with no error. Only then
         give it to the app.
@@ -701,7 +727,8 @@ class ResponseRight:
         """Protect one whole reply. To refuse a request, give a status and nothing more.
 
         ``HEAD`` and statuses 204, 205, and 304 have no body. An SSE reply gives
-        ``invalid_configuration``; use :meth:`begin`.
+        ``invalid_configuration``; use :meth:`begin`. But for ``HEAD``, use this
+        method for each reply, also with ``content-type: text/event-stream``.
         """
         return _call(self._inner.protect, _whole(status, "status", 16), _export_headers(headers), _as_bytes(body))
 
@@ -720,7 +747,7 @@ class ResponseRight:
 
 
 class Admitted(NamedTuple):
-    """A request that the replay store accepted. Compare ``head.authority`` with your policy now."""
+    """A request that the replay store accepted. Compare the authority and the path of ``head`` with your policy now."""
 
     head: RequestHead
     reader: RequestReader
@@ -736,7 +763,11 @@ class ResponseWriter:
         self._inner = inner
 
     def seal_event(self, event: bytes) -> bytes:
-        """Protect one event of :class:`SseSplitter`. Send the bytes at once."""
+        """Protect one event of :class:`SseSplitter`. Send the bytes at once.
+
+        An error closes the writer: ``malformed_envelope`` for bytes that are not
+        one event, or ``limit_exceeded``.
+        """
         return _call(self._inner.seal_event, _as_bytes(event))
 
     def finish(self) -> bytes:
@@ -789,7 +820,7 @@ class SocketHead:
 
 @dataclass(frozen=True, slots=True)
 class SocketPing:
-    """Reply with :meth:`SocketWriter.pong` and the same data."""
+    """A ping of the peer. Reply with :meth:`SocketWriter.pong` and the same data."""
 
     data: bytes
 
@@ -826,7 +857,7 @@ class SocketFaultError(ProtocolError):
     """The peer sent a bad message on a socket, and the reader reads no more.
 
     Send ``close_code`` in a Close, if you did not send one. Then close the
-    outer socket with 4400.
+    outer WebSocket with 4400.
     """
 
     def __init__(self, code: str, message: str, close_code: int) -> None:
@@ -845,7 +876,7 @@ class SocketOpening:
     def read(self, message: bytes) -> OpenSocket | Response:
         """Read the first message of the server. A :class:`Response` refuses the socket.
 
-        After an error, send nothing, and close the outer socket with 4400.
+        After an error, send nothing, and close the outer WebSocket with 4400.
         """
         status, headers, body, both = _call(self._inner.read, _as_bytes(message))
         fields = _import_headers(headers)
@@ -902,9 +933,9 @@ class AuthenticatedSocket:
 class AdmittedSocket:
     """A socket request that the replay store accepted.
 
-    Compare ``head.authority`` with your policy, and ask the app. An answer that
-    is not valid gives an error and keeps the object, so you can give another
-    one.
+    Compare the authority and the path of ``head`` with your policy, and ask the
+    app. An answer that is not valid gives an error and keeps the object, so you
+    can give another one.
     """
 
     __slots__ = ("_inner", "head")
@@ -925,7 +956,7 @@ class AdmittedSocket:
     def refuse(self, status: int, headers: Sequence[Header] = (), body: bytes = b"") -> bytes:
         """Return a reply that refuses the socket. ``status`` is from 300 to 599.
 
-        Send it in one message, and close the outer socket with 1000.
+        Send it in one message, and close the outer WebSocket with 1000.
         """
         return _call(self._inner.refuse, _whole(status, "status", 16), _export_headers(headers), _as_bytes(body))
 

@@ -152,7 +152,7 @@ export class HpkeEndpoint {
   public get endpoint(): URL { return new URL(this.endpointUrl.href); }
 
   /**
-   * Get a lease and share a needed GET with other callers.
+   * Return the server key with its lease. Callers that need it at the same time share one key GET.
    *
    * Aborting `signal` stops this caller's wait. Other callers can still use
    * the GET. The lease can end before this caller starts a POST.
@@ -194,8 +194,8 @@ export class HpkeEndpoint {
   /**
    * Stop new key lookups, clear the stored key, and abort a pending GET.
    *
-   * New calls and sockets of its clients then fail with `state_consumed`, for a
-   * pinned key too. Calls and sockets that started go on. A second call has no
+   * Calls and sockets of its clients that still need the key then fail with
+   * `state_consumed`, for a pinned key too. The others go on. A second call has no
    * effect. Close the clients of this endpoint too.
    */
   public close(): void {
@@ -228,8 +228,8 @@ export interface HpkeClientConfiguration {
   readonly targetOrigin?: string;
 
   /**
-   * PSK of at least 32 bytes with at least 32 bytes of entropy.
-   * The adapter copies but cannot clear this array.
+   * Secret with at least 32 random bytes. Use 48.
+   * The client copies this array. It cannot clear yours.
    */
   readonly psk: Uint8Array;
 
@@ -316,10 +316,10 @@ export class ClientCore {
   }
 }
 
-/** A Fetch-shaped client with checked live SSE and finite replies. */
+/** The function that `createHpkeFetch` makes. Call it as you call `fetch`. */
 export interface HpkeFetch {
   /**
-   * Protect one logical request. A finite reply is whole and checked before
+   * Protect one app request. A finite reply is whole and checked before
    * return. An SSE reply returns after its checked head. Each part of its body is
    * checked before delivery, and an event can come in many parts. A changed part,
    * a transport failure, or a cut body makes a later body read fail. The body ends
@@ -327,10 +327,12 @@ export interface HpkeFetch {
    *
    * The server can reply before the end of an upload, for example to refuse the request. The upload then stops.
    *
-   * `HpkeError` reports each failure: a wrong target, a failed key GET or
-   * exchange, a body above a limit, a protocol failure, and, with
-   * `state_consumed`, a closed function or endpoint. Before return it rejects
-   * the call; after return it fails a body read.
+   * A failed call rejects with an `HpkeError`, except in these cases:
+   *
+   * - A call that `fetch` would refuse too, such as a GET with a body: a `TypeError`.
+   * - A key GET over its time limit: a `DOMException` named `TimeoutError`.
+   * - An abort: the reason of your `signal`.
+   * - A body stream that fails: its own error.
    */
   // TODO: A project without the DOM lib gets a type error from RequestInfo in fetch.d.ts. Only the DOM and
   // WebWorker libs declare RequestInfo, and tsconfig.json adds DOM, so the build shows no error. Write
@@ -339,9 +341,9 @@ export interface HpkeFetch {
   (input: RequestInfo | URL, init?: RequestInit): Promise<globalThis.Response>;
 
   /**
-   * Stop new calls and release native credential copies. Each call that waits for
+   * Stop new calls and clear the copy of the PSK. Each call that waits for
    * its key, its body bytes, or the server, and each live reply, ends with `HpkeError`
-   * (`state_consumed`). This does not close a shared `HpkeEndpoint`. This operation is idempotent.
+   * (`state_consumed`). This does not close a shared `HpkeEndpoint`. A second call has no effect.
    */
   close(): void;
 }
@@ -359,8 +361,8 @@ export interface HpkeFetch {
  * `Client`.
  *
  * The function sets the credentials, redirect, cache, referrer, and method of the
- * outer request itself. It never sends a call again. To try again, call it again:
- * the engine then makes a new message.
+ * outer request itself. It never sends a call again. The app may have run the
+ * request even if the call fails.
  *
  * @throws `HpkeError` with `invalid_target`, or with `invalid_configuration` for
  * an invalid PSK, ID, or limit, or `TypeError` if `endpoint` is not an

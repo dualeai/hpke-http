@@ -163,7 +163,7 @@ pub enum SocketAnswer {
         /// Writes the later messages of the client.
         writer: SocketWriter,
     },
-    /// The app or the server refused the socket. The server closes the outer socket.
+    /// The app or the server refused the socket. The server closes the outer WebSocket.
     Refused(Response),
 }
 
@@ -173,7 +173,7 @@ impl SocketOpening {
     /// # Errors
     ///
     /// Returns [`Error::AuthenticationFailed`], [`Error::MalformedEnvelope`] or [`Error::LimitExceeded`] for
-    /// an answer that is not good. Then send nothing, and close the outer socket with 4400.
+    /// an answer that is not good. Then send nothing, and close the outer WebSocket with 4400.
     pub fn read(self, message: &[u8]) -> Result<SocketAnswer, Error> {
         let (nonce, chunk) = message
             .split_first_chunk::<RESPONSE_NONCE_LEN>()
@@ -230,8 +230,8 @@ impl RequestStart {
 }
 
 impl Refusal {
-    /// The code with which a server closes the outer socket after this refusal of a socket. It sends
-    /// [`Self::reply`] first, if there is one.
+    /// The code with which a server closes the outer WebSocket after this refusal of a socket. It
+    /// sends [`Self::reply`] first, if there is one.
     #[must_use]
     pub const fn close_code(&self) -> u16 {
         match (&self.reply, self.status) {
@@ -249,7 +249,8 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// The errors of [`Self::authenticate`]. Close the outer socket with [`Refusal::close_code`].
+    /// The errors of [`Self::authenticate`]. Close the outer WebSocket with
+    /// [`Refusal::close_code`].
     pub fn authenticate_socket(
         &self,
         start: RequestStart,
@@ -332,7 +333,8 @@ fn read_socket_head(chunk0: &[u8], limits: Limits) -> Result<(SocketHead, Option
     Ok((head, issued))
 }
 
-/// A socket request that the replay store accepted. Compare the authority with your policy, and ask the app.
+/// A socket request that the replay store accepted. Compare the authority and the path with your policy, and
+/// ask the app.
 pub struct AdmittedSocket {
     /// The head, with the `date` and the version in front of the fields of the app.
     pub head: SocketHead,
@@ -360,7 +362,7 @@ impl AdmittedSocket {
     /// # Errors
     ///
     /// Returns [`Error::InvalidConfiguration`] or [`Error::LimitExceeded`] for bad fields, with the socket, so
-    /// that the host can send another answer.
+    /// that you can send another answer.
     pub fn accept(
         mut self,
         headers: &[HeaderField],
@@ -380,7 +382,7 @@ impl AdmittedSocket {
     }
 
     /// Refuse the socket with a status from 300 to 599. Send the bytes in one message, and close the outer
-    /// socket with 1000.
+    /// WebSocket with 1000.
     ///
     /// # Errors
     ///
@@ -499,7 +501,7 @@ impl SocketWriter {
         self.control(Opcode::Close, &data)
     }
 
-    /// Check the arguments of [`Self::close`], for a host that sends other messages before the Close.
+    /// Check the arguments of [`Self::close`], if other messages must go out before the Close.
     ///
     /// # Errors
     ///
@@ -552,7 +554,7 @@ pub enum SocketEvent {
     Text(String),
     /// A whole binary message.
     Binary(Vec<u8>),
-    /// Reply with a pong that has the same data.
+    /// A ping of the peer. Reply with a pong that has the same data.
     Ping(Vec<u8>),
     /// The answer to a ping.
     Pong(Vec<u8>),
@@ -563,7 +565,7 @@ pub enum SocketEvent {
     Close {
         /// `None`: the Close frame has no code.
         code: Option<u16>,
-        /// For the log.
+        /// The reason that the peer gave. For the log.
         reason: String,
     },
 }
@@ -571,9 +573,10 @@ pub enum SocketEvent {
 /// Why a reader reads no more.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SocketFault {
-    /// Send this code in a Close frame, if you did not send one. Then close the outer socket with 4400.
+    /// Send this code in a Close frame, if you did not send one. Then close the outer WebSocket with
+    /// 4400.
     pub close_code: u16,
-    /// For the log.
+    /// What was wrong. For the log.
     pub error: Error,
 }
 
@@ -630,7 +633,7 @@ impl SocketReader {
         }
     }
 
-    /// Read one outer message, which must be binary. `None`: a message goes on.
+    /// Read one outer message, which must be binary. `None` means that a message goes on.
     ///
     /// # Errors
     ///

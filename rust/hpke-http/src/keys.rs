@@ -100,9 +100,6 @@ pub fn generate_key_pair(key_id: u8) -> Result<KeyPair, Error> {
 /// public key file that [`generate_key_pair`] gave for this key. Another ID
 /// gives a file for the same key, not a new key.
 ///
-/// The call needs no root key. It uses no random source, so the same key and
-/// ID always give the same text.
-///
 /// ```
 /// let (private_key, public_key) = hpke_http::generate_key_pair(26)?.into_parts();
 /// assert_eq!(hpke_http::public_key_from_private(&private_key, 26)?, public_key);
@@ -299,7 +296,8 @@ impl fmt::Debug for ServerKey {
 impl ServerKey {
     /// Check a key record, which is the raw body of a key GET.
     ///
-    /// The use time of the key starts at this call.
+    /// The lease of the key starts at this call. To count it from before the key GET, as the protocol
+    /// specification asks, use [`ServerKey::from_record_at`].
     ///
     /// # Errors
     ///
@@ -312,10 +310,10 @@ impl ServerKey {
         Self::from_record_at(record, roots, unix_time_seconds()?)
     }
 
-    /// Check a key record at a Unix time that the host supplies.
+    /// Check a key record at a Unix time that you give.
     ///
-    /// The use time of the key starts at `now_unix_s`. Take this time before the key
-    /// GET, so that a slow reply does not make the use time longer.
+    /// The lease of the key starts at `now_unix_s`. Take this time before the key GET,
+    /// so that a slow reply does not make the lease longer.
     ///
     /// # Errors
     ///
@@ -374,8 +372,8 @@ impl ServerKey {
         self.key_id
     }
 
-    /// Seconds for which a client keeps this key before the next key GET.
-    /// `None` for a pinned key.
+    /// The lease in seconds: how long a client keeps this key before the next key GET. `None` for a
+    /// pinned key.
     #[must_use]
     pub fn use_for_s(&self) -> Option<u32> {
         self.life.map(|life| life.use_for_s)
@@ -387,9 +385,9 @@ impl ServerKey {
         self.life.map(|life| life.expires_at)
     }
 
-    /// Refuse the key after its use time or its end date, whichever comes first.
+    /// Refuse the key after its lease or its end date, whichever comes first.
     ///
-    /// The clock counts whole seconds. So the use time can be up to one second longer, but never
+    /// The clock counts whole seconds. So the lease can be up to one second longer, but never
     /// shorter. A host with a finer clock ends the key itself.
     pub(crate) fn check_time(&self, now_unix_s: u64) -> Result<(), Error> {
         if self

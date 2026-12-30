@@ -18,7 +18,7 @@ impl SseSplitter {
     ///
     /// # Errors
     /// Returns [`Error::InvalidConfiguration`] if `max_block_len` is above [`crate::HARD_MAX_BODY_LEN`]. The splitter
-    /// holds a block until its blank line, so a larger limit would let one block fill memory.
+    /// holds an event until its blank line, so a larger limit would let one event fill memory.
     pub fn new(max_block_len: usize) -> Result<Self, Error> {
         if max_block_len > crate::HARD_MAX_BODY_LEN {
             return Err(Error::InvalidConfiguration);
@@ -32,11 +32,11 @@ impl SseSplitter {
         })
     }
 
-    /// Read at most one complete block and report the number of input bytes used.
-    /// Pass the unread suffix to the next call.
+    /// Read at most one whole event. Gives the number of input bytes used too.
+    /// Pass the bytes that are left to the next call.
     ///
     /// # Errors
-    /// Returns [`Error::LimitExceeded`] if one block is too large, which closes the splitter, or
+    /// Returns [`Error::LimitExceeded`] if one event is too large, which closes the splitter, or
     /// [`Error::InvalidConfiguration`] if the splitter is closed.
     pub fn feed(&mut self, input: &[u8]) -> Result<(usize, Option<Vec<u8>>), Error> {
         if self.closed {
@@ -70,7 +70,7 @@ impl SseSplitter {
         Ok((input.len(), None))
     }
 
-    /// Discard an incomplete final block and close the splitter.
+    /// Drop an event that is not complete, and close the splitter.
     pub fn finish(&mut self) {
         self.pending.clear();
         self.closed = true;

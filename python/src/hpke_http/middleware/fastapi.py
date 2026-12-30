@@ -51,7 +51,8 @@ from hpke_http.transport import (
 
 # Return the PSK of a public ID. No check proved the ID yet.
 PSKResolver = Callable[[bytes, Scope], bytes | Awaitable[bytes]]
-# Reserve a replay ID until a Unix second, in one atomic step. Return True only if the store had no entry for it.
+# Reserve a replay ID in one atomic step, until a Unix second plus the largest clock difference between the workers and
+# the store. Return True only if the store had no entry for it.
 ReplayAdmitter = Callable[[bytes, int, Scope], bool | Awaitable[bool]]
 
 _AdmittedT_co = TypeVar("_AdmittedT_co", covariant=True)
@@ -113,20 +114,6 @@ def _store_some(parts: Iterator[bytes], spool: tempfile.SpooledTemporaryFile[byt
 class HPKEMiddleware:
     """Check protected requests and sockets before the ASGI app gets them.
 
-    ``replay_admitter`` must reserve a replay ID in one atomic step if the store
-    has no entry for it, and keep it until the given Unix second. It returns
-    ``True`` only for this first reservation. An error gives 503, and each other
-    result gives 409. The app gets nothing of a request before this callback
-    accepts it.
-
-    ``psk_resolver`` receives a public ID that no check proved yet. It raises
-    ``LookupError`` for an unknown ID. Another exception says that the source
-    of the PSKs is not available, and gives 503.
-
-    ``transport_path`` must match the full ASGI ``scope["path"]``, including any
-    mount prefix. It serves the signed key record through GET and accepts a
-    protected request through POST. Other paths go to the host application.
-
     ``private_key`` and ``key_record`` are PEM text. The operator signs the
     record with ``python -m hpke_http.keys sign``; it holds the key ID, the
     lease, and the end date. Two files that do not belong together raise
@@ -134,20 +121,31 @@ class HPKEMiddleware:
     ``ValueError``. An expired or badly signed record raises nothing: check the
     live record with ``python -m hpke_http.keys show``.
 
+    ``psk_resolver`` receives a public ID that no check proved yet. It raises
+    ``LookupError`` for an unknown ID. Another exception says that the source
+    of the PSKs is not available, and gives 503.
+
+    ``replay_admitter`` must reserve a replay ID in one atomic step if the store
+    has no entry for it, and keep it until the given Unix second plus the largest
+    clock difference between the workers and the store. It returns ``True`` only
+    for this first reservation. An error gives 503, and each other result gives
+    409. The app gets nothing of a request before this callback accepts it.
+
+    ``transport_path`` must match the full ASGI ``scope["path"]``, including any
+    mount prefix. It serves the signed key record through GET and accepts a
+    protected request through POST. Other paths go to the app.
+
     ``accepted_keys`` holds other pairs of a private key and its key record or
-    public key. For a key switch, first make all workers advertise A and accept
-    B, then advertise B and accept A. Keep A accepted for its last lease, the
-    delivery time of a POST, and the clock margin before making all workers
-    advertise B alone.
+    public key. To change the key, follow the steps in
+    https://github.com/dualeai/hpke-http/blob/main/README.md#new-server-key.
 
-    ``expected_authority`` is the one authority that a protected request can
-    name. Without it, the middleware compares the authority inside with the
-    outer ``Host`` field.
+    ``expected_authority`` is the host and port that the app URLs of your clients
+    must have, with no scheme or path, such as ``api.example.test:8443``. Without
+    it, they must have those of the outer ``Host`` field.
 
-    The middleware closes its native server after the application handled the ASGI
-    ``lifespan.shutdown`` event. With a host or an application that has no
-    lifespan support, construct this wrapper directly so the application can
-    retain it and call :meth:`close` during host shutdown.
+    The middleware closes itself after the app handled the ``lifespan.shutdown``
+    event. If your ASGI server or your app does not use lifespan events, keep this
+    object and call :meth:`close` at the shutdown.
 
     A protected request is checked to its last chunk and the end of the outer body
     before the app starts. A body above 256 KiB moves to a temporary file, which
@@ -161,15 +159,14 @@ class HPKEMiddleware:
     app ends, the socket ends with code 1000, or with 1011 after an error. The
     resolver and the admitter get the WebSocket scope.
 
-    A refusal before the start of a request opens is a plain status with no body:
-    400, 405, 415, 422 or 503. Each later refusal is a protected reply, so the
-    client gets it as a reply of the app: 400, 409, 421, 500 or 503.
+    Each status of a refusal, with its cause, is in
+    https://github.com/dualeai/hpke-http/blob/main/README.md#refusals-of-the-server.
 
-    A cancel of the call cancels the application task and waits until it ends. A
-    task that the application starts must not use ``send`` or ``receive`` after
-    the call. A ``send`` that starts after the call raises ``OSError``, and a
-    ``receive`` gives ``http.disconnect``. A call that runs when the call ends can
-    fail with another error.
+    If the ASGI server cancels the outer request, the middleware cancels the task
+    of the app and waits until it ends. A task that the app starts must not use
+    ``send`` or ``receive`` after the outer request ends. A ``send`` that starts
+    later raises ``OSError``, and a ``receive`` gives ``http.disconnect``. One that
+    runs at the end can fail with another error.
     """
 
     def __init__(
@@ -202,7 +199,7 @@ class HPKEMiddleware:
         self._max_response_body_len = limits.max_body_len
 
     def close(self) -> None:
-        """Release the server private keys.
+        """Close the middleware and release its private keys.
 
         Each later key GET and protected request gets status 503, and the middleware
         refuses each later socket.
@@ -211,7 +208,7 @@ class HPKEMiddleware:
 
     @property
     def closed(self) -> bool:
-        """Return whether the server private keys were released."""
+        """Whether this middleware is closed."""
         return self._server.closed
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -351,7 +348,7 @@ class HPKEMiddleware:
             found = self._psk_resolver(start.psk_id, scope)
             psk = await found if inspect.isawaitable(found) else found
         except LookupError:
-            # The engine refuses it as a start that does not open, so the client cannot see which check failed.
+            # The engine refuses it as a start that does not open: the reply does not say which check failed.
             psk = None
         except Exception as error:
             raise _RefusedError(503) from error

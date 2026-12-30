@@ -97,12 +97,10 @@ async def _refuse_redirect(
 
 
 class HPKEResponse:
-    """A complete authenticated response with a small aiohttp-like surface.
+    """A whole checked reply, with a part of the API of ``aiohttp.ClientResponse``.
 
-    This class is not ``aiohttp.ClientResponse``. It exposes only ``status``,
-    ``headers``, ``url``, ``method``, ``reason``, the properties and buffered
-    readers below, status checking, and no-op release/close methods. There is no
-    live socket, streaming body, redirect history, or cookie-jar side effect.
+    The body is in memory. So there is no ``content`` stream, and ``release()`` and
+    ``close()`` do nothing. There is also no redirect history and no cookie.
     """
 
     def __init__(
@@ -123,25 +121,25 @@ class HPKEResponse:
 
     @property
     def ok(self) -> bool:
-        """Return whether the authenticated status is below 400."""
+        """Return whether the status is below 400."""
         return self.status < _CLIENT_ERROR_STATUS
 
     @property
     def closed(self) -> bool:
-        """Return ``True`` because the outer response is already consumed."""
+        """Always ``True``: the whole reply is here already."""
         return True
 
     @property
     def content_type(self) -> str:
-        """Return the normalized authenticated media type without parameters."""
+        """The media type in lowercase, with no parameters."""
         return media_type(self.headers.get("content-type"))
 
     async def read(self) -> bytes:
-        """Return the complete authenticated body."""
+        """Return the whole checked body."""
         return self._body
 
     async def text(self, encoding: str | None = None, errors: str = "strict") -> str:
-        """Decode the buffered body with an explicit or declared character set."""
+        """Return the body as text. The default ``encoding`` is the charset of the reply, or else UTF-8."""
         selected = encoding or _charset(self.headers.get("content-type", "")) or "utf-8"
         return self._body.decode(selected, errors)
 
@@ -152,7 +150,11 @@ class HPKEResponse:
         loads: Any = json_module.loads,
         content_type: str | None = "application/json",
     ) -> Any:
-        """Decode JSON after optional exact or structured-suffix media-type validation."""
+        """Return the body as JSON.
+
+        Another media type than ``content_type`` raises ``aiohttp.ContentTypeError``. The
+        default also takes ``application/*+json``. With ``None`` there is no check.
+        """
         if content_type is not None and not _json_content_type_matches(self.content_type, content_type):
             raise aiohttp.ContentTypeError(
                 self.request_info,
@@ -165,7 +167,7 @@ class HPKEResponse:
 
     @property
     def request_info(self) -> aiohttp.RequestInfo:
-        """Return synthetic request metadata for aiohttp-compatible errors."""
+        """The URL and the method of the app request, for the errors of aiohttp. It has no headers."""
         return aiohttp.RequestInfo(self.url, self.method, CIMultiDictProxy(CIMultiDict[str]()), self.url)
 
     def raise_for_status(self) -> None:
@@ -180,10 +182,10 @@ class HPKEResponse:
             )
 
     def release(self) -> None:
-        """Do nothing; the finite outer response is already released."""
+        """Do nothing: the outer reply is already released."""
 
     def close(self) -> None:
-        """Do nothing; the finite outer response is already closed."""
+        """Do nothing: the outer reply is already closed."""
 
     async def __aenter__(self) -> Self:
         return self
@@ -296,12 +298,13 @@ class HPKEEndpoint(EndpointCore):
 
 
 class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPKEResponse]]):
-    """Protect aiohttp requests and WebSockets with one PSK through one endpoint.
+    """Send protected aiohttp requests and WebSockets with one PSK through one endpoint.
 
-    The ``HPKEEndpoint`` gives the server key and owns the outer session: set
-    its connector and session options on it. Request URLs must have the origin
-    of the endpoint, or ``target_origin`` if you set it. This is a supported
-    subset, not a drop-in ``ClientSession``. Every body is protected.
+    Set the connector and session options on the ``HPKEEndpoint``. The URL of a
+    request must have the origin of the endpoint, or ``target_origin`` if you set it.
+    The client removes transport fields, such as ``Connection`` and ``Host``, and
+    encrypts the other fields and each body. It does not follow redirects. It has only
+    a part of the API of ``aiohttp.ClientSession``.
 
     Raises:
         TypeError: If ``endpoint`` is not an ``HPKEEndpoint`` of this module, or
@@ -355,10 +358,11 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
         json: object = None,
         timeout: aiohttp.ClientTimeout | None = None,  # noqa: ASYNC109
     ) -> AsyncGenerator[HPKEStreamResponse, None]:
-        """Open a reply with ``async with`` after its head passes, or the whole of a finite reply.
+        """Open a reply with ``async with``.
 
-        Without ``timeout=`` there is no total or read timeout. Read the body
-        once: use ``iter_sse()`` if ``mode`` is ``"sse"``, or ``read()`` if it
+        An SSE reply opens after the checks of its head, and a finite reply after all
+        its checks. Without ``timeout=`` there is no total or read timeout. Read
+        the body once: use ``iter_sse()`` if ``mode`` is ``"sse"``, or ``read()`` if it
         is ``"finite"``.
         """
         opening = self._open_stream(
@@ -469,21 +473,20 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
         json: object = None,
         timeout: aiohttp.ClientTimeout | None = None,
     ) -> AwaitableContext[HPKEResponse]:
-        """Create an awaitable context manager for one protected request.
+        """Send one protected request. Use it with ``await`` or ``async with``.
 
-        The target must resolve to absolute HTTPS without embedded credentials.
-        Bodies can be bytes, text, form mappings, ``aiohttp.FormData``, or async
-        byte iterables. Use ``json`` for JSON-compatible data. The complete
-        response authenticates before the context manager yields
-        :class:`HPKEResponse`. The app may have run the request even if this
+        The URL must be absolute HTTPS, with no credentials in it. ``data`` is bytes,
+        text, a form mapping, ``aiohttp.FormData``, or an async iterable of bytes.
+        ``json`` is a value to send as JSON. You get an :class:`HPKEResponse` after the
+        whole reply passes its checks. The app may have run the request even if this
         call fails.
 
         Raises:
-            TransportError: For target, key GET, network, outer-response, and
-                content-coding errors.
+            TransportError: For a wrong URL, and for a fault of the key GET, the POST,
+                or the outer reply. See its ``code``.
             TimeoutError: If the key GET takes longer than ``get_timeout_s``.
-            ProtocolError: For protected-message failures. A request body or a
-                response over its limit gives ``limit_exceeded``.
+            ProtocolError: If a check of the engine fails. A request body or a reply
+                over its limit gives ``limit_exceeded``.
             StateError: If the client or the endpoint is closed, or the reply is SSE.
         """
         opening = self._open_stream(
@@ -564,7 +567,7 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
 
 
 class HPKEStreamResponse(CheckedReply):
-    """Checked head and one context-owned aiohttp body reader.
+    """A reply of ``stream()``: its checked head, and its body, which you read one time.
 
     ``mode`` is ``"sse"`` or ``"finite"``. The wrong reader or a second reader
     raises ``StateError``.

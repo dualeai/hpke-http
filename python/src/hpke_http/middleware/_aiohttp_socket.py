@@ -129,7 +129,7 @@ class HPKEWebSocket:
     sends pings itself. One task can receive while others send.
 
     A lost socket has the ``close_code`` 1006, and ``async for`` ends for it as
-    for a normal close. So compare ``close_code`` if a cut matters. A server ends
+    for a normal close. So compare ``close_code`` if this matters. A server ends
     a socket with code 1001 before it is one hour old: then open a new one.
     """
 

@@ -60,8 +60,8 @@ export interface HpkeWebSocketConstructor {
   readonly CLOSED: 3;
 
   /**
-   * Stop new sockets, release native credential copies, and cut each socket of this class: it gets an `error` event
-   * with `state_consumed`, and its app at the server gets the code 1006. This operation is idempotent.
+   * Stop new sockets, clear the copy of the PSK, and cut each socket of this class: it gets an `error` event
+   * with `state_consumed`, and its app at the server gets the code 1006. A second call has no effect.
    */
   close(): void;
 }
@@ -97,6 +97,8 @@ export class HpkeErrorEvent extends Event {
  * - `send` takes text, `ArrayBuffer`, and views, but no `Blob`.
  * - `bufferedAmount` counts the encrypted bytes.
  * - The constructor and `close` throw an `HpkeError` for a wrong URL, subprotocol, code, or reason.
+ * - The class adds no `Origin` and no cookies to the request that the app gets: give an `origin` in `headers`.
+ * - If the app chooses none of the subprotocols, the socket still opens, with an empty `protocol`.
  *
  * The class answers and sends pings itself. It does not connect again. A server ends a socket with the code 1001
  * before it is one hour old.
@@ -166,7 +168,7 @@ class ProtectedWebSocket extends EventTarget implements Omit<WebSocket, "addEven
   ) {
     super();
     if (core.stop.signal.aborted) { throw stateError(); }
-    // The logical URL of a socket has the scheme https (RFC 8441, section 5).
+    // The app URL of a socket has the scheme https inside (RFC 8441, section 5).
     const target = core.target(String(url).replace(/^wss:/i, "https:"));
     this.url = target.href.replace(/^https:/, "wss:");
     this.#origin = target.origin.replace(/^https:/, "wss:");

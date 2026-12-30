@@ -21,15 +21,15 @@ pub const CONNECTION_FIELDS: [&str; 12] = [
     "upgrade",
 ];
 
-/// One canonical end-to-end HTTP field in an ordered field section.
+/// One HTTP field. A repeated name gives one entry for each value, in order.
 ///
 /// Fields for one connection, such as `host`, `connection`, `te`, and
 /// `transfer-encoding`, are not permitted. A value holds only tab and 0x20 to 0x7e.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HeaderField {
-    /// Lower-case HTTP field name. Repeated names preserve their original order.
+    /// The name, in lowercase: the engine refuses `Content-Type`.
     pub name: Vec<u8>,
-    /// Canonical ASCII field value without outer optional whitespace.
+    /// Only printable ASCII and tabs, with no space or tab at the start or end.
     pub value: Vec<u8>,
 }
 

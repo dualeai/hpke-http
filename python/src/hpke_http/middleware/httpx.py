@@ -115,17 +115,13 @@ class HPKEEndpoint(EndpointCore):
 
 
 class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, Any, httpx.Response]]):
-    """Protect HTTPX requests with one PSK through one endpoint.
+    """Send protected HTTPX requests with one PSK through one endpoint.
 
-    Requests are bounded. Live SSE replies yield one checked event at a time.
-    Redirects are never followed for the outer exchange.
-
-    The ``HPKEEndpoint`` gives the server key and owns the outer connection: set
-    TLS, pool, and timeout options on it. ``headers`` and ``params`` are defaults
-    of the logical requests: they become logical request fields and target bytes.
-    Request URLs must have the origin of the endpoint, or ``target_origin`` if you
-    set it. Logical headers are authenticated after transport fields are removed.
-    Every body is protected.
+    Set the TLS, pool, and timeout options on the ``HPKEEndpoint``. ``headers`` and
+    ``params`` are defaults of each app request. The URL of a request must have the
+    origin of the endpoint, or ``target_origin`` if you set it. The client removes
+    transport fields, such as ``Connection`` and ``Host``, and encrypts the other
+    fields and each body. It does not follow redirects.
 
     Raises:
         TypeError: If ``endpoint`` is not an ``HPKEEndpoint`` of this module, or
@@ -177,9 +173,10 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
     async def stream(
         self, method: str, url: str | httpx.URL, **request_options: Any
     ) -> AsyncGenerator[HPKEStreamResponse, None]:
-        """Open a reply with ``async with`` after its head passes, or the whole of a finite reply.
+        """Open a reply with ``async with``.
 
-        Without ``timeout=`` there is no read timeout. Read the body
+        An SSE reply opens after the checks of its head, and a finite reply after all
+        its checks. Without ``timeout=`` there is no read timeout. Read the body
         once: use ``iter_sse()`` if ``mode`` is ``"sse"``, or ``read()`` if it
         is ``"finite"``.
         """
@@ -192,19 +189,17 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
         url: str | httpx.URL,
         **request_options: Any,
     ) -> httpx.Response:
-        """Protect one logical request and authenticate its complete response.
+        """Send one protected request, and return its whole checked reply.
 
-        The method must be one that hpke-http supports. The resolved target
-        must be absolute HTTPS on the target origin, without embedded
-        credentials. The returned ``httpx.Response`` is fully buffered and
-        authenticated. The app may have run the request even if this call fails.
+        The URL must be absolute HTTPS on the target origin, with no credentials in
+        it. The app may have run the request even if this call fails.
 
         Raises:
-            TransportError: For target, key GET, network, outer-response, and
-                content-coding errors.
+            TransportError: For a wrong URL, and for a fault of the key GET, the POST,
+                or the outer reply. See its ``code``.
             TimeoutError: If the key GET takes longer than ``get_timeout_s``.
-            ProtocolError: For protected-message failures. A request body or a
-                response over its limit gives ``limit_exceeded``.
+            ProtocolError: If a check of the engine fails. A request body or a reply
+                over its limit gives ``limit_exceeded``.
             StateError: If the client or the endpoint is closed, or the reply is SSE.
         """
         async with aclosing(await self._open_stream(method, url, request_options, live=False)) as stream:
@@ -255,7 +250,7 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
 
 
 class HPKEStreamResponse(CheckedReply):
-    """Checked response head plus one context-owned body reader.
+    """A reply of ``stream()``: its checked head, and its body, which you read one time.
 
     ``mode`` is ``"sse"`` or ``"finite"``. The wrong reader or a second reader
     raises ``StateError``.
