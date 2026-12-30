@@ -993,7 +993,7 @@ function makeLimits(module: NativeModule, limits: Limits): Native.Limits {
 /** A copy of the engine, because `createHpkeFetch` works before `initialize()`. A test compares it. @internal */
 export const MAXIMUM_LIMITS: Readonly<Required<Limits>> = {
   maxBodyLength: 64 * 1024 * 1024,
-  maxHeaderBytes: 64 * 1024,
+  maxHeaderBytes: 48 * 1024,
   maxHeaderCount: 256,
   maxTargetLength: 8 * 1024,
   maxRequestBytes: 4 * 1024 * 1024 * 1024,

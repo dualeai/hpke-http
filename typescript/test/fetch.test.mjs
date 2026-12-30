@@ -1243,7 +1243,7 @@ test("Fetch limits reject values that an integer conversion could change", async
   }
   for (const [name, value] of [
     ["maxBodyLength", 64 * 1024 * 1024 + 1],
-    ["maxHeaderBytes", 64 * 1024 + 1],
+    ["maxHeaderBytes", 48 * 1024 + 1],
     ["maxHeaderCount", 257],
     ["maxTargetLength", 8 * 1024 + 1],
     ["maxRequestBytes", 4 * 1024 * 1024 * 1024 + 1],

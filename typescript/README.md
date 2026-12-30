@@ -218,7 +218,7 @@ sends no credentials and no referrer. You get an app redirect as its 3xx `Respon
 - Put bearer tokens in the app headers: the adapter encrypts them.
 - The adapter removes transport fields from the request, such as `Connection`,
   `Host`, `Content-Length`, and `Accept-Encoding`. Other headers must obey the
-  [field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#data-coding-and-logical-http-checks).
+  [field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#logical-http-checks).
 - The adapter refuses an app `Content-Encoding` other than identity.
 - The returned `Response` has no URL history, redirect history, or timing. It hides
   `Set-Cookie`, and no cookie jar changes. `Headers` can join repeated fields; the

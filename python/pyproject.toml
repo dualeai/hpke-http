@@ -45,6 +45,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "cryptography~=48.0",       # Independent check of the frozen vectors
+    "backports-zstd~=1.9; python_version < '3.14'",  # zstd for the vector check before Python 3.14
     "maturin>=1.9,<2",           # Build and develop the private PyO3 extension
     "pytest-codspeed~=5.1",      # CI benchmarks for the Python binding
     "pyright~=1.1",

@@ -396,7 +396,7 @@ port) as the endpoint. If the app has another origin, such as behind a gateway, 
 - Redirects: you get an app redirect as its 3xx reply; the clients do not follow it.
 - Headers: the clients remove transport fields, such as `Connection` and `Host`.
   Other headers must obey the
-  [field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#data-coding-and-logical-http-checks).
+  [field rules](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#logical-http-checks).
 
 ### Keys and transport
 

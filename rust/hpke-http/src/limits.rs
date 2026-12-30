@@ -4,8 +4,8 @@ use crate::Error;
 
 /// Largest value of [`Limits::max_body_len`] (64 MiB).
 pub const HARD_MAX_BODY_LEN: usize = 64 * 1024 * 1024;
-/// Largest value of [`Limits::max_header_bytes`] (64 KiB).
-pub const HARD_MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Largest value of [`Limits::max_header_bytes`] (48 KiB).
+pub const HARD_MAX_HEADER_BYTES: usize = 48 * 1024;
 /// Largest value of [`Limits::max_header_count`].
 pub const HARD_MAX_HEADER_COUNT: usize = 256;
 /// Largest value of [`Limits::max_target_len`] (8 KiB).
