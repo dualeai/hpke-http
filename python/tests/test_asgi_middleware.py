@@ -634,7 +634,7 @@ async def test_a_cancel_in_flight_keeps_its_message_over_a_cancel_during_the_wai
 @pytest.mark.asyncio
 async def test_a_cancel_while_the_disconnect_path_waits_for_the_app_stays_a_cancel() -> None:
     # The peer leaves, so the call cancels the app and waits for it. A cancel of the call in that wait must not
-    # become the "peer disconnected" error, which the middleware turns into a reply.
+    # become the normal end of a call whose peer left.
     app_end = _SlowEnd()
     leave = asyncio.Event()
 
@@ -664,6 +664,41 @@ async def test_a_cancel_while_the_disconnect_path_waits_for_the_app_stays_a_canc
         finally:
             app_end.release.set()
         assert await _result_within(task) == "cancelled: late"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("started", [False, True])
+async def test_a_peer_that_leaves_ends_the_call_with_no_error(started: bool) -> None:  # noqa: FBT001
+    # A client leaves an endless SSE stream at any time. The host would log an error of this call as a fault.
+    waiting = asyncio.Event()
+    stopped = asyncio.Event()
+    sent: list[Message] = []
+
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        try:
+            if started:
+                headers = [(b"content-type", b"text/event-stream")]
+                await send({"type": "http.response.start", "status": 200, "headers": headers})
+            waiting.set()
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async def outer_send(message: Message) -> None:
+        sent.append(message)
+
+    with _exchange(app) as (middleware, protected):
+        parts = iter([{"type": "http.request", "body": protected.envelope, "more_body": False}])
+
+        async def receive() -> Message:
+            if (part := next(parts, None)) is not None:
+                return part
+            await waiting.wait()
+            return {"type": "http.disconnect"}
+
+        await asyncio.wait_for(_invoke(middleware, protected.envelope, receive=receive, send=outer_send), 5)
+    assert stopped.is_set()
+    assert [message["type"] for message in sent] == (["http.response.start", "http.response.body"] if started else [])
 
 
 @pytest.mark.asyncio

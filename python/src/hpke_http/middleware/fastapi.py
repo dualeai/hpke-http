@@ -345,10 +345,11 @@ async def _await_application(
         await asyncio.wait((app, watcher), return_when=asyncio.FIRST_COMPLETED)
         if ended.is_set() and not sink.complete:
             cancel = await _cancel_and_wait(app)
-            # A cancel of this call during the wait stays a cancel. It must not become the "peer disconnected" error.
+            # A cancel of this call during the wait stays a cancel.
             if cancel is not None:
                 raise cancel
-            raise _ResponseCaptureError("peer disconnected before response end")
+            # The peer left, for example at the end of an SSE read. This is no fault, and nobody reads a reply.
+            return
         await app
         if not sink.complete:
             raise _ResponseCaptureError("application did not send a final body part")
