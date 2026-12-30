@@ -9,6 +9,7 @@ import os
 import tempfile
 import time
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, Literal, NoReturn, cast
@@ -467,7 +468,7 @@ async def test_a_cancelled_sse_send_ends_the_reply_and_the_next_send_fails(monke
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
         headers = [(b"content-type", b"text/event-stream")]
         await send({"type": "http.response.start", "status": 200, "headers": headers})
-        large = b"data: " + b"2" * 3000 + b"\n\n"
+        large = b"data: " + b"2" * 20_000 + b"\n\n"
         task = asyncio.ensure_future(send({"type": "http.response.body", "body": large, "more_body": True}))
         assert await asyncio.to_thread(gate.inside.wait, 5)
         task.cancel()
@@ -497,6 +498,48 @@ def _events(reader: ResponseReader, messages: list[Message]) -> list[Any]:
     assert isinstance(head, ResponseHead)
     assert list(reader.finish()) == []
     return events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [100, 5000])
+async def test_many_events_in_one_message_of_the_app_all_arrive(count: int) -> None:
+    # 100 events need two turns of the task, and 5000 events need two jobs of a worker thread.
+    events = b"".join(b"data: %d\n\n" % number for number in range(count))
+
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+        await send({"type": "http.response.body", "body": events + b"data: in two", "more_body": True})
+        await send({"type": "http.response.body", "body": b" messages\n\n", "more_body": False})
+
+    with _exchange(app) as (middleware, wire, reader):
+        parts = _events(reader, await _invoke(middleware, wire))
+    assert b"".join(parts) == events + b"data: in two messages\n\n"
+
+
+class _CountedJobs(ThreadPoolExecutor):
+    """Count the jobs that go to a worker thread."""
+
+    jobs = 0
+
+    def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        self.jobs += 1
+        return super().submit(fn, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_small_call_needs_one_worker_job() -> None:
+    # A move to a worker thread takes more time than the work on a small body. Only the key exchange goes there.
+    async def app(_scope: Scope, receive: Receive, send: Send) -> None:
+        assert (await receive())["body"] == b"x" * 1000
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"y" * 1000, "more_body": False})
+
+    executor = _CountedJobs(max_workers=1)
+    asyncio.get_running_loop().set_default_executor(executor)
+    with _exchange(app, _POST, b"x" * 1000) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
+        assert read_reply(reader, messages[1]["body"]).body == b"y" * 1000
+    assert executor.jobs == 1
 
 
 @pytest.mark.asyncio
@@ -546,8 +589,9 @@ async def test_a_cancel_in_the_host_send_of_the_last_part_sends_no_second_last_p
 
 @pytest.mark.asyncio
 async def test_a_cancel_between_two_events_of_one_message_breaks_the_reply() -> None:
-    # One send holds two events. The cancel comes after the first event reached the host and before the second seal.
-    # The rest of the message is lost, so the reply must break: the client must not get a valid end.
+    # One send holds more events than one turn seals. The cancel comes after the first events reached the host and
+    # before the next seal. The rest of the message is lost, so the reply must break: the client must not get a valid
+    # end.
     log: list[str] = []
     outer: list[Message] = []
     deadline: list[asyncio.Timeout] = []
@@ -557,7 +601,7 @@ async def test_a_cancel_between_two_events_of_one_message_breaks_the_reply() -> 
         try:
             async with asyncio.timeout(None) as timeout:
                 deadline.append(timeout)
-                await send({"type": "http.response.body", "body": b"data: a\n\ndata: b\n\n", "more_body": True})
+                await send({"type": "http.response.body", "body": b"data: a\n\n" * 100, "more_body": True})
         except TimeoutError:
             log.append("send timed out")
         try:
@@ -567,7 +611,7 @@ async def test_a_cancel_between_two_events_of_one_message_breaks_the_reply() -> 
 
     async def outer_send(message: Message) -> None:
         outer.append(message)
-        # The outer start, the protected head, then the first event.
+        # The outer start, the protected head, then the first events.
         if len(outer) == 3:
             deadline[0].reschedule(asyncio.get_running_loop().time())
 

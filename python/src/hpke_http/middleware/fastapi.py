@@ -80,22 +80,29 @@ _PROTECTED_HEADERS = [
 ]
 # A request body up to this size stays in memory.
 _SPOOL_MEMORY_LEN = 256 * 1024
-# The clear bytes that one worker job stores. A few body bytes can hold much clear data, and a cancel waits for the job.
-_STORE_LEN = 1024 * 1024
+# The clear bytes that one worker job takes. A few body bytes can hold much clear data, and a cancel waits for the job.
+_JOB_LEN = 1024 * 1024
+# What an SSE event costs in a job, next to its bytes.
+_EVENT_COST = 256
 
 
-async def _store_parts(parts: Iterator[bytes], spool: tempfile.SpooledTemporaryFile[bytes]) -> None:
-    while await run_native(_store_some, parts, spool):
+async def _store_parts(parts: Iterator[bytes], size: int, spool: tempfile.SpooledTemporaryFile[bytes]) -> None:
+    """Store the clear parts of ``size`` body bytes."""
+    # One part has at most 128 KiB, so the write in the task cannot move the file to the disk.
+    in_task = size <= INLINE_LEN and spool.tell() < _SPOOL_MEMORY_LEN // 4
+    if in_task and not _store_some(parts, spool, INLINE_LEN):
+        return
+    while await run_native(_store_some, parts, spool, _JOB_LEN):
         pass
 
 
-def _store_some(parts: Iterator[bytes], spool: tempfile.SpooledTemporaryFile[bytes]) -> bool:
-    """Store about ``_STORE_LEN`` bytes. Return whether more parts can come."""
+def _store_some(parts: Iterator[bytes], spool: tempfile.SpooledTemporaryFile[bytes], limit: int) -> bool:
+    """Store about ``limit`` bytes. Return whether more parts can come."""
     stored = 0
     for part in parts:
         spool.write(part)
         stored += len(part)
-        if stored >= _STORE_LEN:
+        if stored >= limit:
             return True
     return False
 
@@ -538,15 +545,13 @@ class _ResponseSink:
             # cancel would lose the rest of the message, or join its held part to the next message.
             self._resumable = offset == 0
             if self._sse_held + len(chunk) - offset <= INLINE_LEN:
-                # Let other tasks run between events, as the wait for a worker thread did.
+                # Let other tasks run between the turns, as the wait for a worker thread does.
                 await asyncio.sleep(0)
-                used, sealed = self._seal_event(splitter, writer, chunk, offset)
+                offset, sealed = self._seal_events(splitter, writer, chunk, offset, INLINE_LEN)
             else:
                 # A job that has not started when a cancel comes never runs, so the reply can go on.
-                used, sealed = await run_native(self._seal_event, splitter, writer, chunk, offset)
-            offset += used
-            self._sse_held = 0 if sealed is not None else self._sse_held + used
-            if sealed is not None:
+                offset, sealed = await run_native(self._seal_events, splitter, writer, chunk, offset, _JOB_LEN)
+            if sealed:
                 await self._send_outer(sealed, more_body=True)
         if not more_body:
             self._resumable = False
@@ -555,28 +560,37 @@ class _ResponseSink:
             self.complete = True
             self._ended.set()
 
-    def _seal_event(
-        self, splitter: SseSplitter, writer: ResponseWriter, chunk: bytes, offset: int
-    ) -> tuple[int, bytes | None]:
+    def _seal_events(
+        self, splitter: SseSplitter, writer: ResponseWriter, chunk: bytes, offset: int, limit: int
+    ) -> tuple[int, bytes]:
+        """Seal the next events of ``chunk``, up to a cost of about ``limit``. Return the new offset and the bytes."""
         # This runs in the task or in a worker thread. run_native waits for a worker that started, so the task reads
-        # the flag only after the worker wrote it.
+        # the fields only after the worker wrote them.
         self._resumable = False
-        used, event = splitter.feed(chunk, offset, 64 * 1024)
-        return used, None if event is None else writer.seal_event(event)
+        sealed: list[bytes] = []
+        cost = 0
+        while offset < len(chunk) and cost < limit:
+            used, event = splitter.feed(chunk, offset, 64 * 1024)
+            offset += used
+            cost += used + _EVENT_COST
+            if event is None:
+                self._sse_held += used
+            else:
+                self._sse_held = 0
+                sealed.append(writer.seal_event(event))
+        return offset, b"".join(sealed)
 
     async def _send_finite_body(self, status: int, chunk: bytes, *, more_body: bool) -> None:
         if len(self._body) + len(chunk) > self._maximum:
             raise _ResponseCaptureError("application response exceeds the configured body limit")
-        self._body.extend(chunk)
+        # A body in one message needs no copy.
+        if more_body or self._body:
+            self._body.extend(chunk)
         if not more_body:
+            body = bytes(self._body) if self._body else chunk
+            self._body = bytearray()
             if self._method == "HEAD":
                 body = b""
-            elif len(chunk) == len(self._body):
-                # The body came in one message, so it needs no second copy.
-                body = chunk
-            else:
-                body = bytes(self._body)
-            self._body = bytearray()
             reply = status, filter_response_headers(self._headers), body
             if len(body) <= INLINE_LEN:
                 sealed = self._right.protect(*reply)
@@ -627,11 +641,12 @@ async def _store_request(
 ) -> None:
     """Check the whole request and store its clear body."""
     while True:
-        await _store_parts(reader.feed(data), spool)
+        await _store_parts(reader.feed(data), len(data), spool)
         if not more:
             break
         data, more = await _receive_body(receive)
-    await _store_parts(reader.finish(), spool)
+    # The reader holds at most one chunk, of 64 KiB.
+    await _store_parts(reader.finish(), 0, spool)
 
 
 async def _receive_body(receive: Receive) -> tuple[bytes, bool]:
