@@ -277,8 +277,10 @@ error types of [Python](https://github.com/dualeai/hpke-http/blob/main/python/RE
 | `untrusted_key` | No root of the client signed the record. Run `python -m hpke_http.keys show FILE --roots root-2026.public.pem` on the installed record and on the [saved body of GET](#change-or-replace-a-key). Both pass: the client has another root. Only the saved body fails: a proxy changes or caches it. Both fail: the server has the wrong record. |
 | `expired_key` | The end date of the record passed: check the client clock, then sign and install a new record. A low-level client from a record also gives it when its lease ends: make a new client from a new GET. |
 | `unsupported_key_record` | The record has another record format or key type. Check that the endpoint runs the same major version. |
-| `network_error` | The POST or its reply failed or timed out. The app may have run: read [retry safety](#retry-safety) before a new call. |
-| `outer_status` | The outer status is not 200, so the reply is not encrypted. See [refusals](#refusals-of-the-server). |
+| `network_error` | The POST, its reply, or a WebSocket failed or timed out. The app may have run: read [retry safety](#retry-safety) before a new call. |
+| `outer_status` | The outer status is not 200, or not 101 for a WebSocket, so the reply is not encrypted. See [refusals](#refusals-of-the-server). |
+| `outer_subprotocol` | Another WebSocket server replied. Check the endpoint path and the version of the server. |
+| `outer_closed` | The server closed the WebSocket before its answer. See the [close codes](#refusals-of-the-server). |
 | `outer_content_type` | A proxy or another app answered the POST. Check the endpoint path. |
 | `outer_content_encoding` | Disable HTTP compression in the proxy. |
 | `inner_content_encoding` | The app request has a `Content-Encoding`. Send the body without one. |
@@ -319,7 +321,17 @@ normal reply, so it looks like a reply of your app with the same status:
 | 500 | The app sent no valid reply. For example, the reply is over `max_body_len`, has a `Content-Encoding`, or is SSE with a status other than 200. |
 | 503 | The replay callback or the temporary storage failed. |
 
-The two tables are for the Python middleware; a proxy can return its own outer status.
+A WebSocket has the same encrypted refusals. Before the start opens, the server closes the
+outer WebSocket with a code, and the client raises `outer_closed`:
+
+| Close code | Cause and check |
+| --- | --- |
+| 4400 | As the outer status 400 |
+| 4408 | The first message did not come within 10 seconds. |
+| 4422 | As the outer status 422 |
+| 1011 | As the outer status 503 |
+
+The tables are for the Python middleware; a proxy can return its own outer status.
 The middleware writes no log for a refusal: log errors in your callbacks.
 
 ## What observers can see

@@ -17,6 +17,7 @@ secret pre-shared key (PSK).
   only after the whole request passes its checks.
 - Read complete replies after all checks pass, or live server-sent events (SSE)
   one checked event at a time.
+- Open and serve protected WebSockets with aiohttp and `HPKEMiddleware`.
 - Trust only server keys that your root key signed, and refuse a copy of an earlier
   request.
 - Make and sign the keys with the included command, `python -m hpke_http.keys`.
@@ -378,6 +379,29 @@ async with session.stream("GET", "https://api.example.test/events", timeout=time
         handle_event(event)
 ```
 
+### Open a WebSocket
+
+`ws_connect()` opens a protected WebSocket, with the main methods of the aiohttp one:
+
+```python
+async with session.ws_connect("wss://api.example.test/live") as socket:
+    await socket.send_str("hello")
+    async for message in socket:
+        print(message.data)
+if socket.close_code == 1006:
+    raise ConnectionError("the socket was lost")
+```
+
+- The loop ends for a normal close and for a lost socket, so compare `close_code`.
+- `protocols`, `headers`, and `params` go to the app inside. `receive()` takes a `timeout`
+  that loses no message.
+- If the app refuses the socket, you get an `HPKEWebSocketRefusedError` with the `status`,
+  `headers`, and `body` of its reply. It is an `aiohttp.WSServerHandshakeError`.
+- The library sends pings, but does not connect again. A server ends each socket with
+  code 1001 before it is one hour old: then open a new one.
+
+HTTPX has no WebSocket.
+
 ## Read an SSE reply
 
 Both live replies have `headers`, `mode`, `read()`, and `iter_sse()`.
@@ -462,6 +486,8 @@ For your own transport, `get_key()` returns a `hpke_http.middleware.KeyLease` wi
   `TransportError` with `network_error`.
 - `stream()`: give `timeout=`, as the SSE examples do. Without it, a live reply has
   no read timeout, and with aiohttp no total timeout.
+- `ws_connect()`: `open_timeout_s` (30 seconds by default) limits the time from the end of
+  the key GET to the answer of the app. After it, `TimeoutError`.
 - Whole call: use your own deadline, such as `asyncio.wait_for()`.
 
 ### Cleanup and retries
@@ -476,6 +502,8 @@ Use `async with` to close clients, endpoints, and live replies. For manual clean
   `StateError`. A call that waits for its reply, and an open live reply, raise
   `TransportError` with `network_error`. A call that still connects, or that waits for
   your body source, can end later, with one of these two errors.
+- An open WebSocket: `await socket.close()` ends it well. A close of its client or its
+  endpoint cuts it, and both sides get code 1006.
 - Async body sources: the client does not close your async iterable. Put the cleanup
   of an async generator in a `finally` block inside it. Do not call `aclose()` just
   after a cancel, a timeout, or an early reply: with aiohttp and some HTTPX transports,
@@ -614,10 +642,11 @@ A failed call raises one of these:
 
 | Error | Meaning |
 | --- | --- |
-| `TransportError` | The key GET, the POST, or the app URL is wrong. See its `code`. `status_code` is set for `discovery_status` and `outer_status`. |
+| `TransportError` | The key GET, the POST, or the app URL is wrong. See its `code`. `status_code` is set for `discovery_status` and `outer_status`, `close_code` for `outer_closed`. |
 | `ProtocolError` | A check of the engine failed. See its `code`. |
 | `StateError` (`state_consumed`) | A kind of `ProtocolError`: the object is closed or used, another call uses it, or the body reader does not fit the reply |
 | `RefusalError` | A kind of `ProtocolError`, for low-level servers: `status` and `reply` are what you send |
+| `HPKEWebSocketRefusedError` | aiohttp: the app or the server refused a WebSocket |
 | `TypeError`, `ValueError` | An argument is not valid |
 | `TimeoutError` | The key GET or your own deadline. See [timeouts](#timeouts). |
 | `CancelledError` | Your own cancel |

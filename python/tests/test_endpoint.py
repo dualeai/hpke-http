@@ -541,14 +541,14 @@ async def test_an_endpoint_close_that_is_cancelled_still_closes_the_pool(library
 @pytest.mark.parametrize("owner", ["client", "endpoint"])
 async def test_a_close_during_start_sends_no_request(library: str, owner: str, monkeypatch: pytest.MonkeyPatch) -> None:
     async with _service() as service, _connected(library, service, **PINNED) as (endpoint, client):
-        start_request = _client.start_request
+        start = _client.start
 
         async def close_after_start(*arguments: Any) -> Any:
-            started = await start_request(*arguments)
+            started = await start(*arguments)
             await _close(client if owner == "client" else endpoint)
             return started
 
-        monkeypatch.setattr(_client, "start_request", close_after_start)
+        monkeypatch.setattr(_client, "start", close_after_start)
         with pytest.raises(StateError, match=f"{owner} is closed"):
             await _get(client, service.origin + "/items")
         assert service.methods == []

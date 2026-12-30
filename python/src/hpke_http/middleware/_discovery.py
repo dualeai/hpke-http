@@ -4,20 +4,18 @@ from __future__ import annotations
 
 import ipaddress
 from collections.abc import AsyncIterable, Awaitable, Callable, Sequence
+from typing import TypeVar
 from urllib.parse import urlsplit
 
 import idna
 
 from hpke_http import _native
-from hpke_http.middleware._native_async import run_native
+from hpke_http.middleware._native_async import discard, run_native
 from hpke_http.middleware._shared_key import KeyLease
 from hpke_http.protocol import (
     Client,
     Limits,
     ProtocolError,
-    RequestHead,
-    RequestWriter,
-    ResponseReader,
     ServerKey,
     _as_bytes,  # pyright: ignore[reportPrivateUsage]
     _call,  # pyright: ignore[reportPrivateUsage]
@@ -29,6 +27,7 @@ from hpke_http.transport import TransportError, media_type
 KEY_MEDIA_TYPE = _native.KEY_RECORD_MEDIA_TYPE
 MAX_KEY_RECORD = _native.MAX_KEY_RECORD_LEN
 _KEY_OK_STATUS = 200
+_StartT = TypeVar("_StartT")
 
 
 def validate_client_configuration(psk: bytes, psk_id: bytes, limits: Limits) -> tuple[bytes, bytes]:
@@ -72,20 +71,19 @@ async def read_key_record(chunks: AsyncIterable[bytes], trusted_roots: tuple[str
         raise TransportError(error.code, str(error)) from error
 
 
-async def start_request(
+async def start(
     client: Client,
     lease: KeyLease,
     renew: Callable[[], Awaitable[tuple[Client, KeyLease]]],
-    head: RequestHead,
-) -> tuple[RequestWriter, ResponseReader, bytes, KeyLease]:
-    """Write the start of one request. If the lease of the key ends first, get one more key."""
+    begin: Callable[[Client], _StartT],
+) -> tuple[_StartT, KeyLease]:
+    """Write the start of one request or socket. If the lease of the key ends first, get one more key."""
     for last_try in (False, True):
         try:
-            writer, reader, first = await run_native(client.begin, head)
+            started = await run_native(begin, client)
             if lease.valid():
-                return writer, reader, first, lease
-            writer.close()
-            reader.close()
+                return started, lease
+            discard(started)
         except ProtocolError as error:
             if error.code != "expired_key":
                 raise
@@ -93,7 +91,7 @@ async def start_request(
             client.close()
         if not last_try:
             client, lease = await renew()
-    raise TransportError("discovery_expired", "key lifetime ended before protected POST")
+    raise TransportError("discovery_expired", "key lifetime ended before the first protected byte")
 
 
 def https_origin(value: str, *, endpoint: bool = False) -> tuple[str, int]:

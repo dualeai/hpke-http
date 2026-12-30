@@ -1,4 +1,4 @@
-"""aiohttp client adapter for checked finite and live SSE responses."""
+"""aiohttp client adapter for checked finite replies, live SSE replies, and sockets."""
 
 from __future__ import annotations
 
@@ -22,23 +22,36 @@ import aiohttp
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
+from hpke_http.middleware._aiohttp_socket import (
+    HPKEWebSocket,
+    HPKEWebSocketRefusedError,
+    SocketContextManager,
+    connect_outer,
+    open_socket,
+)
 from hpke_http.middleware._client import (
     DEFAULT_GET_TIMEOUT_S,
     DEFAULT_LIMITS,
     POST_FIELDS,
     CheckedReply,
     ClientCore,
+    Closable,
     EndpointCore,
     OuterReply,
     reject_options,
 )
+from hpke_http.middleware._discovery import start
 from hpke_http.middleware._exchange import CheckedStream, StreamContext
+from hpke_http.middleware._socket import OUTER_OK, SocketCore
 from hpke_http.protocol import (
+    Header,
     Limits,
+    OpenSocket,
+    SocketHead,
     StateError,
     _as_bytes,  # pyright: ignore[reportPrivateUsage]
 )
-from hpke_http.transport import TransportError, media_type
+from hpke_http.transport import TransportError, filter_request_headers, media_type
 
 _CLIENT_ERROR_STATUS = 400
 # Options that add credentials, cookies, or request defaults to the outer requests. A client middleware, a trace
@@ -58,6 +71,22 @@ _FORBIDDEN_OPTIONS = {
 # Source: https://docs.aiohttp.org/en/stable/client_reference.html#aiohttp.ServerTimeoutError
 _NETWORK_ERRORS = (TimeoutError, aiohttp.ClientError)
 _NO_TIMEOUT = aiohttp.ClientTimeout(total=None)
+DEFAULT_OPEN_TIMEOUT_S = 30.0
+
+
+async def _refuse_redirect(
+    request: aiohttp.ClientRequest, handler: aiohttp.ClientHandlerType
+) -> aiohttp.ClientResponse:
+    """Stop at a redirect of a WebSocket handshake, because ``ws_connect`` has no option for this."""
+    response = await handler(request)
+    if response.status in range(300, 400) and "upgrade" in request.headers:
+        response.close()
+        raise TransportError(
+            "outer_status",
+            f"protected endpoint returned outer status {response.status} for a WebSocket",
+            status_code=response.status,
+        )
+    return response
 
 
 class HPKEResponse:
@@ -212,6 +241,7 @@ class HPKEEndpoint(EndpointCore):
             connector=connector,
             cookie_jar=aiohttp.DummyCookieJar(),
             trust_env=False,
+            middlewares=(_refuse_redirect,),
             **session_options,
         )
         self._replies: WeakSet[aiohttp.ClientResponse] = WeakSet()
@@ -353,6 +383,89 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
             )
         )
 
+    def ws_connect(
+        self,
+        url: str | URL,
+        *,
+        protocols: Iterable[str] = (),
+        params: Mapping[str, str | int | float] | None = None,
+        headers: Mapping[str, str] | Iterable[tuple[str, str]] | None = None,
+        open_timeout_s: float = DEFAULT_OPEN_TIMEOUT_S,
+    ) -> SocketContextManager:
+        """Open a protected socket: ``async with client.ws_connect(url) as socket``.
+
+        The scheme is ``wss`` or ``https``. ``protocols`` and ``headers``, such
+        as ``origin``, go to the app inside. ``open_timeout_s`` limits the time
+        after the key GET until the answer of the app. The library does not
+        connect again after the end.
+
+        Raises:
+            HPKEWebSocketRefusedError: If the app or the server refuses the
+                socket with a reply. It is an ``aiohttp.WSServerHandshakeError``.
+            TransportError: For target, key GET, network, and outer WebSocket errors.
+            TimeoutError: If the key GET or the open takes longer than its limit.
+            ProtocolError: For a bad head or a bad answer.
+            StateError: If the client or the endpoint is closed.
+        """
+        return SocketContextManager(self._connect(url, tuple(protocols), params, headers, open_timeout_s))
+
+    async def _connect(
+        self,
+        url: str | URL,
+        protocols: tuple[str, ...],
+        params: Mapping[str, str | int | float] | None,
+        headers: Mapping[str, str] | Iterable[tuple[str, str]] | None,
+        open_timeout_s: float,
+    ) -> HPKEWebSocket:
+        target = URL(url)
+        target = self._resolve(target.with_scheme("https") if target.scheme == "wss" else target)
+        if params is not None:
+            target = target.update_query(params)
+        self._check("GET", str(target))
+        fields = filter_request_headers(CIMultiDict[str](headers or ()).items())
+        if protocols:
+            fields = (*fields, Header("sec-websocket-protocol", ", ".join(protocols)))
+        head = SocketHead(target.raw_authority, target.raw_path_qs, fields)
+        # The key comes first: the server waits only a short time for the first message.
+        client, lease = await self._make_client()
+        try:
+            async with asyncio.timeout(open_timeout_s):
+                try:
+                    outer = await connect_outer(self._http, self._endpoint)
+                except asyncio.CancelledError:
+                    self._explain_cancel()
+                    raise
+                try:
+                    self._check_open()
+                    (opening, first), _ = await start(
+                        client, lease, self._make_client, lambda client: client.connect(head)
+                    )
+                    try:
+                        answer = await open_socket(outer, opening, first)
+                    finally:
+                        opening.close()
+                    self._check_open()
+                    if not isinstance(answer, OpenSocket):
+                        raise HPKEWebSocketRefusedError(target, answer)
+                except BaseException:
+                    await outer.close(OUTER_OK)
+                    raise
+        finally:
+            client.close()
+        socket = HPKEWebSocket(SocketCore(outer, answer.reader, answer.writer), outer, answer.headers, target)
+        self._streams.add(socket)
+        socket.on_end(self._streams.discard)
+        return socket
+
+    def _explain_cancel(self) -> None:
+        """Raise ``StateError`` if a close of the endpoint, and not the app, cancelled this task.
+
+        aiohttp cancels a call that waits for a free connection when its session closes.
+        """
+        task = asyncio.current_task()
+        if task is not None and not task.cancelling():
+            self._source.check_open()
+
     def request(
         self,
         method: str,
@@ -473,10 +586,7 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, _RequestContextManag
                 try:
                     return await self._send("POST", self._endpoint, POST_FIELDS, body, chosen_timeout)
                 except asyncio.CancelledError:
-                    # aiohttp cancels a call that waits for a free connection when its session closes.
-                    task = asyncio.current_task()
-                    if task is not None and not task.cancelling():
-                        self._source.check_open()
+                    self._explain_cancel()
                     raise
                 except _NETWORK_ERRORS as error:
                     raise TransportError("network_error", "protected HTTP request failed") from error
@@ -521,7 +631,7 @@ class HPKEStreamResponse(CheckedReply):
         headers: Iterable[tuple[str, str]],
         url: URL,
         method: str,
-        registry: set[CheckedReply],
+        registry: set[Closable],
     ) -> None:
         super().__init__(driver, registry)
         fields = CIMultiDict[str]()
@@ -615,4 +725,11 @@ def _reason_phrase(status: int) -> str:
         return ""
 
 
-__all__ = ["HPKEClientSession", "HPKEEndpoint", "HPKEResponse", "HPKEStreamResponse"]
+__all__ = [
+    "HPKEClientSession",
+    "HPKEEndpoint",
+    "HPKEResponse",
+    "HPKEStreamResponse",
+    "HPKEWebSocket",
+    "HPKEWebSocketRefusedError",
+]

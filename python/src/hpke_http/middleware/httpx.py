@@ -15,6 +15,7 @@ from hpke_http.middleware._client import (
     POST_FIELDS,
     CheckedReply,
     ClientCore,
+    Closable,
     EndpointCore,
     OuterReply,
     reject_options,
@@ -268,7 +269,7 @@ class HPKEStreamResponse(CheckedReply):
         request: httpx.Request,
         status_code: int,
         headers: httpx.Headers,
-        registry: set[CheckedReply],
+        registry: set[Closable],
     ) -> None:
         super().__init__(driver, registry)
         self.request = request

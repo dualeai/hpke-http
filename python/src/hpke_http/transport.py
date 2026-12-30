@@ -20,7 +20,10 @@ class TransportError(RuntimeError):
     ``code`` is stable for adapter control flow. ``invalid_target`` and
     ``inner_content_encoding`` are faults of the app request or reply.
     ``network_error``, ``outer_status``, ``outer_content_type``, and
-    ``outer_content_encoding`` are faults of the protected POST.
+    ``outer_content_encoding`` are faults of the protected POST. A socket has
+    ``network_error``, ``outer_status`` for a handshake that fails,
+    ``outer_subprotocol`` for a server that does not know this protocol, and
+    ``outer_closed`` for a server that closes before its answer.
 
     Key GET failures use ``discovery_network``, ``discovery_status``,
     ``discovery_response``, or ``discovery_expired``. The last code means a
@@ -30,15 +33,19 @@ class TransportError(RuntimeError):
     refuses, such as a path with ``%2F``, gives ``ProtocolError`` with the
     code ``invalid_configuration`` for each kind of key.
 
-    ``status_code`` is set only for ``outer_status`` and ``discovery_status``.
+    ``status_code`` is set only for ``outer_status`` and ``discovery_status``,
+    and ``close_code`` only for ``outer_closed``.
     Protocol failures, including request body and response limits, use
     :class:`hpke_http.ProtocolError` instead.
     """
 
-    def __init__(self, code: str, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self, code: str, message: str, *, status_code: int | None = None, close_code: int | None = None
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.status_code = status_code
+        self.close_code = close_code
 
 
 def decode_headers(fields: Iterable[tuple[bytes, bytes]]) -> list[tuple[str, str]]:

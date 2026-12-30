@@ -5,13 +5,13 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar, Generic, TypeVar
+from typing import Any, ClassVar, Generic, Protocol, TypeVar
 
 from hpke_http.middleware._discovery import (
     KEY_MEDIA_TYPE,
     read_key_record,
     same_origin,
-    start_request,
+    start,
     validate_client_configuration,
     validate_endpoint,
     validate_key_response,
@@ -147,6 +147,13 @@ class EndpointCore(ABC):
             await self._close_http()
 
 
+class Closable(Protocol):
+    """An open reply or an open socket."""
+
+    async def aclose(self) -> None:
+        """Close it now."""
+
+
 class CheckedReply:
     """Checked response head plus one context-owned body reader.
 
@@ -154,7 +161,7 @@ class CheckedReply:
     raises ``StateError``.
     """
 
-    def __init__(self, driver: CheckedStream, registry: set[CheckedReply]) -> None:
+    def __init__(self, driver: CheckedStream, registry: set[Closable]) -> None:
         self._driver = driver
         self._registry = registry
         self.mode = driver.mode
@@ -203,7 +210,7 @@ class ClientCore(Generic[_EndpointT, _UrlT, _ReplyT]):
         self._psk, self._psk_id = validate_client_configuration(psk, psk_id, limits)
         self._limits = limits
         self._closed = False
-        self._streams: set[CheckedReply] = set()
+        self._streams: set[Closable] = set()
 
     def _check(self, method: str, url: str) -> Method:
         """Check one app request before its body is built, before a key GET, and before a read of its body."""
@@ -233,7 +240,9 @@ class ClientCore(Generic[_EndpointT, _UrlT, _ReplyT]):
 
         Get ``client`` and ``lease`` from ``_make_client()`` before you build a body that can be used once.
         """
-        writer, reader, first, lease = await start_request(client, lease, self._make_client, head)
+        (writer, reader, first), lease = await start(
+            client, lease, self._make_client, lambda client: client.begin(head)
+        )
         failure = UploadError()
         try:
             self._check_open()

@@ -30,7 +30,7 @@ from hpke_http import (
 from hpke_http.middleware._discovery import (
     MAX_KEY_RECORD,
     https_origin,
-    start_request,
+    start,
     validate_endpoint,
     validate_trusted_roots,
 )
@@ -225,14 +225,14 @@ async def test_key_that_ends_before_sealing_gets_one_new_key() -> None:
     # The engine counts whole wall-clock seconds: keys read in second S end at S + 2.
     # The 0.05 s margin covers the drift between the monotonic clock of asyncio.sleep and the wall clock.
     await asyncio.sleep(int(time.time()) + 2.05 - time.time())
-    _, _, _, lease = await start_request(*ended[0], discover, head)
+    _, lease = await start(*ended[0], discover, lambda client: client.begin(head))
     assert lease.valid()
 
     async def discover_ended() -> tuple[Client, KeyLease]:
         return ended[2]
 
     with pytest.raises(TransportError) as captured:
-        await start_request(*ended[1], discover_ended, head)
+        await start(*ended[1], discover_ended, lambda client: client.begin(head))
     assert captured.value.code == "discovery_expired"
     assert all(client.closed for client, _ in ended)
 
