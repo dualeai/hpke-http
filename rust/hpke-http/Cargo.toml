@@ -15,6 +15,7 @@ categories = ["cryptography", "web-programming"]
 [dependencies]
 base64ct.workspace = true
 getrandom.workspace = true
+httpdate.workspace = true
 ml-kem = { version = "0.3.7", default-features = false, features = ["alloc", "zeroize"] }
 sha3 = { version = "0.12", default-features = false, features = ["zeroize"] }
 shake = { version = "0.1", default-features = false, features = ["zeroize"] }

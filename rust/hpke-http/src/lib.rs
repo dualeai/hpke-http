@@ -170,13 +170,29 @@
 //! is not affected.
 #![forbid(unsafe_code)]
 
+#[cfg_attr(not(test), allow(dead_code))]
+mod bhttp;
+#[cfg_attr(not(test), allow(dead_code))]
+mod chunk;
+#[cfg_attr(not(test), allow(dead_code))]
+mod client;
 mod codec;
+#[cfg_attr(not(test), allow(dead_code))]
+mod coding;
 mod compression;
+#[cfg_attr(not(test), allow(dead_code))]
+mod content;
 #[cfg(test)]
 mod corpus_tests;
 mod crypto;
+#[cfg_attr(not(test), allow(dead_code))]
+mod date;
 mod engine;
+#[cfg_attr(not(test), allow(dead_code))]
+mod envelope;
 mod error;
+#[cfg(test)]
+mod exchange_tests;
 mod hpke;
 mod keys;
 mod limits;
@@ -185,10 +201,13 @@ mod method;
 mod pem;
 mod record;
 mod response;
+#[cfg_attr(not(test), allow(dead_code))]
+mod server;
 mod signature;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod signing;
 mod sse;
+mod varint;
 
 pub use engine::{
     AuthenticatedStreamRequest, Client, CredentialRequest, OpenedStreamRequest,

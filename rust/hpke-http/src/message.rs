@@ -5,7 +5,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::{Error, Limits, Method};
+use crate::{Error, Limits, Method, bhttp::Field, varint};
 
 /// Names of fields for one connection. The engine refuses them in each message, so an
 /// adapter removes them first.
@@ -70,10 +70,10 @@ pub(crate) fn encode_stream_head(head: &RequestHead, limits: Limits) -> Result<V
     validate_fields(&head.headers, limits)?;
     let fields = encode_fields(&head.headers);
     let mut output = Vec::with_capacity(fields.len() + head.authority.len() + head.path.len() + 64);
-    write_vector(&mut output, head.method.as_bytes());
-    write_vector(&mut output, &head.authority);
-    write_vector(&mut output, &head.path);
-    write_vector(&mut output, &fields);
+    varint::write_vec(&mut output, head.method.as_bytes());
+    varint::write_vec(&mut output, &head.authority);
+    varint::write_vec(&mut output, &head.path);
+    varint::write_vec(&mut output, &fields);
     Ok(output)
 }
 
@@ -100,26 +100,148 @@ pub(crate) fn decode_stream_head(
     Ok((head, length))
 }
 
-/// The value of the Content-Length field. A value above 64 bits gives `u64::MAX`, which is above
-/// each limit and each body length.
-pub(crate) fn content_length(headers: &[HeaderField]) -> Result<Option<u64>, Error> {
-    let mut fields = headers
+fn values<'a>(headers: &'a [HeaderField], name: &str) -> impl Iterator<Item = &'a [u8]> {
+    headers
         .iter()
-        .filter(|field| field.name == b"content-length");
-    let Some(field) = fields.next() else {
+        .filter(move |field| field.name == name.as_bytes())
+        .map(|field| field.value.as_slice())
+}
+
+/// The value of the Content-Length field: a decimal with no leading zero. A value above 64 bits gives
+/// `u64::MAX`, which is above each limit and each body length.
+pub(crate) fn content_length(headers: &[HeaderField]) -> Result<Option<u64>, Error> {
+    let mut fields = values(headers, "content-length");
+    let Some(value) = fields.next() else {
         return Ok(None);
     };
     if fields.next().is_some()
-        || field.value.is_empty()
-        || !field.value.iter().all(u8::is_ascii_digit)
+        || !value.iter().all(u8::is_ascii_digit)
+        || matches!(value, [] | [b'0', _, ..])
     {
         return Err(Error::InvalidConfiguration);
     }
-    Ok(Some(field.value.iter().fold(0, |length: u64, digit| {
+    Ok(Some(value.iter().fold(0, |length: u64, digit| {
         length
             .saturating_mul(10)
             .saturating_add(u64::from(digit - b'0'))
     })))
+}
+
+/// Whether the content has the coding zstd. A message has no other coding.
+pub(crate) fn is_zstd(headers: &[HeaderField]) -> Result<bool, Error> {
+    let mut codings = values(headers, "content-encoding");
+    match (codings.next(), codings.next()) {
+        (None, _) => Ok(false),
+        (Some(coding), None) if coding.eq_ignore_ascii_case(b"zstd") => Ok(true),
+        _ => Err(Error::InvalidConfiguration),
+    }
+}
+
+/// What the head of a reply says about its content.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ReplyContent {
+    /// The size of the content in the message, before zstd decoding.
+    pub length: Option<u64>,
+    pub zstd: bool,
+    /// The content is an event stream, which a reader releases chunk by chunk.
+    pub sse: bool,
+}
+
+impl ReplyContent {
+    pub(crate) fn of(method: Method, status: u16, headers: &[HeaderField]) -> Result<Self, Error> {
+        let (length, zstd) = (content_length(headers)?, is_zstd(headers)?);
+        let mut types = values(headers, "content-type");
+        let media_type = types.next();
+        if types.next().is_some() {
+            return Err(Error::InvalidConfiguration);
+        }
+        if method == Method::Head || matches!(status, 204 | 205 | 304) {
+            // Such a reply has no content. With HEAD and 304, content-length is only metadata.
+            let valid = match status {
+                204 => length.is_none(),
+                205 => length.is_none_or(|length| length == 0),
+                _ => true,
+            };
+            return if valid && !zstd {
+                Ok(Self {
+                    length: Some(0),
+                    zstd,
+                    sse: false,
+                })
+            } else {
+                Err(Error::InvalidConfiguration)
+            };
+        }
+        let sse = status == 200 && length.is_none() && media_type.is_some_and(is_event_stream);
+        Ok(Self { length, zstd, sse })
+    }
+}
+
+fn is_event_stream(media_type: &[u8]) -> bool {
+    media_type
+        .split(|byte| *byte == b';')
+        .next()
+        .is_some_and(|name| name.trim_ascii().eq_ignore_ascii_case(b"text/event-stream"))
+}
+
+/// The fields that the library sends: `date` in a request, the fields of the app, and the content coding.
+/// All of them count in the limits. With zstd it leaves out the content-length of the app, which counts
+/// the clear content.
+pub(crate) fn sent_fields(
+    app: &[HeaderField],
+    date: Option<String>,
+    zstd: bool,
+    limits: Limits,
+) -> Result<Vec<HeaderField>, Error> {
+    let own = |name: &str, value: &str| HeaderField {
+        name: name.into(),
+        value: value.into(),
+    };
+    // The library writes these two fields itself.
+    if values(app, "content-encoding").next().is_some()
+        || (date.is_some() && values(app, "date").next().is_some())
+    {
+        return Err(Error::InvalidConfiguration);
+    }
+    let mut fields = Vec::with_capacity(app.len() + 2);
+    fields.extend(date.map(|date| own("date", &date)));
+    fields.extend(
+        app.iter()
+            .filter(|field| !zstd || field.name != b"content-length")
+            .cloned(),
+    );
+    if zstd {
+        fields.push(own("content-encoding", "zstd"));
+    }
+    validate_fields(&fields, limits)?;
+    Ok(fields)
+}
+
+/// Name and value of each field, for the Binary HTTP writer.
+pub(crate) fn pairs(headers: &[HeaderField]) -> impl Iterator<Item = Field<'_>> {
+    headers
+        .iter()
+        .map(|field| (field.name.as_slice(), field.value.as_slice()))
+}
+
+/// Check the fields of a peer. The reader of the head checked their limits.
+pub(crate) fn received_fields(fields: &[Field<'_>]) -> Result<Vec<HeaderField>, Error> {
+    fields
+        .iter()
+        .map(|&(name, value)| {
+            valid_field(name, value)
+                .then(|| HeaderField {
+                    name: name.to_vec(),
+                    value: value.to_vec(),
+                })
+                .ok_or(Error::MalformedEnvelope)
+        })
+        .collect()
+}
+
+/// What the app gets after zstd decoding: without the two fields that describe the coded content.
+pub(crate) fn drop_coded_fields(headers: &mut Vec<HeaderField>) {
+    headers.retain(|field| field.name != b"content-encoding" && field.name != b"content-length");
 }
 
 /// A complete plaintext response supplied to or returned by the engine.
@@ -144,8 +266,8 @@ pub(crate) const fn decode_error(error: Error) -> Error {
 pub(crate) fn encode_fields(headers: &[HeaderField]) -> Vec<u8> {
     let mut output = Vec::new();
     for field in headers {
-        write_vector(&mut output, &field.name);
-        write_vector(&mut output, &field.value);
+        varint::write_vec(&mut output, &field.name);
+        varint::write_vec(&mut output, &field.value);
     }
     output
 }
@@ -198,7 +320,7 @@ pub(crate) fn validate_response_head(
     validate_fields(headers, limits)
 }
 
-fn validate_target(
+pub(crate) fn validate_target(
     method: Method,
     authority: &[u8],
     path: &[u8],
@@ -228,7 +350,8 @@ fn valid_authority(authority: &[u8]) -> bool {
         && host
             .bytes()
             .all(|byte| byte.is_ascii_digit() || byte == b'.');
-    valid_reg_name(host)
+    !host.is_empty()
+        && host.bytes().all(is_host)
         && valid_port(port)
         && (!looks_like_ipv4 || host.parse::<Ipv4Addr>().is_ok())
 }
@@ -245,17 +368,11 @@ fn valid_ipv_future(value: &str) -> bool {
         })
 }
 
-fn valid_reg_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.bytes().all(|byte| is_host(byte) || byte == b'%')
-        && valid_percent_encoding(value.as_bytes())
-}
-
 fn valid_port(value: &str) -> bool {
     value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u16>().is_ok()
 }
 
-/// The unreserved characters and sub-delims of RFC 3986.
+/// The unreserved characters and sub-delims of RFC 3986. A host has no percent escape.
 fn is_host(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&byte)
 }
@@ -336,32 +453,12 @@ fn decode_path(path: &[u8]) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
-fn write_vector(output: &mut Vec<u8>, value: &[u8]) {
-    write_varint(output, value.len() as u64);
-    output.extend_from_slice(value);
-}
-
-/// Write the shortest form of RFC 9000, section 16. The first two bits give the size.
-fn write_varint(output: &mut Vec<u8>, value: u64) {
-    let size = varint_length(value);
-    let coded = value | (u64::from(size.trailing_zeros()) << (8 * size - 2));
-    output.extend_from_slice(&coded.to_be_bytes()[8 - size..]);
-}
-
+/// hpke-http/4 permits only the shortest form.
 fn read_varint(input: &mut &[u8]) -> Result<u64, Error> {
-    let first = *input.first().ok_or(Error::MalformedEnvelope)?;
-    let (coded, rest) = input
-        .split_at_checked(1 << (first >> 6))
+    let (value, width) = varint::read(input)
+        .filter(|(value, width)| varint::length(*value) == *width)
         .ok_or(Error::MalformedEnvelope)?;
-    let value = coded[1..]
-        .iter()
-        .fold(u64::from(first & 0x3f), |value, byte| {
-            (value << 8) | u64::from(*byte)
-        });
-    if varint_length(value) != coded.len() {
-        return Err(Error::MalformedEnvelope);
-    }
-    *input = rest;
+    *input = &input[width..];
     Ok(value)
 }
 
@@ -374,18 +471,9 @@ fn read_vector<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Error> {
     Ok(value)
 }
 
-const fn varint_length(value: u64) -> usize {
-    match value {
-        0..=0x3f => 1,
-        0x40..=0x3fff => 2,
-        0x4000..=0x3fff_ffff => 4,
-        _ => 8,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{decode_stream_head, read_varint, write_varint};
+    use super::decode_stream_head;
     use crate::{Error, Limits};
 
     #[test]
@@ -408,32 +496,6 @@ mod tests {
                 Some(Error::LimitExceeded)
             );
         }
-    }
-
-    #[test]
-    fn varint_round_trips_boundaries_and_rejects_non_minimal_values() {
-        let cases: &[(u64, &[u8])] = &[
-            (0, &[0x00]),
-            (63, &[0x3f]),
-            (64, &[0x40, 0x40]),
-            (16_383, &[0x7f, 0xff]),
-            (16_384, &[0x80, 0x00, 0x40, 0x00]),
-            (0x3fff_ffff, &[0xbf, 0xff, 0xff, 0xff]),
-            (
-                0x4000_0000,
-                &[0xc0, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00],
-            ),
-        ];
-        for (value, expected) in cases {
-            let mut encoded = Vec::new();
-            write_varint(&mut encoded, *value);
-            assert_eq!(&encoded, expected);
-            let mut input = *expected;
-            assert_eq!(read_varint(&mut input), Ok(*value));
-            assert_eq!(input, b"");
-        }
-        let non_minimal = read_varint(&mut &[0x40, 0x01][..]);
-        assert_eq!(non_minimal, Err(Error::MalformedEnvelope));
     }
 
     /// A client with a valid credential can seal any bytes, so the decoder checks all of them.

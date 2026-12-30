@@ -363,6 +363,7 @@ fn authority_syntax_is_validated_without_normalization() -> Result<(), Error> {
         b"host:",
         b"host:65536",
         b"bad%2",
+        b"%65xample.test",
         b"999.999.999.999",
     ] {
         invalid.authority = authority.to_vec();
@@ -380,7 +381,6 @@ fn authority_syntax_is_validated_without_normalization() -> Result<(), Error> {
         b"[2001:db8::1]",
         b"[2001:db8::1]:443",
         b"[v1.fe80]",
-        b"%65xample.test",
     ] {
         let mut valid = request(Method::Get, b"");
         valid.authority = authority.to_vec();
