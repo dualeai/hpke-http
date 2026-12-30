@@ -15,15 +15,21 @@ pub struct SseSplitter {
 
 impl SseSplitter {
     /// Start a splitter. `max_block_len` is in bytes. Use [`crate::Limits::max_body_len`].
-    #[must_use]
-    pub fn new(max_block_len: usize) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidConfiguration`] if `max_block_len` is above [`crate::HARD_MAX_BODY_LEN`]. The splitter
+    /// holds a block until its blank line, so a larger limit would let one block fill memory.
+    pub fn new(max_block_len: usize) -> Result<Self, Error> {
+        if max_block_len > crate::HARD_MAX_BODY_LEN {
+            return Err(Error::InvalidConfiguration);
+        }
+        Ok(Self {
             pending: Vec::new(),
             line_has_data: false,
             skip_lf: false,
             max_block_len,
             closed: false,
-        }
+        })
     }
 
     /// Read at most one complete block and report the number of input bytes used.
@@ -107,7 +113,7 @@ mod tests {
 
     #[test]
     fn splits_each_line_ending_without_losing_bytes() -> Result<(), Error> {
-        let mut splitter = SseSplitter::new(64);
+        let mut splitter = SseSplitter::new(64)?;
         let mut output = Vec::new();
         for byte in b"data:\r\n\rid: 1\n\n" {
             let (used, block) = splitter.feed(&[*byte])?;
@@ -122,7 +128,7 @@ mod tests {
 
     #[test]
     fn keeps_raw_non_line_bytes_and_drops_tail() -> Result<(), Error> {
-        let mut splitter = SseSplitter::new(64);
+        let mut splitter = SseSplitter::new(64)?;
         let input = b"\xef\xbb\xbfdata:\xff\n\npartial";
         let (used, block) = splitter.feed(input)?;
         assert_eq!(used, 11);
@@ -154,12 +160,21 @@ mod tests {
 
     #[test]
     fn exact_block_limit_passes_and_one_more_byte_fails() -> Result<(), Error> {
-        let mut exact = SseSplitter::new(3);
+        let mut exact = SseSplitter::new(3)?;
         assert_eq!(exact.feed(b"x\n\n")?, (3, Some(b"x\n\n".to_vec())));
-        let mut short = SseSplitter::new(2);
+        let mut short = SseSplitter::new(2)?;
         assert_eq!(short.feed(b"x\n\n"), Err(Error::LimitExceeded));
         assert!(short.feed(b"\n").is_err());
-        assert_eq!(SseSplitter::new(2).feed(b"xyz"), Err(Error::LimitExceeded));
+        assert_eq!(SseSplitter::new(2)?.feed(b"xyz"), Err(Error::LimitExceeded));
         Ok(())
+    }
+
+    #[test]
+    fn a_block_limit_over_the_hard_body_limit_is_refused() {
+        assert!(SseSplitter::new(crate::HARD_MAX_BODY_LEN).is_ok());
+        assert_eq!(
+            SseSplitter::new(crate::HARD_MAX_BODY_LEN + 1).err(),
+            Some(Error::InvalidConfiguration)
+        );
     }
 }

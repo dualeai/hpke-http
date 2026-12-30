@@ -467,6 +467,14 @@ def test_invalid_python_limit_values_have_stable_errors(value: object) -> None:
     assert captured.value.code == "invalid_configuration"
 
 
+def test_an_sse_block_limit_over_the_hard_body_limit_is_refused() -> None:
+    # A splitter holds a block until its blank line, so a block limit over the hard limit lets one block fill memory.
+    SseSplitter(64 * 1024 * 1024).close()
+    with pytest.raises(ProtocolError) as captured:
+        SseSplitter(64 * 1024 * 1024 + 1)
+    assert captured.value.code == "invalid_configuration"
+
+
 @pytest.mark.parametrize("status", [-1, 199, 1.5, True, 600, 70_000])
 def test_invalid_python_status_values_have_stable_errors(status: object) -> None:
     client, server = _engines()

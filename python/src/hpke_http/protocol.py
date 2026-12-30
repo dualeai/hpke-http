@@ -1035,7 +1035,7 @@ class SseSplitter:
     __slots__ = ("_inner",)
 
     def __init__(self, max_block_len: int) -> None:
-        self._inner: _native.SseSplitter | None = _native.SseSplitter(max_block_len)
+        self._inner: _native.SseSplitter | None = _call(_native.SseSplitter, max_block_len)
 
     def feed(self, data: bytes, offset: int = 0, max_bytes: int | None = None) -> tuple[int, bytes | None]:
         """Read at most ``max_bytes`` bytes from ``data[offset:]`` and return at most one block.
