@@ -7,7 +7,7 @@ use crate::{
     Authenticated, Client, Error, HARD_MAX_ID_LEN, HeaderField, Limits, Method, Refusal,
     RequestStart, Response, ResponsePart, ResponseReader, ResponseRight, Server, StartReader,
     bhttp::{self, Field, Form},
-    chunk::{ChunkOpener, ChunkSealer, Length, MAX_CIPHERTEXT},
+    chunk::{ChunkOpener, ChunkSealer, Length, MAX_CIPHERTEXT, MAX_PLAINTEXT},
     client::read_head,
     crypto::{Secret, random},
     date::unix_time_seconds,
@@ -385,7 +385,7 @@ impl AdmittedSocket {
     /// # Errors
     ///
     /// Returns [`Error::InvalidConfiguration`] for another status or a bad field, and
-    /// [`Error::LimitExceeded`] for a long head or body, with the socket, as [`Self::accept`] does.
+    /// [`Error::LimitExceeded`] for a reply over 64 KiB after zstd, with the socket, as [`Self::accept`] does.
     pub fn refuse(
         mut self,
         status: u16,
@@ -395,7 +395,15 @@ impl AdmittedSocket {
         if status < 300 {
             return Err((Error::InvalidConfiguration, self));
         }
-        (self.right.0.protect(status, headers, body)).map_err(|error| (error, self))
+        let right = &mut self.right.0;
+        let reply = right.text(status, headers, body).and_then(|text| {
+            // A refusal is one chunk: PROTOCOL.md, "Opening".
+            if text.len() > MAX_PLAINTEXT {
+                return Err(Error::LimitExceeded);
+            }
+            right.seal(&text)
+        });
+        reply.map_err(|error| (error, self))
     }
 }
 

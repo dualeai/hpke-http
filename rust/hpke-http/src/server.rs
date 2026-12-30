@@ -73,7 +73,7 @@ impl Refusal {
     ) -> Self {
         let mut right = right.0;
         let reply = bhttp::write_response(status, fields.iter().copied())
-            .and_then(|head| right.whole(head, content));
+            .and_then(|head| right.seal(&whole(head, content)));
         match reply {
             Ok(reply) => Self {
                 status,
@@ -634,6 +634,17 @@ impl Right {
         headers: &[HeaderField],
         body: &[u8],
     ) -> Result<Vec<u8>, Error> {
+        let text = self.text(status, headers, body)?;
+        self.seal(&text)
+    }
+
+    /// The Binary HTTP message of one whole reply, before the encryption.
+    pub(crate) fn text(
+        &self,
+        status: u16,
+        headers: &[HeaderField],
+        body: &[u8],
+    ) -> Result<Vec<u8>, Error> {
         let content = self.content(status, headers)?;
         if body.len() > self.limits.max_body_len {
             return Err(Error::LimitExceeded);
@@ -648,7 +659,13 @@ impl Right {
         let coded = compress_body(body);
         let fields = message::sent_fields(headers, None, coded.is_some(), self.limits)?;
         let head = bhttp::write_response(status, message::pairs(&fields))?;
-        self.whole(head, coded.as_deref().unwrap_or(body))
+        Ok(whole(head, coded.as_deref().unwrap_or(body)))
+    }
+
+    pub(crate) fn seal(&mut self, text: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut out = self.nonce.to_vec();
+        self.sealer.seal(text, true, &mut out)?;
+        Ok(out)
     }
 
     fn begin(&mut self, status: u16, headers: &[HeaderField]) -> Result<Vec<u8>, Error> {
@@ -678,14 +695,12 @@ impl Right {
         }
         ReplyContent::of(self.method, status, headers)
     }
+}
 
-    fn whole(&mut self, mut text: Vec<u8>, content: &[u8]) -> Result<Vec<u8>, Error> {
-        bhttp::write_content(&mut text, content);
-        text.extend_from_slice(&END);
-        let mut out = self.nonce.to_vec();
-        self.sealer.seal(&text, true, &mut out)?;
-        Ok(out)
-    }
+fn whole(mut text: Vec<u8>, content: &[u8]) -> Vec<u8> {
+    bhttp::write_content(&mut text, content);
+    text.extend_from_slice(&END);
+    text
 }
 
 /// Writes the events of an SSE reply. After an error it writes no more.

@@ -13,7 +13,7 @@ use crate::{
     Authenticated, Client, Error, HARD_MAX_ID_LEN, HeaderField, Limits, Refusal, RequestStart,
     Server, ServerKey, StartReader,
     bhttp::{self, END},
-    chunk::ChunkSealer,
+    chunk::{ChunkSealer, MAX_PLAINTEXT},
     crypto::{Active, Backend},
     envelope::ReplySecret,
     exchange_tests::{NOW, VECTORS, fields, headers, key_files, list, noise, pair, status, text},
@@ -532,6 +532,27 @@ fn a_host_can_refuse_after_a_bad_answer() {
         assert_eq!((response.status, &response.body[..]), (403, &b"no"[..]));
         assert_eq!(response.headers, headers(&[("x-a", "b")]));
     }
+}
+
+#[test]
+fn a_refusal_of_the_app_fits_one_chunk() {
+    let (client, server) = pair(Limits::default());
+    let (opening, first) = client.connect_at(&head(&[]), NOW).unwrap();
+    // zstd cannot make this body shorter. The head, the length and the end of the content take 10 bytes.
+    let body = noise(MAX_PLAINTEXT - 9);
+    let Err((error, socket)) = admit(&server, &first).refuse(429, &[], &body) else {
+        unreachable!()
+    };
+    assert_eq!(error, Error::LimitExceeded);
+    let reply = socket
+        .refuse(429, &[], &body[1..])
+        .map_err(Error::from)
+        .unwrap();
+    assert_eq!(reply.len(), MAX_SERVER_MESSAGE - 3);
+    let SocketAnswer::Refused(response) = opening.read(&reply).unwrap() else {
+        unreachable!()
+    };
+    assert_eq!((response.status, &response.body[..]), (429, &body[1..]));
 }
 
 #[test]
