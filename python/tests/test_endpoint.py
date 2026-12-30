@@ -7,7 +7,6 @@ import ssl
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
@@ -17,6 +16,7 @@ import trustme
 from aiohttp import web
 
 from hpke_http import (
+    Client,
     Header,
     Limits,
     ProtocolError,
@@ -30,9 +30,11 @@ from hpke_http.keys import generate_root_key_pair, sign_key_record
 from hpke_http.middleware import _client
 from hpke_http.middleware import aiohttp as aiohttp_adapter
 from hpke_http.middleware import httpx as httpx_adapter
+from hpke_http.middleware._discovery import MAX_KEY_RECORD
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import RESPONSE_MEDIA_TYPE
-from tests.exchange import OpenedRequest, open_request
+from tests.exchange import OpenedRequest, open_request, read_start
+from tests.local_keys import UNUSED_ROOT
 
 KEY_ID = 7
 PSK = b"a 32-byte minimum test credential!"
@@ -89,6 +91,7 @@ class _Service:
     def __init__(self) -> None:
         self.server = Server(KEYS.server_private_key, KEYS.key_record)
         self.requests: list[web.Request] = []
+        self.bodies: list[bytes] = []
         self.on_get: Callable[[web.Request], Awaitable[web.StreamResponse]] = self.send_key
         self.on_post: Callable[[web.Request], Awaitable[web.StreamResponse]] = self.send_ok
         self.origin = ""
@@ -110,12 +113,31 @@ class _Service:
         return web.Response(content_type="application/octet-stream", body=self.server.key_record)
 
     async def open(self, request: web.Request) -> OpenedRequest:
-        return open_request(self.server, await request.read(), PSK)
+        raw = await request.read()
+        # With a wrong ID on both sides, all other steps pass.
+        assert read_start(raw)[0].psk_id == PSK_ID
+        opened = open_request(self.server, raw, PSK)
+        self.bodies.append(opened.body)
+        return opened
 
     async def send_ok(self, request: web.Request) -> web.Response:
         opened = await self.open(request)
         body = opened.right.protect(200, (), b"ok")
         return web.Response(headers={"content-type": RESPONSE_MEDIA_TYPE}, body=body)
+
+
+class _Clock:
+    """The clock of the leases. A test moves it. The engine has its own clock, which stays."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.passed = 0.0
+        monkeypatch.setattr("hpke_http.middleware._shared_key.time", self)
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.passed
+
+    def time(self) -> float:
+        return time.time() + self.passed
 
 
 @asynccontextmanager
@@ -183,6 +205,9 @@ async def test_a_client_names_the_wrong_argument(library: str) -> None:
     with pytest.raises(TypeError, match="verify"):
         _new_client(library, endpoint, verify=False)
     adapter: Any = httpx_adapter.HPKEAsyncClient if library == "httpx" else aiohttp_adapter.HPKEClientSession
+    # bytes([1] * 40) would give a PSK of 40 bytes with no error.
+    with pytest.raises(TypeError, match="bytes-like object is required"):
+        adapter(endpoint, [1] * 40, PSK_ID)
     for psk_id in (b"", "tenant-42", b"x" * 256):
         with pytest.raises((TypeError, ProtocolError)):
             adapter(endpoint, PSK, psk_id)
@@ -190,12 +215,105 @@ async def test_a_client_names_the_wrong_argument(library: str) -> None:
     await _close(wrong)
 
 
+@pytest.mark.asyncio
+@each_library
+async def test_an_endpoint_takes_one_key_source(library: str) -> None:
+    for key in ({}, ROOTS | PINNED):
+        with pytest.raises(TypeError, match="give one of trusted_roots and pinned_key"):
+            _endpoint(library, NO_SERVER, **key)
+
+
 def test_an_httpx_endpoint_refuses_the_limits_of_a_client() -> None:
     with pytest.raises(TypeError, match=r"httpx\.Limits"):
         httpx_adapter.HPKEEndpoint(NO_SERVER, **PINNED, limits=Limits())
 
 
+@pytest.mark.asyncio
+@each_library
+async def test_a_wrong_app_request_sends_nothing(library: str) -> None:
+    async with _service() as service, _connected(library, service, **ROOTS) as (_, client):
+        reads = 0
+
+        async def body() -> AsyncIterator[bytes]:
+            nonlocal reads
+            reads += 1
+            yield b"x"
+
+        for origin in (
+            "https://other.example.test",
+            service.origin.replace("https:", "http:"),
+            service.origin.replace("//", "//user@"),
+        ):
+            with pytest.raises(TransportError) as captured:
+                await _post(client, origin + "/items", body())
+            assert captured.value.code == "invalid_target"
+        with pytest.raises(TransportError) as captured:
+            await _get(client, service.origin + "/items", headers={"content-encoding": "gzip"})
+        assert captured.value.code == "inner_content_encoding"
+        assert (reads, service.methods) == (0, [])
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_the_limits_of_a_client_reach_the_engine(library: str) -> None:
+    async with _service() as service, _connected(library, service, **PINNED) as (endpoint, _):
+        small = _new_client(library, endpoint, limits=Limits(max_body_len=1, max_request_bytes=2))
+
+        async def body() -> AsyncIterator[bytes]:
+            yield b"123"
+
+        # The reply has 2 bytes.
+        for call in (_get(small, service.origin + "/items"), _post(small, service.origin + "/items", body())):
+            with pytest.raises(ProtocolError) as captured:
+                await call
+            assert captured.value.code == "limit_exceeded"
+        await _close(small)
+
+
 # The key GET
+
+
+@pytest.mark.asyncio
+@each_library
+@pytest.mark.parametrize(
+    ("fault", "code"),
+    [
+        ("type", "discovery_response"),
+        ("coding", "discovery_response"),
+        ("size", "discovery_response"),
+        ("cut", "discovery_response"),
+        ("version", "unsupported_key_record"),
+    ],
+)
+async def test_a_bad_key_reply_gets_no_post(library: str, fault: str, code: str) -> None:
+    async with _service() as service, _connected(library, service, **ROOTS) as (_, client):
+        record = service.server.key_record
+        assert record is not None
+        headers = {"content-type": "text/plain" if fault == "type" else "application/octet-stream"}
+        if fault == "coding":
+            headers["content-encoding"] = "gzip"
+        # A record of the largest size reaches the engine, which gives this code. One byte more does not.
+        largest = (b"HHKD\x03" + record[5:]).ljust(MAX_KEY_RECORD, b"x")
+        body = {"size": largest + b"x", "cut": record[:-1], "version": largest}.get(fault, record)
+
+        async def bad(_request: web.Request) -> web.Response:
+            return web.Response(headers=headers, body=body)
+
+        service.on_get = bad
+        with pytest.raises(TransportError) as captured:
+            await _get(client, service.origin + "/items")
+        assert captured.value.code == code
+        assert service.methods == ["GET"]
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_a_key_of_another_root_gets_no_post(library: str) -> None:
+    async with _service() as service, _connected(library, service, trusted_roots=[UNUSED_ROOT]) as (_, client):
+        with pytest.raises(TransportError) as captured:
+            await _get(client, service.origin + "/items")
+        assert captured.value.code == "untrusted_key"
+        assert service.methods == ["GET"]
 
 
 @pytest.mark.asyncio
@@ -229,11 +347,7 @@ async def test_parallel_first_calls_share_one_get_after_a_caller_stops(library: 
 async def test_a_new_key_comes_when_the_lease_of_the_old_key_ends(
     library: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    now = [time.monotonic(), time.time()]
-    monkeypatch.setattr(
-        "hpke_http.middleware._shared_key.time",
-        SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[1]),
-    )
+    clock = _Clock(monkeypatch)
     new = make_local_keys(KEY_ID + 1)
     roots = [KEYS.root_public_key, new.root_public_key]
     async with _service() as service, _connected(library, service, trusted_roots=roots) as (_, client):
@@ -243,8 +357,7 @@ async def test_a_new_key_comes_when_the_lease_of_the_old_key_ends(
             new.server_private_key, new.key_record, accepted_keys=[(KEYS.server_private_key, KEYS.key_record)]
         )
         assert await _get(client, service.origin + "/items") == b"ok"
-        now[0] += 61
-        now[1] += 61
+        clock.passed = 61
         assert await _get(client, service.origin + "/items") == b"ok"
         assert service.methods == ["GET", "POST", "POST", "GET", "POST"]
 
@@ -264,7 +377,105 @@ async def test_a_signed_key_after_its_end_date_gets_no_post(library: str) -> Non
         assert service.methods == ["GET"]
 
 
+@pytest.mark.asyncio
+@each_library
+async def test_a_key_that_ends_before_the_start_is_replaced_before_a_read_of_the_body(
+    library: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _service() as service, _connected(library, service, **ROOTS) as (_, client):
+        clock, made, order = _Clock(monkeypatch), list[Client](), list[str]()
+        make_client = client._make_client  # noqa: SLF001
+
+        async def end_the_first_key() -> Any:
+            key_client, lease = await make_client()
+            made.append(key_client)
+            if len(made) == 1:
+                clock.passed = 61
+            return key_client, lease
+
+        async def key(request: web.Request) -> web.Response:
+            order.append("GET")
+            return await service.send_key(request)
+
+        async def body() -> AsyncIterator[bytes]:
+            order.append("body")
+            yield b"for one use"
+
+        service.on_get = key
+        monkeypatch.setattr(client, "_make_client", end_the_first_key)
+        assert await _post(client, service.origin + "/items", body()) == 200
+        assert order == ["GET", "GET", "body"]
+        assert service.bodies == [b"for one use"]
+        assert [key_client.closed for key_client in made] == [True, True]
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_a_key_that_ends_after_the_start_sends_no_protected_byte(
+    library: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock, start = _Clock(monkeypatch), _client.start
+    reads, received = 0, bytearray()
+
+    async def end_after_the_start(*arguments: Any) -> Any:
+        started = await start(*arguments)
+        clock.passed = 61
+        return started
+
+    async def body() -> AsyncIterator[bytes]:
+        nonlocal reads
+        reads += 1
+        yield b"for one use"
+
+    async def receive(request: web.Request) -> web.Response:
+        with suppress(ConnectionResetError):
+            async for part in request.content.iter_any():
+                received.extend(part)
+        return web.Response(status=400)
+
+    monkeypatch.setattr(_client, "start", end_after_the_start)
+    async with _service() as service, _connected(library, service, **ROOTS) as (_, client):
+        service.on_post = receive
+        with pytest.raises(TransportError) as captured:
+            await _post(client, service.origin + "/items", body())
+        assert captured.value.code == "discovery_expired"
+    assert (reads, received) == (0, b"")
+
+
 # Outer HTTP
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_a_proxy_of_the_environment_is_not_used(library: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("https_proxy", "HTTPS_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")  # Nothing listens there.
+    async with _service() as service, _connected(library, service, trust_env=False, **ROOTS) as (_, client):
+        assert await _get(client, service.origin + "/items") == b"ok"
+
+
+@pytest.mark.asyncio
+@each_library
+@pytest.mark.parametrize(
+    ("headers", "code"),
+    [
+        ({"content-type": "application/octet-stream"}, "outer_content_type"),
+        ({"content-type": RESPONSE_MEDIA_TYPE, "content-encoding": "gzip"}, "outer_content_encoding"),
+    ],
+)
+async def test_an_outer_reply_with_wrong_fields_is_refused(library: str, headers: dict[str, str], code: str) -> None:
+    async with _service() as service, _connected(library, service, **PINNED) as (_, client):
+
+        async def wrong(request: web.Request) -> web.Response:
+            # Only the fields are wrong.
+            return web.Response(headers=headers, body=(await service.send_ok(request)).body)
+
+        service.on_post = wrong
+        with pytest.raises(TransportError) as captured:
+            await _get(client, service.origin + "/items")
+        assert captured.value.code == code
 
 
 @pytest.mark.asyncio
@@ -749,8 +960,9 @@ def test_an_endpoint_belongs_to_one_event_loop(library: str, key: dict[str, Any]
         if key is PINNED:
             await made[0].get_key()
         else:
-            with pytest.raises(TransportError):
+            with pytest.raises(TransportError) as captured:
                 await made[0].get_key()
+            assert captured.value.code == "discovery_network"
 
     async def second() -> None:
         for call in (made[0].get_key(), _close(made[0])):

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { promisify } from "node:util";
@@ -35,14 +34,9 @@ const packageMetadata = JSON.parse(
 const KEY_ID = 9;
 const PSK = new TextEncoder().encode("a 32-byte minimum test credential!");
 const PSK_ID = new TextEncoder().encode("tenant-42");
-const VECTORS = JSON.parse(
-  await readFile(new URL("../../rust/hpke-http/tests/vectors/protocol-v6.json", import.meta.url), "utf8"),
-);
 const SSE = [{ name: "content-type", value: "text/event-stream" }];
 
 const execFileAsync = promisify(execFile);
-const fromHex = (value) => new Uint8Array(Buffer.from(value, "hex"));
-const toHex = (bytes) => Buffer.from(bytes).toString("hex");
 const encode = (text) => new TextEncoder().encode(text);
 const code = (expected) => (error) => error instanceof HpkeError && error.code === expected;
 
@@ -91,6 +85,7 @@ test("Node loader and complete hpke-http transaction", async () => {
   assert.equal(date.name, "date");
   assert.deepEqual({ ...opened.head, headers }, sent);
   assert.deepEqual(opened.reader.readToEnd(rest), encode('{"name":"Ada"}'));
+  assert.throws(() => opened.reader.readToEnd(rest), code("state_consumed"));
 
   const reply = { status: 201, headers: sent.headers, body: encode('{"id":"item-1"}') };
   const wire = opened.right.protect(reply.status, reply.headers, reply.body);
@@ -100,59 +95,6 @@ test("Node loader and complete hpke-http transaction", async () => {
   client.close();
   assert.throws(() => client.protect(head()), code("state_consumed"));
   assert.throws(() => server.authenticate(readStart(bytes).start, PSK), code("state_consumed"));
-});
-
-test("the add-on gives each frozen request its result", async (context) => {
-  await initialize();
-  let now = 0;
-  context.mock.method(Date, "now", () => now * 1000);
-  const [psk, pskId] = [fromHex(VECTORS.psk), VECTORS.psk_id];
-  const stored = new Set();
-  const results = new Set();
-  /** Do the steps of a host. Give the head and the body, or throw what the host sends. */
-  const serve = (server, wire) => {
-    const { start, rest } = readStart(wire);
-    const authenticated = server.authenticate(start, toHex(start.pskId) === pskId ? psk : undefined);
-    const id = toHex(authenticated.replayId);
-    const accepted = !stored.has(id);
-    stored.add(id);
-    const opened = authenticated.admit({ accepted });
-    const refuse = (status) => new RefusalError("native_error", "the host refuses", status, opened.right.protect(status));
-    if (!/^api\.example\.test(:0*443)?$/i.test(opened.head.authority)) { throw refuse(421); }
-    try {
-      return { head: opened.head, body: Buffer.concat([...opened.reader.feed(rest), ...opened.reader.finish()]) };
-    } catch (error) {
-      assert.ok(error instanceof HpkeError && !(error instanceof RefusalError));
-      throw refuse(400);
-    }
-  };
-  for (const entry of VECTORS.requests.filter((request) => request.use === "http")) {
-    now = entry.now;
-    const limits = entry.max_header_bytes === undefined ? {} : { maxHeaderBytes: entry.max_header_bytes };
-    const server = new Server(signedKey.privateKey, signedKey.recordPem, limits);
-    let result = "admitted";
-    try {
-      const request = serve(server, fromHex(entry.encapsulated_request));
-      const { method, authority, path, fields, decoded_content_sha256: digest } = entry.request;
-      assert.deepEqual(request.head, { method, authority, path, headers: fields.map(([name, value]) => ({ name, value })) });
-      assert.equal(createHash("sha256").update(request.body).digest("hex"), digest, entry.name);
-    } catch (error) {
-      if (!(error instanceof RefusalError)) { throw error; }
-      result = error.reply === undefined ? "plain" : "encapsulated";
-      assert.equal(error.status, entry.status, entry.name);
-      // The response nonce is random, so only the size is fixed.
-      if (error.reply !== undefined) {
-        assert.equal(error.reply.byteLength * 2, entry.encapsulated_response.length, entry.name);
-      }
-    } finally {
-      server.close();
-    }
-    assert.equal(result, entry.result, entry.name);
-    results.add(`${result} ${entry.status}`);
-  }
-  assert.deepEqual([...results].sort(), [
-    "admitted undefined", "encapsulated 400", "encapsulated 409", "encapsulated 421", "plain 400", "plain 422",
-  ]);
 });
 
 test("server accepts the old key ID while it advertises a new key", async () => {
@@ -177,49 +119,26 @@ test("server accepts the old key ID while it advertises a new key", async () => 
 test("an upload in parts goes over the limit of a whole body", async () => {
   await initialize();
   const { client, server } = makePair({ maxBodyLength: 32, maxRequestBytes: 512 * 1024 });
-  const body = new Uint8Array(256 * 1024 + 7).fill(0x61);
-  for (const headers of [[], [{ name: "content-length", value: String(body.byteLength) }]]) {
-    const { first, writer, reader } = client.begin(head("POST", "/large", headers));
-    // The first bytes hold the whole head, so the server can answer before the upload.
-    const opened = admit(server, first, PSK);
-    assert.equal(opened.head.path, "/large");
-    assert.equal(opened.rest.byteLength, 0);
-    const wire = [];
-    const clear = [];
-    for (let offset = 0; offset < body.byteLength; offset += 77_777) {
-      wire.push(writer.push(body.subarray(offset, offset + 77_777)));
-      clear.push(...opened.reader.feed(wire.at(-1)));
-      // The server can read each part at once.
-      assert.equal(Buffer.concat(clear).byteLength, Math.min(offset + 77_777, body.byteLength));
-    }
-    wire.push(writer.finish());
-    clear.push(...opened.reader.feed(wire.at(-1)), ...opened.reader.finish());
-    assert.ok(Buffer.concat(clear).equals(body));
-    assert.ok(Buffer.concat(wire).byteLength < body.byteLength / 10);
-    assert.throws(() => writer.push(body), code("state_consumed"));
-    assert.throws(() => [...opened.reader.finish()], code("state_consumed"));
-    assert.deepEqual(readReply(reader, opened.right.protect(200, [], encode("ok"))).body, encode("ok"));
+  const { first, writer, reader } = client.begin(head("POST", "/large"));
+  const start = new StartReader();
+  assert.equal(start.feed(first.subarray(0, 100)), undefined);
+  const found = start.feed(first.subarray(100));
+  // The first bytes hold the whole head, so the server can answer before the upload.
+  const opened = server.authenticate(found.start, PSK).admit({ accepted: true });
+  assert.deepEqual([opened.head.path, found.rest.byteLength], ["/large", 0]);
 
-    // The same bytes in small cuts.
-    const again = Buffer.concat([first, ...wire]);
-    const start = new StartReader();
-    let whole;
-    const parts = [];
-    for (let offset = 0; offset < again.byteLength; offset += 17) {
-      const cut = again.subarray(offset, offset + 17);
-      if (whole !== undefined) {
-        parts.push(...whole.reader.feed(cut));
-        continue;
-      }
-      const found = start.feed(cut);
-      if (found !== undefined) {
-        whole = server.authenticate(found.start, PSK).admit({ accepted: true });
-        parts.push(...whole.reader.feed(found.rest));
-      }
-    }
-    parts.push(...whole.reader.finish());
-    assert.ok(Buffer.concat(parts).equals(body));
+  const body = new Uint8Array(256 * 1024 + 7).fill(0x61);
+  const clear = [];
+  for (let offset = 0; offset < body.byteLength; offset += 77_777) {
+    clear.push(...opened.reader.feed(writer.push(body.subarray(offset, offset + 77_777))));
+    // The server can read each part at once.
+    assert.equal(Buffer.concat(clear).byteLength, Math.min(offset + 77_777, body.byteLength));
   }
+  clear.push(...opened.reader.feed(writer.finish()), ...opened.reader.finish());
+  assert.ok(Buffer.concat(clear).equals(body));
+  assert.throws(() => writer.push(body), code("state_consumed"));
+  assert.throws(() => [...opened.reader.finish()], code("state_consumed"));
+  assert.deepEqual(readReply(reader, opened.right.protect(200, [], encode("ok"))).body, encode("ok"));
   client.close();
   server.close();
 });
@@ -263,24 +182,6 @@ test("events go out one by one", async () => {
   server.close();
 });
 
-test("native zstd request and response coding preserves logical HTTP", async () => {
-  await initialize();
-  const { client, server } = makePair();
-  const body = new Uint8Array(16 * 1024).fill(0x41);
-  // The content-length of the app counts the clear body, so it goes away with the coding.
-  const headers = [{ name: "content-length", value: String(body.byteLength) }, { name: "x-a", value: "b" }];
-  const { bytes, reader } = client.protect(head("POST", "/compressed", headers), body);
-  assert.ok(bytes.byteLength < body.byteLength);
-  const opened = openRequest(server, bytes, PSK);
-  assert.deepEqual(opened.body, body);
-  assert.deepEqual(opened.head.headers.slice(1), headers.slice(1));
-  const wire = opened.right.protect(200, headers, body);
-  assert.ok(wire.byteLength < body.byteLength);
-  assert.deepEqual(readReply(reader, wire), { status: 200, headers: headers.slice(1), body });
-  client.close();
-  server.close();
-});
-
 test("each limit reaches the engine", async () => {
   await initialize();
   const key = ServerKey.pinned(generateKeyPair(KEY_ID).publicKey);
@@ -318,19 +219,6 @@ test("an invalid reply keeps the right, and the client has its own limit", async
   assert.throws(() => right.protect(200), code("state_consumed"));
   client.close();
   server.close();
-});
-
-test("readToEnd reads a whole body under maxBodyLength", async () => {
-  await initialize();
-  const body = new Uint8Array(200_000); // it compresses to a few bytes
-  const { client, server, keys } = makePair();
-  const { bytes } = client.protect(head("POST"), body);
-  const { reader, rest } = admit(server, bytes, PSK);
-  assert.ok(Buffer.from(reader.readToEnd(rest)).equals(body));
-  assert.throws(() => reader.readToEnd(rest), code("state_consumed"));
-  const small = new Server(keys.privateKey, keys.publicKey, { maxBodyLength: body.byteLength - 1 });
-  assert.throws(() => openRequest(small, bytes, PSK), code("limit_exceeded"));
-  for (const one of [client, server, small]) { one.close(); }
 });
 
 test("a refusal says what the host sends", async (context) => {

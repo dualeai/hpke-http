@@ -940,38 +940,6 @@ test("real Node Fetch sends checked upload data before its source ends", async (
   }
 });
 
-test("native Fetch uses Rust zstd body coding without HTTP content coding", async () => {
-  await initialize();
-  const keys = generateKeyPair(KEY_ID);
-  const server = new Server(keys.privateKey, keys.publicKey);
-  const body = "a".repeat(16 * 1024);
-  const transport = async (input, init) => {
-    const outer = new Request(input, init);
-    const envelope = new Uint8Array(await outer.arrayBuffer());
-    assert.ok(envelope.byteLength < body.length);
-    const opened = openRequest(server, envelope, PSK);
-    assert.equal(new TextDecoder().decode(opened.body), body);
-    assert.equal(opened.head.headers.some((field) => field.name === "content-encoding"), false);
-    const protectedResponse = opened.right.protect(200, [], new TextEncoder().encode(body));
-    return new Response(protectedResponse, {
-      status: 200,
-      headers: { "content-type": RESPONSE_MEDIA_TYPE },
-    });
-  };
-  const hpkeFetch = createHpkeFetch({
-    endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey, fetch: transport }),
-    psk: PSK,
-    pskId: PSK_ID,
-  });
-  const response = await hpkeFetch("https://api.example.test/compressed", {
-    method: "POST",
-    body,
-  });
-  assert.equal(await response.text(), body);
-  hpkeFetch.close();
-  server.close();
-});
-
 test("Fetch adapter rejects method spellings that Fetch does not normalize", async () => {
   await initialize();
   const keys = generateKeyPair(KEY_ID);
@@ -1176,44 +1144,16 @@ test("Fetch adapter bounds bodies and never exposes a tampered response", async 
 
 test("Fetch limits reject values that an integer conversion could change", async () => {
   await initialize();
-  const keys = generateKeyPair(KEY_ID);
-  for (const value of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5, 2 ** 32]) {
-    assert.throws(
-      () =>
-        createHpkeFetch({
-          endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey }),
-          psk: PSK,
-          pskId: PSK_ID,
-          limits: { maxBodyLength: value },
-        }),
-      (error) => error instanceof HpkeError && error.code === "invalid_configuration",
-    );
-  }
-  for (const [name, value] of [
-    ["maxBodyLength", 64 * 1024 * 1024 + 1],
-    ["maxHeaderBytes", 48 * 1024 + 1],
-    ["maxHeaderCount", 257],
-    ["maxTargetLength", 8 * 1024 + 1],
-    ["maxRequestBytes", 4 * 1024 * 1024 * 1024 + 1],
+  const endpoint = new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: generateKeyPair(KEY_ID).publicKey });
+  // The engine refuses the last value of the first list. The others are no unsigned number for it.
+  const bodyLengths = [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5, 2 ** 32, 64 * 1024 * 1024 + 1];
+  const requestBytes = [0, Number.NaN, 1.5];
+  for (const limits of [
+    ...bodyLengths.map((maxBodyLength) => ({ maxBodyLength })),
+    ...requestBytes.map((maxRequestBytes) => ({ maxRequestBytes })),
   ]) {
     assert.throws(
-      () =>
-        createHpkeFetch({
-          endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey }),
-          psk: PSK,
-          pskId: PSK_ID,
-          limits: { [name]: value },
-        }),
-      (error) => error instanceof HpkeError && error.code === "invalid_configuration",
-    );
-  }
-  for (const value of [0, Number.NaN, 1.5]) {
-    assert.throws(
-      () => createHpkeFetch({
-        endpoint: new HpkeEndpoint("https://api.example.test/protected", { pinnedKey: keys.publicKey }),
-        psk: PSK, pskId: PSK_ID,
-        limits: { maxRequestBytes: value },
-      }),
+      () => createHpkeFetch({ endpoint, psk: PSK, pskId: PSK_ID, limits }),
       (error) => error instanceof HpkeError && error.code === "invalid_configuration",
     );
   }

@@ -1,37 +1,35 @@
-"""An independent implementation of hpke-http/6, for the test vectors only.
+"""The writer of the hpke-http/6 test vectors. It is independent of the engine.
 
 It follows PROTOCOL.md and the texts that it names: RFC 9180 (HPKE), RFC 9458 (Oblivious HTTP),
 draft-ietf-ohai-chunked-ohttp-08 (chunked OHTTP), RFC 9292 (Binary HTTP), RFC 6455 (WebSocket frames) and
 RFC 10073 (the composite signature). It uses the cryptography package and the standard library. It never imports
-the engine, so it can check the engine.
+the engine.
+
+It has no reader. The tables below give the result of each vector, as PROTOCOL.md says it. The Rust tests show that
+the engine gives the same result.
 
 To make the vector files again: ``cd python && uv run python -m tests.ohttp_v6``. The files then change, because
-ML-KEM encapsulation and the signatures are random. The tests check the frozen files.
+ML-KEM encapsulation and the signatures are random.
 """
 
 from __future__ import annotations
 
 import base64
-import calendar
-import codecs
 import hashlib
 import hmac
 import importlib
-import ipaddress
 import json
 import os
-import re
 import struct
 import sys
-import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
+from email.utils import formatdate
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, x25519
-from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey, MLDSA87PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey, MLKEM1024PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -71,20 +69,13 @@ REFUSED_FIELDS = frozenset(
     }
 )
 METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
-TOKEN = frozenset(b"abcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~")
 MAX_HEAD_LEN = 48 * 1024
 MAX_CHUNK_LEN = 64 * 1024
-MAX_SEALED_CHUNK_LEN = MAX_CHUNK_LEN + 16  # with the AEAD tag
-MAX_WINDOW_LEN = 1 << 23  # RFC 9659, section 3
 PAST_S = 330
 FUTURE_S = 30
 
 
-class MalformedError(ValueError):
-    """The bytes do not follow the format."""
-
-
-# RFC 9000, section 16. A reader accepts a longer form than needed (RFC 9292, section 3).
+# RFC 9000, section 16: the shortest form.
 def varint(value: int) -> bytes:
     for size, tag in ((1, 0), (2, 0x40), (4, 0x80), (8, 0xC0)):
         if value < 1 << (8 * size - 2):
@@ -94,34 +85,6 @@ def varint(value: int) -> bytes:
 
 def vec(value: bytes) -> bytes:
     return varint(len(value)) + value
-
-
-class Reader:
-    def __init__(self, data: bytes) -> None:
-        self.data = data
-        self.at = 0
-
-    def done(self) -> bool:
-        return self.at == len(self.data)
-
-    def take(self, size: int) -> bytes:
-        if self.at + size > len(self.data):
-            raise MalformedError("short")
-        value = self.data[self.at : self.at + size]
-        self.at += size
-        return value
-
-    def varint(self) -> int:
-        if self.done():
-            raise MalformedError("short")
-        size = 1 << (self.data[self.at] >> 6)
-        return int.from_bytes(self.take(size), "big") & ((1 << (8 * size - 2)) - 1)
-
-    def vector(self) -> bytes:
-        return self.take(self.varint())
-
-    def rest(self) -> bytes:
-        return self.take(len(self.data) - self.at)
 
 
 # RFC 5869, with HMAC of the standard library.
@@ -178,22 +141,13 @@ def labeled_expand(suite: Suite, suite_id: bytes, prk: bytes, label: bytes, info
 
 
 # RFC 9180, section 4.1, for the RFC 9458 vectors.
-def _x25519_shared(suite: Suite, dh: bytes, enc: bytes, pk_r: bytes) -> bytes:
-    eae_prk = labeled_extract(suite, suite.kem_suite_id, b"", b"eae_prk", dh)
-    return labeled_expand(suite, suite.kem_suite_id, eae_prk, b"shared_secret", enc + pk_r, suite.n_secret)
-
-
 def x25519_encap(pk_r: bytes, sk_e: bytes) -> tuple[bytes, bytes]:
     ephemeral = x25519.X25519PrivateKey.from_private_bytes(sk_e)
     enc = ephemeral.public_key().public_bytes_raw()
     dh = ephemeral.exchange(x25519.X25519PublicKey.from_public_bytes(pk_r))
-    return _x25519_shared(RFC_SUITE, dh, enc, pk_r), enc
-
-
-def x25519_decap(sk_r: bytes, enc: bytes) -> bytes:
-    private = x25519.X25519PrivateKey.from_private_bytes(sk_r)
-    dh = private.exchange(x25519.X25519PublicKey.from_public_bytes(enc))
-    return _x25519_shared(RFC_SUITE, dh, enc, private.public_key().public_bytes_raw())
+    suite = RFC_SUITE
+    eae_prk = labeled_extract(suite, suite.kem_suite_id, b"", b"eae_prk", dh)
+    return labeled_expand(suite, suite.kem_suite_id, eae_prk, b"shared_secret", enc + pk_r, suite.n_secret), enc
 
 
 # MLKEM1024-P384: draft-ietf-hpke-pq-05 and draft-irtf-cfrg-concrete-hybrid-kems-04, as PROTOCOL.md gives them.
@@ -212,11 +166,11 @@ class HybridKey:
     @classmethod
     def from_seed(cls, seed: bytes) -> HybridKey:
         if len(seed) != 32:
-            raise MalformedError("seed")
+            raise ValueError("seed")
         expanded = hashlib.shake_256(seed).digest(112)
         scalar = int.from_bytes(expanded[64:], "big")
         if not 0 < scalar < P384_ORDER:
-            raise MalformedError("scalar")
+            raise ValueError("scalar")
         pq = MLKEM1024PrivateKey.from_seed_bytes(expanded[:64])
         traditional = ec.derive_private_key(scalar, ec.SECP384R1())
         public = pq.public_key().public_bytes_raw() + _point(traditional.public_key())
@@ -230,7 +184,7 @@ def _point(key: ec.EllipticCurvePublicKey) -> bytes:
 def _p384(encoded: bytes) -> ec.EllipticCurvePublicKey:
     # Only the uncompressed form. from_encoded_point checks that the point is on the curve.
     if len(encoded) != POINT_LEN or encoded[0] != 4:
-        raise MalformedError("point")
+        raise ValueError("point")
     return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP384R1(), encoded)
 
 
@@ -240,7 +194,7 @@ def _combine(pq_secret: bytes, ec_secret: bytes, ec_ct: bytes, ec_pk: bytes) -> 
 
 def hybrid_encap(public: bytes) -> tuple[bytes, bytes]:
     if len(public) != PUBLIC_KEY_LEN:
-        raise MalformedError("public key")
+        raise ValueError("public key")
     pq_secret, pq_ct = MLKEM1024PublicKey.from_public_bytes(public[:PQ_LEN]).encapsulate()
     ephemeral = ec.generate_private_key(ec.SECP384R1())
     ec_secret = ephemeral.exchange(ec.ECDH(), _p384(public[PQ_LEN:]))
@@ -250,7 +204,7 @@ def hybrid_encap(public: bytes) -> tuple[bytes, bytes]:
 
 def hybrid_decap(key: HybridKey, enc: bytes) -> bytes:
     if len(enc) != PUBLIC_KEY_LEN:
-        raise MalformedError("enc")
+        raise ValueError("enc")
     pq_secret = key.pq.decapsulate(enc[:PQ_LEN])
     ec_secret = key.ec.exchange(ec.ECDH(), _p384(enc[PQ_LEN:]))
     return _combine(pq_secret, ec_secret, enc[PQ_LEN:], key.public[PQ_LEN:])
@@ -273,18 +227,13 @@ class Context:
         self.seq += 1
         return ciphertext
 
-    def open(self, aad: bytes, ciphertext: bytes) -> bytes:
-        plaintext = AESGCM(self.key).decrypt(self._nonce(), ciphertext, aad)
-        self.seq += 1
-        return plaintext
-
     def export(self, exporter_context: bytes, size: int) -> bytes:
         return labeled_expand(self.suite, self.suite.suite_id, self.exporter_secret, b"sec", exporter_context, size)
 
 
 def key_schedule(suite: Suite, shared_secret: bytes, info: bytes, psk: bytes = b"", psk_id: bytes = b"") -> Context:
     if bool(psk) != bool(psk_id):
-        raise MalformedError("PSK inputs")
+        raise ValueError("PSK inputs")
     mode = 1 if psk else 0
     sid = suite.suite_id
     context = (
@@ -314,49 +263,10 @@ def request_header(key_id: int, suite: Suite, psk_id: bytes | None) -> bytes:
     return header if psk_id is None else header + vec(psk_id)
 
 
-# chunked-08, section 6.1. ``check=False`` makes bad vectors only.
-def seal_chunks(context: Context, plaintexts: list[bytes], *, check: bool = True) -> list[bytes]:
+# chunked-08, section 6.1.
+def seal_chunks(context: Context, plaintexts: list[bytes]) -> list[bytes]:
     *middle, last = plaintexts
-    chunks: list[bytes] = []
-    for plaintext in middle:
-        if check and not plaintext:
-            raise MalformedError("empty non-final chunk")
-        chunks.append(vec(context.seal(b"", plaintext)))
-    return [*chunks, varint(0) + context.seal(b"final", last)]
-
-
-def next_chunk(reader: Reader) -> tuple[bool, bytes]:
-    """Read one (final, ciphertext) pair. The final chunk runs to the end of the body (chunked-08, section 4)."""
-    size = reader.varint()
-    final = size == 0
-    ciphertext = reader.rest() if final else reader.take(size)
-    if len(ciphertext) > MAX_SEALED_CHUNK_LEN:
-        raise MalformedError("chunk too large")
-    return final, ciphertext
-
-
-def split_chunks(body: bytes) -> list[tuple[bool, bytes]]:
-    """Split a body into (final, ciphertext) pairs."""
-    reader, chunks = Reader(body), list[tuple[bool, bytes]]()
-    while True:
-        final, ciphertext = next_chunk(reader)
-        chunks.append((final, ciphertext))
-        if final:
-            return chunks
-
-
-def checked_chunk(final: bool, plaintext: bytes) -> bytes:  # noqa: FBT001
-    """chunked-08, section 6: a non-final chunk with no data is a decryption error."""
-    if not final and not plaintext:
-        raise MalformedError("empty non-final chunk")
-    return plaintext
-
-
-def open_chunks(context: Context, body: bytes) -> list[bytes]:
-    return [
-        checked_chunk(final, context.open(b"final" if final else b"", ciphertext))
-        for final, ciphertext in split_chunks(body)
-    ]
+    return [*(vec(context.seal(b"", part)) for part in middle), varint(0) + context.seal(b"final", last)]
 
 
 # RFC 9458, section 4.4, and chunked-08, section 6.2.
@@ -382,39 +292,15 @@ class ResponseKeys:
     def chunk_nonce(self, index: int) -> bytes:
         return bytes(a ^ b for a, b in zip(self.nonce, index.to_bytes(len(self.nonce), "big"), strict=True))
 
-    def seal(self, plaintexts: list[bytes], *, check: bool = True) -> list[bytes]:
+    def seal(self, plaintexts: list[bytes]) -> list[bytes]:
         *middle, last = plaintexts
-        out: list[bytes] = []
-        for index, plaintext in enumerate(middle):
-            if check and not plaintext:
-                raise MalformedError("empty non-final chunk")
-            out.append(vec(AESGCM(self.key).encrypt(self.chunk_nonce(index), plaintext, b"")))
-        return [*out, varint(0) + AESGCM(self.key).encrypt(self.chunk_nonce(len(middle)), last, b"final")]
-
-    def open(self, body: bytes) -> list[bytes]:
-        return [
-            checked_chunk(
-                final, AESGCM(self.key).decrypt(self.chunk_nonce(index), ciphertext, b"final" if final else b"")
-            )
-            for index, (final, ciphertext) in enumerate(split_chunks(body))
-        ]
+        key = AESGCM(self.key)
+        chunks = [vec(key.encrypt(self.chunk_nonce(index), part, b"")) for index, part in enumerate(middle)]
+        return [*chunks, varint(0) + key.encrypt(self.chunk_nonce(len(middle)), last, b"final")]
 
 
 # RFC 9292. The writer uses the indeterminate-length form with no padding.
 Fields = list[tuple[str, str]]
-
-
-@dataclass
-class Message:
-    fields: Fields
-    content: bytes = b""
-    trailers: Fields = field(default_factory=list[tuple[str, str]])
-    method: str = ""
-    scheme: str = ""
-    authority: str = ""
-    path: str = ""
-    status: int = 0
-    informational: list[tuple[int, Fields]] = field(default_factory=list[tuple[int, Fields]])
 
 
 def _field_section(fields: Fields) -> bytes:
@@ -432,7 +318,7 @@ def response_head(status: int, fields: Fields) -> bytes:
 
 def content_chunk(data: bytes) -> bytes:
     if not data:
-        raise MalformedError("empty content chunk")
+        raise ValueError("empty content chunk")
     return vec(data)
 
 
@@ -454,237 +340,8 @@ def encode_known_request(method: str, authority: str, path: str, fields: Fields,
     return varint(0) + control + vec(section) + vec(content) + vec(b"")
 
 
-def _read_fields(reader: Reader, *, known: bool, may_end: bool = True) -> Fields:
-    if reader.done():
-        if not may_end:
-            raise MalformedError("the chunk cuts the head")
-        return []  # truncated: RFC 9292, section 3.8
-    section = Reader(reader.vector()) if known else reader
-    fields: Fields = []
-    while not section.done():
-        name_len = section.varint()
-        if name_len == 0:
-            if known:
-                raise MalformedError("empty field name")
-            return fields
-        name = section.take(name_len)
-        fields.append((name.decode("latin-1"), section.vector().decode("latin-1")))
-    if not known:
-        raise MalformedError("field section has no end")
-    return fields
-
-
-def _read_head(reader: Reader, *, may_end: bool = True) -> tuple[Message, bool]:
-    """Read the control data and the header section of either form. Return the message and whether its form is known."""
-    framing = reader.varint()
-    if framing > 3:
-        raise MalformedError("framing indicator")
-    known = framing in (0, 1)
-    message = Message(fields=[])
-    if framing in (0, 2):
-        message.method, message.scheme, message.authority, message.path = (
-            reader.vector().decode("latin-1") for _ in range(4)
-        )
-    else:
-        while True:
-            status = reader.varint()
-            if 100 <= status < 200:
-                message.informational.append((status, _read_fields(reader, known=known, may_end=False)))
-                continue
-            if not 200 <= status < 600:
-                raise MalformedError("status")
-            message.status = status
-            break
-    message.fields = _read_fields(reader, known=known, may_end=may_end)
-    return message, known
-
-
-def decode(data: bytes) -> Message:
-    """Read one Binary HTTP message of either form, with truncation and padding (RFC 9292, section 3)."""
-    reader = Reader(data)
-    message, known = _read_head(reader)
-    if not reader.done():
-        if known:
-            message.content = reader.vector()
-        else:
-            parts: list[bytes] = []
-            while (size := reader.varint()) != 0:
-                parts.append(reader.take(size))
-            message.content = b"".join(parts)
-    message.trailers = _read_fields(reader, known=known)
-    if any(reader.rest()):
-        raise MalformedError("padding")
-    return message
-
-
-def decode_head(chunk: bytes, *, final: bool, request: bool, channel: bool = False) -> Message:
-    """Read the head of a message from its chunk 0. Only a message with no later chunk can end before its fields."""
-    reader = Reader(chunk)
-    message, known = _read_head(reader, may_end=final)
-    if bool(message.status) == request:
-        raise MalformedError("framing indicator")
-    if channel and (known or not reader.done()):
-        raise MalformedError("chunk 0 of a socket holds the head only, in the indeterminate-length form")
-    if reader.at > MAX_HEAD_LEN:
-        raise MalformedError("head too large")
-    return message
-
-
-# The checks of this format on the message inside (PROTOCOL.md).
-def check_fields(fields: Fields, *, connect: bool) -> None:
-    seen_regular = False
-    for name, value in fields:
-        if name.startswith(":"):
-            if not connect or name != ":protocol" or seen_regular:
-                raise MalformedError("pseudo-field")
-            continue
-        seen_regular = True
-        if not name or any(byte not in TOKEN for byte in name.encode()) or name in REFUSED_FIELDS:
-            raise MalformedError("field name")
-        if value != value.strip(" \t") or any(not (char == "\t" or " " <= char <= "~") for char in value):
-            raise MalformedError("field value")
-
-
-def values(fields: Fields, name: str) -> list[str]:
-    return [value for field_name, value in fields if field_name == name]
-
-
-def app_fields(fields: Fields) -> Fields:
-    """The fields that the app gets: after zstd, without the two that describe the coded content."""
-    if not values(fields, "content-encoding"):
-        return fields
-    return [(name, value) for name, value in fields if name not in ("content-encoding", "content-length")]
-
-
-_SUB_DELIMS = r"!$&'()*+,;="
-_REG_NAME = re.compile(rf"[A-Za-z0-9\-._~{_SUB_DELIMS}]+")  # with no percent escape
-_IP_FUTURE = re.compile(rf"[vV][0-9A-Fa-f]+\.[A-Za-z0-9\-._~{_SUB_DELIMS}:]+")
-
-
-def origin(authority: str) -> tuple[str, int]:
-    """Check an authority (RFC 3986, section 3.2, and the stricter rules of PROTOCOL.md).
-
-    Return its host and port in the normal form of RFC 9110, section 4.2.3: without case, with port 443 as the default.
-    """
-    literal = re.fullmatch(r"\[([^\[\]]*)\](?::([0-9]+))?", authority)
-    named = re.fullmatch(r"([^:\[\]]+)(?::([0-9]+))?", authority)
-    match = literal or named
-    if match is None or int(match[2] or 0) > 65535:
-        raise MalformedError("authority")
-    host = match[1]
-    try:
-        if literal:
-            if not _IP_FUTURE.fullmatch(host):
-                if "%" in host:
-                    raise MalformedError("zone in an address")
-                host = ipaddress.IPv6Address(host).compressed
-        elif not _REG_NAME.fullmatch(host):
-            raise MalformedError("authority")
-        elif set(host) <= set("0123456789.") and len(host.split(".")) == 4:
-            ipaddress.IPv4Address(host)  # it refuses a leading zero
-    except ipaddress.AddressValueError as error:
-        raise MalformedError("address") from error
-    return host.lower(), int(match[2] or 443)
-
-
-def check_path(method: str, path: str) -> None:
-    if path == "*" and method == "OPTIONS":
-        return
-    if not path.startswith("/") or not re.fullmatch(r"(?:[!-~](?<![%#\\])|%[0-9A-Fa-f]{2})+", path):
-        raise MalformedError("path")
-    before_query = path.partition("?")[0]
-    if re.search(r"%2[Ff]", before_query):
-        raise MalformedError("encoded slash")
-    try:
-        decoded = re.sub(rb"%([0-9A-Fa-f]{2})", lambda m: bytes([int(m[1], 16)]), before_query.encode()).decode()
-    except UnicodeDecodeError as error:
-        raise MalformedError("path is not UTF-8") from error
-    if any(char < " " or char in "\x7f\\" for char in decoded):
-        raise MalformedError("control byte or backslash in the path")
-    if {".", ".."} & set(decoded.split("/")):
-        raise MalformedError("dot segment")
-
-
-def check_request_head(head: Message, *, channel: bool) -> None:
-    """Step 3: all that the head alone shows."""
-    if head.scheme != "https":
-        raise MalformedError("scheme")
-    if (head.method == "CONNECT") != channel or (not channel and head.method not in METHODS):
-        raise MalformedError("method")
-    origin(head.authority)
-    check_path(head.method, head.path)
-    check_fields(head.fields, connect=channel)
-    if len(values(head.fields, "date")) != 1:
-        raise MalformedError("date")
-    if channel:
-        if values(head.fields, ":protocol") != ["websocket"]:  # RFC 8441, section 4: single valued
-            raise MalformedError("protocol")
-        if len(values(head.fields, "sec-websocket-version")) != 1:
-            raise MalformedError("sec-websocket-version")
-        if values(head.fields, "content-length") or values(head.fields, "content-encoding"):
-            raise MalformedError("a socket has no content-length and no content coding")
-    check_content_fields(head.fields)
-
-
-def check_content_fields(fields: Fields) -> None:
-    """The one content coding, and the form of content-length: one decimal with no leading zero."""
-    codings, lengths = values(fields, "content-encoding"), values(fields, "content-length")
-    if codings and [coding.lower() for coding in codings] != ["zstd"]:  # RFC 9110, section 8.4.1: without case
-        raise MalformedError("content coding")
-    if lengths and (len(lengths) != 1 or not re.fullmatch(r"0|[1-9][0-9]*", lengths[0])):
-        raise MalformedError("content-length")
-
-
-def read_content(message: Message) -> bytes:
-    """Check the content against its fields, and decode it."""
-    lengths = values(message.fields, "content-length")
-    if lengths and int(lengths[0]) != len(message.content):
-        raise MalformedError("content-length")
-    if not values(message.fields, "content-encoding"):
-        return message.content
-    frames = zstd_frames(message.content)
-    if not frames:
-        raise MalformedError("no zstd frame")
-    return b"".join(zstd_decode(frame) for frame in frames)
-
-
 # RFC 8878, sections 3.1.1 and 3.1.2.
 _ZSTD_MAGIC = bytes.fromhex("28b52ffd")
-
-
-def zstd_frames(data: bytes) -> list[bytes]:
-    """Split content into zstd frames. Refuse a skippable frame, a dictionary, and a window over 8 MiB."""
-    reader, frames = Reader(data), list[bytes]()
-    while not reader.done():
-        start = reader.at
-        if reader.take(4) != _ZSTD_MAGIC:
-            raise MalformedError("not a zstd frame")
-        descriptor = reader.take(1)[0]
-        single = bool(descriptor & 0x20)
-        window = 0
-        if not single:
-            exponent, mantissa = divmod(reader.take(1)[0], 8)
-            window = (1 << (10 + exponent)) + (1 << (10 + exponent)) // 8 * mantissa
-        dictionary = reader.take((0, 1, 2, 4)[descriptor & 3])
-        size_len = (1 if single else 0, 2, 4, 8)[descriptor >> 6]
-        size = int.from_bytes(reader.take(size_len), "little") + (256 if size_len == 2 else 0)
-        if any(dictionary) or (size if single else window) > MAX_WINDOW_LEN:
-            raise MalformedError("dictionary or window")
-        last = 0
-        while not last:
-            header = int.from_bytes(reader.take(3), "little")
-            last, kind, block_len = header & 1, header >> 1 & 3, header >> 3
-            reader.take(1 if kind == 1 else block_len)
-        reader.take(4 if descriptor & 4 else 0)
-        frames.append(data[start : reader.at])
-    return frames
-
-
-def zstd_decode(frame: bytes) -> bytes:
-    try:
-        return zstd.decompress(frame)
-    except zstd.ZstdError as error:
-        raise MalformedError("zstd") from error
 
 
 def zstd_raw_frame(data: bytes, *, window_descriptor: int | None = None, sized: bool = False) -> bytes:
@@ -705,44 +362,9 @@ def zstd_rle_frame(blocks: int) -> bytes:
     return _ZSTD_MAGIC + bytes([0xA0]) + (blocks * block_len).to_bytes(4, "little") + b"\x00".join([*headers, b""])
 
 
-_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-
-
 def http_date(unix_s: int) -> str:
-    """IMF-fixdate of RFC 9110, section 5.6.7, with fixed English names."""
-    t = time.gmtime(unix_s)
-    clock = f"{t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d}"
-    return f"{_DAYS[t.tm_wday]}, {t.tm_mday:02d} {_MONTHS[t.tm_mon - 1]} {t.tm_year} {clock} GMT"
-
-
-_CLOCK = r"([0-9]{2}):([0-9]{2}):([0-9]{2})"
-_MONTH = "|".join(_MONTHS)
-_DATE_FORMS = (
-    # Each gives day, month, year and the clock, by name.
-    rf"(?:{'|'.join(_DAYS)}), (?P<d>[0-9]{{2}}) (?P<m>{_MONTH}) (?P<y>[0-9]{{4}}) (?P<c>{_CLOCK}) GMT",
-    r"(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day, "
-    rf"(?P<d>[0-9]{{2}})-(?P<m>{_MONTH})-(?P<y>[0-9]{{2}}) (?P<c>{_CLOCK}) GMT",
-    rf"(?:{'|'.join(_DAYS)}) (?P<m>{_MONTH}) (?P<d>[0-9 ][0-9]) (?P<c>{_CLOCK}) (?P<y>[0-9]{{4}})",
-)
-
-
-def parse_http_date(text: str, now: int) -> int:
-    """Read the three forms of RFC 9110, section 5.6.7. Raise MalformedError for anything else."""
-    match = next(filter(None, (re.fullmatch(form, text) for form in _DATE_FORMS)), None)
-    if match is None:
-        raise MalformedError("date")
-    day, month, year = int(match["d"]), _MONTHS.index(match["m"]) + 1, int(match["y"])
-    if len(match["y"]) == 2:  # rfc850-date: a date over 50 years ahead is in the past century
-        year += 2000
-        if year > time.gmtime(now).tm_year + 50:
-            year -= 100
-    hour, minute, second = (int(part) for part in match["c"].split(":"))
-    if year < 1970 or not 1 <= day <= calendar.monthrange(year, month)[1] or max(minute, second) > 59 or hour > 23:
-        raise MalformedError("date")
-    if not text.startswith(_DAYS[calendar.weekday(year, month, day)]):
-        raise MalformedError("day name")
-    return calendar.timegm((year, month, day, hour, minute, second, 0, 0, 0))
+    """IMF-fixdate of RFC 9110, section 5.6.7."""
+    return formatdate(unix_s, usegmt=True)
 
 
 # RFC 6455, section 5.2. Client frames carry a mask key (section 5.3).
@@ -761,234 +383,8 @@ def ws_close(code: int, reason: bytes, mask: bytes | None) -> bytes:
     return ws_frame(8, code.to_bytes(2, "big") + reason, mask)
 
 
-def ws_unframe(data: bytes, *, from_client: bool) -> tuple[int, bool, bytes]:
-    """Read exactly one frame. Return its opcode, its FIN bit, and its clear payload."""
-    reader = Reader(data)
-    first, second = reader.take(2)
-    opcode, fin, size = first & 0x0F, bool(first & 0x80), second & 0x7F
-    if first & 0x70 or opcode not in (0, 1, 2, 8, 9, 10):
-        raise MalformedError("frame")
-    if size >= 126:
-        width = 2 if size == 126 else 8
-        size = int.from_bytes(reader.take(width), "big")
-        if size < (126 if width == 2 else 1 << 16):  # section 5.2: the shortest length form
-            raise MalformedError("frame length")
-    if opcode >= 8 and (not fin or size > 125):  # section 5.5
-        raise MalformedError("control frame")
-    # Section 5.1: a client masks each frame, and a server masks none.
-    if bool(second & 0x80) != from_client:
-        raise MalformedError("mask")
-    mask = reader.take(4) if from_client else None
-    payload = reader.take(size)
-    if not reader.done():
-        raise MalformedError("more than one frame")
-    payload = payload if mask is None else _masked(payload, mask)
-    if opcode == 8:
-        check_close(payload)
-    return opcode, fin, payload
-
-
-def check_close(payload: bytes) -> None:
-    """Section 5.5.1: no body, or a code of section 7.4 that an endpoint can send and a UTF-8 reason."""
-    code = int.from_bytes(payload[:2], "big")
-    known = 1000 <= code <= 1014 and code not in (1004, 1005, 1006)  # 1012 to 1014 are in the IANA registry
-    if payload and (len(payload) == 1 or not (known or 3000 <= code <= 4999)):
-        raise MalformedError("close code")
-    try:
-        payload[2:].decode()
-    except UnicodeDecodeError as error:
-        raise MalformedError("close reason") from error
-
-
-class TextError(MalformedError):
-    """A text message that is not UTF-8: Close 1007 (RFC 6455, sections 7.4.1 and 8.1). Each other fault is 1002."""
-
-
-class SocketReader:
-    """The chunks after chunk 0 in one direction of a socket: one frame each, and the Close frame in the final one."""
-
-    def __init__(self, *, from_client: bool) -> None:
-        self.from_client = from_client
-        self.in_message = False
-        self.ended = False
-        self.text: codecs.IncrementalDecoder | None = None  # of the text message that is open
-
-    def read(self, plaintext: bytes, *, final: bool) -> tuple[int, bool, bytes]:
-        reader = Reader(plaintext)
-        frame = ws_unframe(reader.vector(), from_client=self.from_client)
-        opcode, fin, payload = frame
-        if final and (reader.varint(), reader.varint()) != (0, 0):
-            raise MalformedError("the end of the content, then no trailers")
-        if not reader.done():
-            raise MalformedError("more than one content chunk, or padding")
-        if self.ended or (opcode == 8) != final:
-            raise MalformedError("the Close frame and the final chunk go together")
-        if opcode < 8:  # section 5.4: a continuation follows a frame with no FIN, and nothing else does
-            if (opcode == 0) != self.in_message:
-                raise MalformedError("fragment")
-            self.in_message = not fin
-            if opcode:
-                self.text = codecs.getincrementaldecoder("utf-8")() if opcode == 1 else None
-            if self.text:
-                try:
-                    self.text.decode(payload, final=fin)
-                except UnicodeDecodeError as error:
-                    raise TextError("text") from error
-        self.ended = final
-        return frame
-
-
-# The server steps of PROTOCOL.md, in their order.
-@dataclass(frozen=True)
-class Reply:
-    """An encapsulated reply: a Binary HTTP response in one final chunk (RFC 9458, section 5.2)."""
-
-    context: Context
-    label: bytes
-    enc: bytes
-    status: int
-    fields: Fields
-    content: bytes = b""
-
-    def seal(self, response_nonce: bytes) -> bytes:
-        keys = ResponseKeys.derive(self.context, self.label, self.enc, response_nonce)
-        return response_nonce + b"".join(keys.seal([encode_response(self.status, self.fields, self.content)]))
-
-
-@dataclass(frozen=True)
-class Admitted:
-    """A request that passed the steps: for a socket the head only, and the context that opens the later chunks."""
-
-    context: Context
-    head: Message  # with the fields that the app gets
-    content: bytes = b""
-
-
 # The content of the date refusal, byte for byte: the two members of RFC 9458, section 6.5.2, in that order.
 DATE_PROBLEM = f'{{"type":"{PROBLEM_DATE}","title":"date field in request outside of acceptable range"}}'.encode()
-
-
-@dataclass
-class Server:
-    """The result is ("plain", status), ("close", outer code) on a socket, or ("encapsulated", Reply).
-
-    A request that passes gives ("admitted", Admitted).
-    """
-
-    keys: dict[int, HybridKey]
-    psks: dict[bytes, bytes]
-    authority: str | None = None
-    replay: set[bytes] = field(default_factory=set[bytes])
-
-    def accept(self, body: bytes, now: int, *, channel: bool = False) -> tuple[str, object]:  # noqa: PLR0911, PLR0912
-        """Read an HTTP body, or the first message of a socket."""
-
-        def plain(status: int) -> tuple[str, object]:
-            return ("close", 4400 if status == 400 else 4422) if channel else ("plain", status)
-
-        # Step 1: hdr, enc and chunk 0 only. A streaming server has not read the later chunks yet.
-        reader = Reader(body)
-        try:
-            key_id = reader.take(1)[0]
-            ids = reader.take(6)
-            psk_id = reader.vector()
-            if not 1 <= len(psk_id) <= 255:
-                raise MalformedError("PSK ID")
-            header = body[: reader.at]  # as sent, with the varint width of the client
-            enc = reader.take(PUBLIC_KEY_LEN)
-            final, ciphertext = next_chunk(reader)
-            rest = reader.rest()
-            if channel and rest:
-                raise MalformedError("one outer message holds one chunk")
-        except MalformedError:
-            return plain(400)
-        # Step 2.
-        key, psk = self.keys.get(key_id), self.psks.get(psk_id)
-        if key is None or psk is None or ids != SUITE.ids:
-            return plain(422)
-        label = CHANNEL_REQUEST_LABEL if channel else REQUEST_LABEL
-        try:
-            context = key_schedule(SUITE, hybrid_decap(key, enc), label + b"\x00" + header, psk, psk_id)
-            first = checked_chunk(final, context.open(b"final" if final else b"", ciphertext))
-        except (MalformedError, InvalidTag, ValueError):
-            return plain(422)
-        response_label = CHANNEL_RESPONSE_LABEL if channel else RESPONSE_LABEL
-
-        def reply(status: int, fields: Fields, content: bytes = b"") -> tuple[str, object]:
-            return "encapsulated", Reply(context, response_label, enc, status, fields, content)
-
-        # Step 3: the head in chunk 0.
-        try:
-            head = decode_head(first, final=final, request=True, channel=channel)
-            check_request_head(head, channel=channel)
-            if channel and final:
-                raise MalformedError("a socket request goes on after chunk 0")
-        except MalformedError:
-            return reply(400, [])
-        if channel and values(head.fields, "sec-websocket-version") != ["13"]:
-            # RFC 6455, section 4.4: name the version that the server supports.
-            return reply(400, [("sec-websocket-version", "13")])
-        # Step 4.
-        try:
-            issued = parse_http_date(values(head.fields, "date")[0], now)
-        except MalformedError:
-            issued = None
-        if issued is None or not (issued <= now + FUTURE_S and now < issued + PAST_S):
-            return reply(400, [("date", http_date(now)), ("content-type", "application/problem+json")], DATE_PROBLEM)
-        # Step 5.
-        replay_id = hashlib.sha256(enc).digest()
-        if replay_id in self.replay:
-            return reply(409, [])
-        self.replay.add(replay_id)
-        # Step 6.
-        if self.authority is not None and origin(head.authority) != origin(self.authority):
-            return reply(421, [])
-        if channel:
-            return "admitted", Admitted(context, head)
-        # Step 7: the later chunks, the final chunk, and the whole message.
-        try:
-            later = [
-                checked_chunk(is_final, context.open(b"final" if is_final else b"", sealed))
-                for is_final, sealed in ([] if final else split_chunks(rest))
-            ]
-            message = decode(first + b"".join(later))
-            if message.trailers:
-                raise MalformedError("trailers")
-            content = read_content(message)
-            return "admitted", Admitted(context, replace(head, fields=app_fields(head.fields)), content)
-        except (MalformedError, InvalidTag):
-            return reply(400, [])
-
-
-# The client side of PROTOCOL.md.
-def read_reply(keys: ResponseKeys, body: bytes, method: str) -> tuple[Message, bytes, bool]:
-    """Read the bytes after response_nonce, or raise.
-
-    Return the reply as the app gets it, its decoded content, and whether it is SSE.
-    """
-    chunks = split_chunks(body)
-    plaintexts = keys.open(body)
-    head = decode_head(plaintexts[0], final=chunks[0][0], request=False)
-    message = decode(b"".join(plaintexts))
-    if message.trailers:
-        raise MalformedError("trailers")
-    check_fields(head.fields, connect=False)
-    for _, fields in head.informational:
-        check_fields(fields, connect=False)
-        if values(fields, "content-length"):  # RFC 9110, section 8.6
-            raise MalformedError("content-length in an informational response")
-    lengths, status = values(head.fields, "content-length"), head.status
-    media_types = [value.partition(";")[0].strip(" \t").lower() for value in values(head.fields, "content-type")]
-    if len(media_types) > 1:
-        raise MalformedError("two content-type fields")
-    sse = media_types == ["text/event-stream"] and status == 200 and method != "HEAD" and not lengths
-    check_content_fields(head.fields)
-    if method == "HEAD" or status in (204, 205, 304):
-        allowed = {204: [], 205: ["0"]}.get(status, lengths)
-        if message.content or values(head.fields, "content-encoding") or not set(lengths) <= set(allowed):
-            raise MalformedError("a reply with no content")
-        return message, b"", sse
-    return replace(message, fields=app_fields(message.fields)), read_content(message), sse
 
 
 # RFC 10073: id-MLDSA87-ECDSA-P384-SHA512.
@@ -1002,35 +398,15 @@ def root_private(pem: str) -> tuple[MLDSA87PrivateKey, ec.EllipticCurvePrivateKe
     inner = der[-96:]
     seed, sec1 = inner[:32], inner[32:]
     if sec1[5:7] != b"\x04\x30":
-        raise MalformedError("root key")
+        raise ValueError("root key")
     scalar = int.from_bytes(sec1[7:55], "big")
     return MLDSA87PrivateKey.from_seed_bytes(seed), ec.derive_private_key(scalar, ec.SECP384R1())
-
-
-def root_public(pem: str) -> tuple[MLDSA87PublicKey, ec.EllipticCurvePublicKey]:
-    raw = pem_body(pem)[-(2592 + POINT_LEN) :]
-    return MLDSA87PublicKey.from_public_bytes(raw[:2592]), _p384(raw[2592:])
 
 
 def sign_record(fields: bytes, pem: str) -> bytes:
     pq, traditional = root_private(pem)
     message = composite_message(fields, KEY_RECORD_CONTEXT)
     return pq.sign(message, SIGNATURE_LABEL) + traditional.sign(message, ec.ECDSA(hashes.SHA384()))
-
-
-def verify_record(record: bytes, pem: str) -> tuple[bytes, int, int]:
-    """Check the signature and return (key_config, expires_at, use_for_s)."""
-    if record[:5] != b"HHKD\x04":
-        raise MalformedError("record")
-    config_len = 1 + 2 + PUBLIC_KEY_LEN + 2 + 4
-    signed_len = 5 + config_len + 8 + 4
-    signed, signature = record[:signed_len], record[signed_len:]
-    pq, traditional = root_public(pem)
-    message = composite_message(signed, KEY_RECORD_CONTEXT)
-    pq.verify(signature[:4627], message, SIGNATURE_LABEL)
-    traditional.verify(signature[4627:], message, ec.ECDSA(hashes.SHA384()))
-    expires_at, use_for_s = struct.unpack(">QI", signed[5 + config_len :])
-    return signed[5 : 5 + config_len], expires_at, use_for_s
 
 
 def pem_body(text: str) -> bytes:
@@ -1061,18 +437,20 @@ def _fields_json(fields: Fields) -> list[list[str]]:
     return [[name, value] for name, value in fields]
 
 
-def _exchange(
+def exchange(
     key: HybridKey,
     request_plaintexts: list[bytes],
     response_plaintexts: list[bytes],
     *,
     channel: bool = False,
+    encap: tuple[bytes, bytes] | None = None,
     response_nonce: bytes | None = None,
 ) -> dict[str, object]:
+    """Seal one case of protocol-v6.json. Its shared secret with its enc, and its response nonce, give it again."""
     header = request_header(KEY_ID, SUITE, PSK_ID)
     label = CHANNEL_REQUEST_LABEL if channel else REQUEST_LABEL
     info = label + b"\x00" + header
-    shared_secret, enc = hybrid_encap(key.public)
+    shared_secret, enc = encap or hybrid_encap(key.public)
     sender = key_schedule(SUITE, shared_secret, info, PSK, PSK_ID)
     request_chunks = seal_chunks(sender, request_plaintexts)
     nonce = response_nonce or os.urandom(32)
@@ -1131,7 +509,7 @@ def _sse_case(key: HybridKey, name: str, date: str, events: list[bytes], frames:
     request = encode_request("GET", AUTHORITY, "/v6/events", fields, b"")
     # With no event, one empty frame: zstd content has one or more frames (RFC 8878, section 3).
     end = END if frames else content_chunk(zstd.compress(b"", level=3)) + END
-    return case | _exchange(key, [request], [*plaintexts, end])
+    return case | exchange(key, [request], [*plaintexts, end])
 
 
 def _zstd_events(events: list[bytes]) -> list[bytes]:
@@ -1163,7 +541,7 @@ def make_vectors(keys: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         "content": _hex(body),
     }
     case["response"] = {"status": 201, "fields": _fields_json(reply_fields), "content": _hex(reply)}
-    case |= _exchange(key, [request], [response])
+    case |= exchange(key, [request], [response])
     cases.append(case)
 
     # An upload in three chunks, with a zstd body: the head, one content chunk, and the final chunk.
@@ -1183,7 +561,7 @@ def make_vectors(keys: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         "decoded_content": _hex(upload),
     }
     case["response"] = {"status": 204, "fields": [], "content": ""}
-    case |= _exchange(key, plaintexts, [response])
+    case |= exchange(key, plaintexts, [response])
     cases.append(case)
 
     # An SSE reply: one zstd frame for each event, in its own chunk. The final chunk only ends the message.
@@ -1223,7 +601,7 @@ def make_vectors(keys: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
         "fields": _fields_json(reply_fields),
         "frames": [_hex(frame) for frame in server_frames],
     }
-    case |= _exchange(key, client, server, channel=True)
+    case |= exchange(key, client, server, channel=True)
     cases.append(case)
 
     protocol = {
@@ -1274,11 +652,14 @@ def _sealed_messages(
     return [header + enc + first, *later]
 
 
+def _without_length(chunk: bytes) -> bytes:
+    """Drop the varint in front of a sealed chunk."""
+    return chunk[1 << (chunk[0] >> 6) :]
+
+
 def _as_final(sealed: bytes, start: int = 0) -> bytes:
     """Mark a sealed chunk as the final one, as an attacker who cuts a message can. It starts at ``start``."""
-    reader = Reader(sealed[start:])
-    reader.varint()
-    return sealed[:start] + varint(0) + reader.rest()
+    return sealed[:start] + varint(0) + _without_length(sealed[start:])
 
 
 def _wide(value: int) -> bytes:
@@ -1291,20 +672,66 @@ REFUSAL_NONCE = bytes(range(32))
 CONNECT_FIELDS = [(":protocol", "websocket"), ("date", http_date(NOW)), ("sec-websocket-version", "13")]
 
 
-def _filled(make: Callable[[str], bytes], size: int) -> bytes:
-    """Make a message of exactly ``size`` bytes with a text of the right length."""
+def _filler(make: Callable[[str], bytes], size: int) -> str:
+    """Give the text that makes a message of exactly ``size`` bytes."""
     guess = size // 2 + 20_000  # any length with the same varint width
-    return make("a" * (guess + size - len(make("a" * guess))))
+    return "a" * (guess + size - len(make("a" * guess)))
+
+
+def _filled(make: Callable[[str], bytes], size: int) -> bytes:
+    return make(_filler(make, size))
+
+
+# The results of a request, for the table.
+def _plain(status: int) -> dict[str, Any]:
+    return {"result": "plain", "status": status}
+
+
+def _closed(code: int) -> dict[str, Any]:
+    return {"result": "close", "close_code": code}
+
+
+def _refused(status: int, *fields: tuple[str, str], content: bytes = b"") -> dict[str, Any]:
+    reply = {"fields": _fields_json([*fields]), "content": _hex(content)}
+    return {"result": "encapsulated", "status": status, "reply": reply}
+
+
+def _bad_date(now: int = NOW) -> dict[str, Any]:
+    problem = ("content-type", "application/problem+json")
+    return _refused(400, ("date", http_date(now)), problem, content=DATE_PROBLEM) | {"now": now}
+
+
+def _admitted(
+    fields: Fields | None = None,
+    content: bytes = b"",
+    *,
+    method: str = "GET",
+    authority: str = AUTHORITY,
+    path: str = "/v6/items",
+) -> dict[str, Any]:
+    """What the app gets."""
+    request: dict[str, object] = {"method": method, "authority": authority, "path": path}
+    request["fields"] = _fields_json(fields or [("date", http_date(NOW))])
+    request["decoded_content_sha256"] = hashlib.sha256(content).hexdigest()
+    return {"result": "admitted", "request": request}
+
+
+def _seal_refusal(key: HybridKey, request: bytes, status: int, reply: dict[str, Any], *, channel: bool) -> bytes:
+    """Seal the reply that refuses a request. Its keys come from the enc of the request."""
+    header = request_header(KEY_ID, SUITE, PSK_ID)
+    enc = request[len(header) :][:PUBLIC_KEY_LEN]
+    label = CHANNEL_REQUEST_LABEL if channel else REQUEST_LABEL
+    context = key_schedule(SUITE, hybrid_decap(key, enc), label + b"\x00" + header, PSK, PSK_ID)
+    keys = ResponseKeys.derive(context, CHANNEL_RESPONSE_LABEL if channel else RESPONSE_LABEL, enc, REFUSAL_NONCE)
+    plaintext = encode_response(status, reply["fields"], bytes.fromhex(reply["content"]))
+    return REFUSAL_NONCE + b"".join(keys.seal([plaintext]))
 
 
 def _make_requests(key: HybridKey, date: str) -> list[dict[str, object]]:
     """Requests with their result. One server reads them in this order, with one replay store."""
     header = request_header(KEY_ID, SUITE, PSK_ID)
-    gmt = time.gmtime(NOW)
-    clock = f"{gmt.tm_hour:02d}:{gmt.tm_min:02d}:{gmt.tm_sec:02d}"
-    weekday = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")[gmt.tm_wday]
-    rfc850 = f"{weekday}, {gmt.tm_mday:02d}-{_MONTHS[gmt.tm_mon - 1]}-{gmt.tm_year % 100:02d} {clock} GMT"
-    asctime = f"{_DAYS[gmt.tm_wday]} {_MONTHS[gmt.tm_mon - 1]} {gmt.tm_mday:2d} {clock} {gmt.tm_year}"
+    # The two obsolete forms of NOW (RFC 9110, section 5.6.7).
+    rfc850, asctime = "Friday, 15-Jan-27 08:00:00 GMT", "Fri Jan 15 08:00:00 2027"
     old, too_new = http_date(NOW - PAST_S), http_date(NOW + FUTURE_S + 1)
 
     def get(
@@ -1338,7 +765,7 @@ def _make_requests(key: HybridKey, date: str) -> list[dict[str, object]]:
     wide_head = _wide(2) + b"".join(_wide(len(part)) + part for part in parts) + _wide(0)
     wide_tail = _wide(len(body)) + body + _wide(0) * 2
     narrow_first, narrow_last = _sealed_messages(key, [(wide_head, False), (wide_tail, True)])
-    first_chunk = Reader(narrow_first[prefix_len:]).vector()
+    first_chunk = _without_length(narrow_first[prefix_len:])
     wide = narrow_first[:prefix_len] + _wide(len(first_chunk)) + first_chunk + _wide(0) + narrow_last[1:]
     changed_first, changed_later = bytearray(sealed(good)), bytearray(sealed(head, END))
     changed_first[-1] ^= 1
@@ -1349,71 +776,69 @@ def _make_requests(key: HybridKey, date: str) -> list[dict[str, object]]:
     encap = hybrid_encap(key.public)
     once, too_old, other_authority = sealed(good), sealed(dated(old)), sealed(get(authority="other.example.test"))
     other_coding = sealed(post(body, ("content-encoding", "gzip")))
-    entries: list[tuple[str, bytes, str, int]] = [
+    long_field = _filler(lambda text: get(("x-fill", text)), MAX_HEAD_LEN + 2)
+    long_body = _filler(lambda text: post(text.encode()), MAX_CHUNK_LEN).encode()
+    entries: list[tuple[str, bytes, dict[str, Any]]] = [
         # Step 1.
-        ("short header", header[:5], "plain", 400),
-        ("empty PSK ID", bytes([KEY_ID]) + SUITE.ids + varint(0), "plain", 400),
-        ("PSK ID of 256 bytes", sealed(good, psk_id=b"p" * 256), "plain", 400),
-        ("no chunk", header + bytes(PUBLIC_KEY_LEN), "plain", 400),
-        ("other suite with an enc of 32 bytes", short_enc, "plain", 400),
-        ("chunk of 65,537 bytes", sealed(_filled(lambda text: post(text.encode()), MAX_CHUNK_LEN + 1)), "plain", 400),
-        ("chunk of 65,537 bytes that is not final", sealed(head + big_part, END), "plain", 400),
+        ("short header", header[:5], _plain(400)),
+        ("empty PSK ID", bytes([KEY_ID]) + SUITE.ids + varint(0), _plain(400)),
+        ("PSK ID of 256 bytes", sealed(good, psk_id=b"p" * 256), _plain(400)),
+        ("no chunk", header + bytes(PUBLIC_KEY_LEN), _plain(400)),
+        ("other suite with an enc of 32 bytes", short_enc, _plain(400)),
+        ("chunk of 65,537 bytes", sealed(_filled(lambda text: post(text.encode()), MAX_CHUNK_LEN + 1)), _plain(400)),
+        ("chunk of 65,537 bytes that is not final", sealed(head + big_part, END), _plain(400)),
         # Step 2.
         (
             "chunk 0 shorter than the tag",
             header + sealed(good)[len(header) :][:PUBLIC_KEY_LEN] + bytes(16),
-            "plain",
-            422,
+            _plain(422),
         ),
-        ("unknown key ID", sealed(good, header=request_header(KEY_ID + 1, SUITE, PSK_ID)), "plain", 422),
-        ("unknown PSK ID", sealed(good, psk_id=b"tenant-43"), "plain", 422),
-        ("unknown PSK ID of 255 bytes", sealed(good, psk_id=b"p" * 255), "plain", 422),
-        ("other suite", sealed(good, header=bytes([KEY_ID, 0, 0x51, 0, 2, 0, 1]) + vec(PSK_ID)), "plain", 422),
-        ("wrong PSK", sealed(good, psk=bytes(48)), "plain", 422),
-        ("changed tag", bytes(changed_first), "plain", 422),
-        ("empty non-final chunk 0", sealed(b"", good), "plain", 422),
-        ("request at the socket label", sealed(good, channel=True), "plain", 422),
-        ("chunk 0 that is not final, sent as final", _as_final(stream[0], prefix_len), "plain", 422),
+        ("unknown key ID", sealed(good, header=request_header(KEY_ID + 1, SUITE, PSK_ID)), _plain(422)),
+        ("unknown PSK ID", sealed(good, psk_id=b"tenant-43"), _plain(422)),
+        ("unknown PSK ID of 255 bytes", sealed(good, psk_id=b"p" * 255), _plain(422)),
+        ("other suite", sealed(good, header=bytes([KEY_ID, 0, 0x51, 0, 2, 0, 1]) + vec(PSK_ID)), _plain(422)),
+        ("wrong PSK", sealed(good, psk=bytes(48)), _plain(422)),
+        ("changed tag", bytes(changed_first), _plain(422)),
+        ("empty non-final chunk 0", sealed(b"", good), _plain(422)),
+        ("request at the socket label", sealed(good, channel=True), _plain(422)),
+        ("chunk 0 that is not final, sent as final", _as_final(stream[0], prefix_len), _plain(422)),
         # Step 3.
-        ("framing indicator 1", sealed(varint(1) + known[1:]), "encapsulated", 400),
-        ("framing indicator 3", sealed(varint(3) + good[1:]), "encapsulated", 400),
-        ("no date", sealed(dated()), "encapsulated", 400),
-        ("two date fields", sealed(dated(date, date)), "encapsulated", 400),
-        ("http scheme", sealed(http_scheme + _field_section([("date", date)]) + END), "encapsulated", 400),
+        ("framing indicator 1", sealed(varint(1) + known[1:]), _refused(400)),
+        ("framing indicator 3", sealed(varint(3) + good[1:]), _refused(400)),
+        ("no date", sealed(dated()), _refused(400)),
+        ("two date fields", sealed(dated(date, date)), _refused(400)),
+        ("http scheme", sealed(http_scheme + _field_section([("date", date)]) + END), _refused(400)),
         (
             "head of 49,153 bytes",
             sealed(_filled(lambda text: get(("x-fill", text)), MAX_HEAD_LEN + 3)),
-            "encapsulated",
-            400,
+            _refused(400),
         ),
-        ("head in two chunks", sealed(head[:12], head[12:] + END), "encapsulated", 400),
-        ("empty field name in the known-length form", sealed(no_name), "encapsulated", 400),
+        ("head in two chunks", sealed(head[:12], head[12:] + END), _refused(400)),
+        ("empty field name in the known-length form", sealed(no_name), _refused(400)),
         (
             ":protocol in HTTP",
             sealed(encode_request("GET", AUTHORITY, "/v6/items", [(":protocol", "websocket"), ("date", date)], b"")),
-            "encapsulated",
-            400,
+            _refused(400),
         ),
-        ("uppercase field name", sealed(get(("Accept", "*/*"))), "encapsulated", 400),
-        ("space before a value", sealed(get(("accept", " */*"))), "encapsulated", 400),
-        ("space after a value", sealed(get(("accept", "*/* "))), "encapsulated", 400),
+        ("uppercase field name", sealed(get(("Accept", "*/*"))), _refused(400)),
+        ("space before a value", sealed(get(("accept", " */*"))), _refused(400)),
+        ("space after a value", sealed(get(("accept", "*/* "))), _refused(400)),
         (
             "byte 0x80 in a value",
             sealed(get(("accept", "a\x80")).replace(b"\x03a\xc2\x80", b"\x02a\x80")),
-            "encapsulated",
-            400,
+            _refused(400),
         ),
-        ("content-length with a leading zero", bad_length, "encapsulated", 400),
-        ("content-length with a leading zero, sent again", bad_length, "encapsulated", 400),
-        ("two content-length fields", sealed(post(b"abc", *[("content-length", "3")] * 2)), "encapsulated", 400),
-        ("other content coding", other_coding, "encapsulated", 400),
-        ("other content coding, sent again", other_coding, "encapsulated", 400),
-        ("two content codings", sealed(post(coded, zstd_field, zstd_field)), "encapsulated", 400),
-        ("bad head and an old date", sealed(post(body, ("content-encoding", "gzip"), when=old)), "encapsulated", 400),
-        *((f"method {name}", sealed(get(method=name)), "encapsulated", 400) for name in ("CONNECT", "TRACE", "get")),
-        *((f"field {name}", sealed(get((name, "a"))), "encapsulated", 400) for name in sorted(REFUSED_FIELDS)),
+        ("content-length with a leading zero", bad_length, _refused(400)),
+        ("content-length with a leading zero, sent again", bad_length, _refused(400)),
+        ("two content-length fields", sealed(post(b"abc", *[("content-length", "3")] * 2)), _refused(400)),
+        ("other content coding", other_coding, _refused(400)),
+        ("other content coding, sent again", other_coding, _refused(400)),
+        ("two content codings", sealed(post(coded, zstd_field, zstd_field)), _refused(400)),
+        ("bad head and an old date", sealed(post(body, ("content-encoding", "gzip"), when=old)), _refused(400)),
+        *((f"method {name}", sealed(get(method=name)), _refused(400)) for name in ("CONNECT", "TRACE", "get")),
+        *((f"field {name}", sealed(get((name, "a"))), _refused(400)) for name in sorted(REFUSED_FIELDS)),
         *(
-            (f"authority {name!r}", sealed(get(authority=name)), "encapsulated", 400)
+            (f"authority {name!r}", sealed(get(authority=name)), _refused(400))
             for name in (
                 "",
                 "user@api.example.test",
@@ -1426,7 +851,7 @@ def _make_requests(key: HybridKey, date: str) -> list[dict[str, object]]:
             )
         ),
         *(
-            (f"path {name!r}", sealed(get(path=name)), "encapsulated", 400)
+            (f"path {name!r}", sealed(get(path=name)), _refused(400))
             for name in (
                 "",
                 "*",
@@ -1445,129 +870,167 @@ def _make_requests(key: HybridKey, date: str) -> list[dict[str, object]]:
             )
         ),
         # Step 4.
-        ("unreadable date", sealed(dated("yesterday")), "encapsulated", 400),
+        ("unreadable date", sealed(dated("yesterday")), _bad_date()),
         # A parser that carries over reads each of these as the time of its entry.
-        ("date with day 46", sealed(dated("Fri, 46 Dec 2026 08:00:00 GMT")), "encapsulated", 400),
-        ("date of 30 February", sealed(dated("Tue, 30 Feb 2027 08:00:00 GMT")), "encapsulated", 400),
-        ("date with hour 24", sealed(dated("Thu, 14 Jan 2027 24:00:00 GMT")), "encapsulated", 400),
-        ("date with hour 32", sealed(dated("Thu, 14 Jan 2027 32:00:00 GMT")), "encapsulated", 400),
-        ("date with minute 60", sealed(dated("Fri, 15 Jan 2027 07:60:00 GMT")), "encapsulated", 400),
-        ("date with second 60", sealed(dated("Fri, 15 Jan 2027 07:59:60 GMT")), "encapsulated", 400),
-        ("date with second 60 at 23:59", sealed(dated("Thu, 31 Dec 2026 23:59:60 GMT")), "encapsulated", 400),
-        ("date with another day name", sealed(dated("Mon, 15 Jan 2027 08:00:00 GMT")), "encapsulated", 400),
+        ("date with day 46", sealed(dated("Fri, 46 Dec 2026 08:00:00 GMT")), _bad_date()),
+        ("date of 30 February", sealed(dated("Tue, 30 Feb 2027 08:00:00 GMT")), _bad_date(1_803_974_400)),  # 2 March
+        ("date with hour 24", sealed(dated("Thu, 14 Jan 2027 24:00:00 GMT")), _bad_date(1_799_971_200)),  # 15 January
+        ("date with hour 32", sealed(dated("Thu, 14 Jan 2027 32:00:00 GMT")), _bad_date()),
+        ("date with minute 60", sealed(dated("Fri, 15 Jan 2027 07:60:00 GMT")), _bad_date()),
+        ("date with second 60", sealed(dated("Fri, 15 Jan 2027 07:59:60 GMT")), _bad_date()),
+        (
+            "date with second 60 at 23:59",
+            sealed(dated("Thu, 31 Dec 2026 23:59:60 GMT")),
+            _bad_date(1_798_761_600),  # 1 January
+        ),
+        ("date with another day name", sealed(dated("Mon, 15 Jan 2027 08:00:00 GMT")), _bad_date()),
         (
             "rfc850 date with another day name",
             sealed(dated("Thursday, 15-Jan-27 08:00:00 GMT")),
-            "encapsulated",
-            400,
+            _bad_date(),
         ),
-        ("date too old", too_old, "encapsulated", 400),
-        ("date too old, sent again", too_old, "encapsulated", 400),
-        ("date too new", sealed(dated(too_new)), "encapsulated", 400),
+        ("date too old", too_old, _bad_date()),
+        ("date too old, sent again", too_old, _bad_date()),
+        ("date too new", sealed(dated(too_new)), _bad_date()),
         (
             "other authority and an old date",
             sealed(encode_request("GET", "other.example.test", "/", [("date", old)], b"")),
-            "encapsulated",
-            400,
+            _bad_date(),
         ),
         # Steps 5 and 6.
-        ("first use", once, "admitted", 200),
-        ("replay", once, "encapsulated", 409),
-        ("one enc", sealed(good, encap=encap), "admitted", 200),
-        ("the same enc with other content", sealed(post(body), encap=encap), "encapsulated", 409),
-        ("other authority", other_authority, "encapsulated", 421),
-        ("other authority, sent again", other_authority, "encapsulated", 409),
-        ("the same authority with port 443", sealed(get(authority=AUTHORITY + ":443")), "admitted", 200),
-        ("the same authority with port 00443", sealed(get(authority=AUTHORITY + ":00443")), "admitted", 200),
-        ("the same authority in capitals", sealed(get(authority=AUTHORITY.upper())), "admitted", 200),
-        ("the same authority with port 0", sealed(get(authority=AUTHORITY + ":0")), "encapsulated", 421),
-        ("the same authority with port 8443", sealed(get(authority=AUTHORITY + ":8443")), "encapsulated", 421),
-        ("an IPv6 address as authority", sealed(get(authority="[::1]:8443")), "encapsulated", 421),
+        ("first use", once, _admitted()),
+        ("replay", once, _refused(409)),
+        ("one enc", sealed(good, encap=encap), _admitted()),
+        ("the same enc with other content", sealed(post(body), encap=encap), _refused(409)),
+        ("other authority", other_authority, _refused(421)),
+        ("other authority, sent again", other_authority, _refused(409)),
+        (
+            "the same authority with port 443",
+            sealed(get(authority=AUTHORITY + ":443")),
+            _admitted(authority=AUTHORITY + ":443"),
+        ),
+        (
+            "the same authority with port 00443",
+            sealed(get(authority=AUTHORITY + ":00443")),
+            _admitted(authority=AUTHORITY + ":00443"),
+        ),
+        (
+            "the same authority in capitals",
+            sealed(get(authority=AUTHORITY.upper())),
+            _admitted(authority=AUTHORITY.upper()),
+        ),
+        ("the same authority with port 0", sealed(get(authority=AUTHORITY + ":0")), _refused(421)),
+        ("the same authority with port 8443", sealed(get(authority=AUTHORITY + ":8443")), _refused(421)),
+        ("an IPv6 address as authority", sealed(get(authority="[::1]:8443")), _refused(421)),
         # Step 7.
-        ("trailers", sealed(head + varint(0) + _field_section([("x-trailer", "1")])), "encapsulated", 400),
-        ("content-length that is not the length", sealed(post(b"abc", ("content-length", "5"))), "encapsulated", 400),
-        ("content-length of 2^64 + 3", sealed(post(b"abc", ("content-length", str(2**64 + 3)))), "encapsulated", 400),
-        ("nonzero padding", sealed(good + b"\x00\x01"), "encapsulated", 400),
-        ("message cut in its content", sealed(post(body)[:-10]), "encapsulated", 400),
-        ("content with no end", sealed(head + content_chunk(body)), "encapsulated", 400),
+        ("trailers", sealed(head + varint(0) + _field_section([("x-trailer", "1")])), _refused(400)),
+        ("content-length that is not the length", sealed(post(b"abc", ("content-length", "5"))), _refused(400)),
+        ("content-length of 2^64 + 3", sealed(post(b"abc", ("content-length", str(2**64 + 3)))), _refused(400)),
+        ("nonzero padding", sealed(good + b"\x00\x01"), _refused(400)),
+        ("message cut in its content", sealed(post(body)[:-10]), _refused(400)),
+        ("content with no end", sealed(head + content_chunk(body)), _refused(400)),
         (
             "later chunk of 65,537 bytes",
             sealed(head, content_chunk(bytes(MAX_CHUNK_LEN - 3)), END),
-            "encapsulated",
-            400,
+            _refused(400),
         ),
-        ("later chunk that is not final, sent as final", stream[0] + _as_final(stream[1]), "encapsulated", 400),
-        ("later chunk changed", bytes(changed_later), "encapsulated", 400),
-        ("later chunk changed, sent again", bytes(changed_later), "encapsulated", 409),
-        ("empty later chunk", sealed(head, b"", END), "encapsulated", 400),
-        ("no final chunk", _sealed_messages(key, [(head, False)])[0], "encapsulated", 400),
-        ("content that is not zstd", sealed(post(body, zstd_field)), "encapsulated", 400),
-        ("zstd with no frame", sealed(get(zstd_field)), "encapsulated", 400),
-        ("zstd frame that is cut", sealed(post(coded[:-3], zstd_field)), "encapsulated", 400),
+        ("later chunk that is not final, sent as final", stream[0] + _as_final(stream[1]), _refused(400)),
+        ("later chunk changed", bytes(changed_later), _refused(400)),
+        ("later chunk changed, sent again", bytes(changed_later), _refused(409)),
+        ("empty later chunk", sealed(head, b"", END), _refused(400)),
+        ("no final chunk", _sealed_messages(key, [(head, False)])[0], _refused(400)),
+        ("content that is not zstd", sealed(post(body, zstd_field)), _refused(400)),
+        ("zstd with no frame", sealed(get(zstd_field)), _refused(400)),
+        ("zstd frame that is cut", sealed(post(coded[:-3], zstd_field)), _refused(400)),
         (
             "skippable zstd frame",
             sealed(post(skippable + coded, zstd_field)),
-            "encapsulated",
-            400,
+            _refused(400),
         ),
         (
             "zstd window of 9 MiB",
             sealed(post(zstd_raw_frame(body, window_descriptor=0x69), zstd_field)),
-            "encapsulated",
-            400,
+            _refused(400),
         ),
         (
             "zstd window of 9 MiB with a content size",
             sealed(post(zstd_raw_frame(body, window_descriptor=0x69, sized=True), zstd_field)),
-            "encapsulated",
-            400,
+            _refused(400),
         ),
-        ("skippable zstd frame after a good one", sealed(post(coded + skippable, zstd_field)), "encapsulated", 400),
+        ("skippable zstd frame after a good one", sealed(post(coded + skippable, zstd_field)), _refused(400)),
         (
             "zstd window of 9 MiB in a second frame",
             sealed(post(coded + zstd_raw_frame(body, window_descriptor=0x69), zstd_field)),
-            "encapsulated",
-            400,
+            _refused(400),
         ),
-        ("zstd window of 9 MiB in a single segment", sealed(post(zstd_rle_frame(72), zstd_field)), "encapsulated", 400),
+        ("zstd window of 9 MiB in a single segment", sealed(post(zstd_rle_frame(72), zstd_field)), _refused(400)),
         (
             "content-length of the decoded content",
             sealed(post(coded, zstd_field, ("content-length", str(len(body))))),
-            "encapsulated",
-            400,
+            _refused(400),
         ),
         # Step 8.
-        *((f"method {name}", sealed(get(method=name)), "admitted", 200) for name in sorted(METHODS)),
-        ("OPTIONS *", sealed(get(method="OPTIONS", path="*")), "admitted", 200),
-        ("path with escapes and a query", sealed(get(path="/a%20b/%C3%A9?q=/../%2F%FF")), "admitted", 200),
-        ("date at the future limit", sealed(dated(http_date(NOW + FUTURE_S))), "admitted", 200),
-        ("date at the past limit", sealed(dated(http_date(NOW - PAST_S + 1))), "admitted", 200),
-        ("rfc850 date", sealed(dated(rfc850)), "admitted", 200),
-        ("asctime date", sealed(dated(asctime)), "admitted", 200),
-        ("field values with a tab and with no byte", sealed(get(("x-tab", "a\tb"), ("x-empty", ""))), "admitted", 200),
-        ("lengths in 8 bytes", wide, "admitted", 200),
-        ("PSK ID length in two bytes", sealed(good, header=header[:7] + b"\x40" + header[7:]), "admitted", 200),
-        ("known-length request", sealed(known), "admitted", 200),
-        ("message that ends after its head", sealed(head), "admitted", 200),
-        ("message that ends after its content", sealed(head + content_chunk(body) + varint(0)), "admitted", 200),
-        ("empty final chunk", sealed(post(body), b""), "admitted", 200),
-        ("content-length", sealed(post(b"abc", ("content-length", "3"))), "admitted", 200),
-        ("padding", sealed(good + bytes(20)), "admitted", 200),
+        *((f"method {name}", sealed(get(method=name)), _admitted(method=name)) for name in sorted(METHODS)),
+        ("OPTIONS *", sealed(get(method="OPTIONS", path="*")), _admitted(method="OPTIONS", path="*")),
+        (
+            "path with escapes and a query",
+            sealed(get(path="/a%20b/%C3%A9?q=/../%2F%FF")),
+            _admitted(path="/a%20b/%C3%A9?q=/../%2F%FF"),
+        ),
+        (
+            "date at the future limit",
+            sealed(dated(http_date(NOW + FUTURE_S))),
+            _admitted([("date", http_date(NOW + FUTURE_S))]),
+        ),
+        (
+            "date at the past limit",
+            sealed(dated(http_date(NOW - PAST_S + 1))),
+            _admitted([("date", http_date(NOW - PAST_S + 1))]),
+        ),
+        ("rfc850 date", sealed(dated(rfc850)), _admitted([("date", rfc850)])),
+        ("asctime date", sealed(dated(asctime)), _admitted([("date", asctime)])),
+        (
+            "field values with a tab and with no byte",
+            sealed(get(("x-tab", "a\tb"), ("x-empty", ""))),
+            _admitted([("date", date), ("x-tab", "a\tb"), ("x-empty", "")]),
+        ),
+        ("lengths in 8 bytes", wide, _admitted(content=body)),
+        ("PSK ID length in two bytes", sealed(good, header=header[:7] + b"\x40" + header[7:]), _admitted()),
+        ("known-length request", sealed(known), _admitted(content=b"one", method="POST")),
+        ("message that ends after its head", sealed(head), _admitted()),
+        (
+            "message that ends after its content",
+            sealed(head + content_chunk(body) + varint(0)),
+            _admitted(content=body),
+        ),
+        ("empty final chunk", sealed(post(body), b""), _admitted(content=body, method="POST")),
+        (
+            "content-length",
+            sealed(post(b"abc", ("content-length", "3"))),
+            _admitted([("date", date), ("content-length", "3")], b"abc", method="POST"),
+        ),
+        ("padding", sealed(good + bytes(20)), _admitted()),
         (
             "head of 49,152 bytes",
-            sealed(_filled(lambda text: get(("x-fill", text)), MAX_HEAD_LEN + 2)),
-            "admitted",
-            200,
+            sealed(get(("x-fill", long_field))),
+            _admitted([("date", date), ("x-fill", long_field)]),
         ),
-        ("chunk of 65,536 bytes", sealed(_filled(lambda text: post(text.encode()), MAX_CHUNK_LEN)), "admitted", 200),
-        ("coded content-length", sealed(post(coded, zstd_field, ("content-length", str(len(coded))))), "admitted", 200),
-        ("content coding in capitals", sealed(post(coded, ("content-encoding", "ZSTD"))), "admitted", 200),
-        ("two zstd frames", sealed(post(coded + coded, zstd_field)), "admitted", 200),
+        ("chunk of 65,536 bytes", sealed(post(long_body)), _admitted(content=long_body, method="POST")),
+        (
+            "coded content-length",
+            sealed(post(coded, zstd_field, ("content-length", str(len(coded))))),
+            _admitted(content=body, method="POST"),
+        ),
+        (
+            "content coding in capitals",
+            sealed(post(coded, ("content-encoding", "ZSTD"))),
+            _admitted(content=body, method="POST"),
+        ),
+        ("two zstd frames", sealed(post(coded + coded, zstd_field)), _admitted(content=body + body, method="POST")),
         (
             "zstd window of 8 MiB",
             sealed(post(zstd_raw_frame(body, window_descriptor=0x68), zstd_field)),
-            "admitted",
-            200,
+            _admitted(content=body, method="POST"),
         ),
     ]
 
@@ -1583,89 +1046,67 @@ def _make_requests(key: HybridKey, date: str) -> list[dict[str, object]]:
     known_connect = encode_known_request("CONNECT", AUTHORITY, "/v6/socket", CONNECT_FIELDS, b"")[:-2]  # head only
     text_frame = content_chunk(ws_frame(1, b"hello", CLIENT_MASKS[0]))
     # Each is the first message of a socket.
-    channel_entries: list[tuple[str, bytes, str, int]] = [
-        ("socket with a short header", header[:5], "close", 4400),
-        ("socket with two chunks in one message", connect + varint(17) + bytes(17), "close", 4400),
+    channel_entries: list[tuple[str, bytes, dict[str, Any]]] = [
+        ("socket with a short header", header[:5], _closed(4400)),
+        ("socket with two chunks in one message", connect + varint(17) + bytes(17), _closed(4400)),
         (
             "socket request at the HTTP label",
             _sealed_messages(key, [(request_head("CONNECT", AUTHORITY, "/v6/socket", CONNECT_FIELDS), False)])[0],
-            "close",
-            4422,
+            _closed(4422),
         ),
-        ("socket with a final chunk 0", socket(CONNECT_FIELDS, final=True), "encapsulated", 400),
-        ("socket with a frame in chunk 0", socket(CONNECT_FIELDS, more=text_frame), "encapsulated", 400),
-        ("socket with a whole message in chunk 0", socket(CONNECT_FIELDS, more=END), "encapsulated", 400),
+        ("socket with a final chunk 0", socket(CONNECT_FIELDS, final=True), _refused(400)),
+        ("socket with a frame in chunk 0", socket(CONNECT_FIELDS, more=text_frame), _refused(400)),
+        ("socket with a whole message in chunk 0", socket(CONNECT_FIELDS, more=END), _refused(400)),
         (
             "socket head in the known-length form",
             _sealed_messages(key, [(known_connect, False)], channel=True)[0],
-            "encapsulated",
-            400,
+            _refused(400),
         ),
-        ("GET with :protocol on a socket", socket(CONNECT_FIELDS, method="GET"), "encapsulated", 400),
-        ("socket without :protocol", socket([now_field, version]), "encapsulated", 400),
-        ("socket with two :protocol fields", socket([protocol, *CONNECT_FIELDS]), "encapsulated", 400),
-        ("socket with :protocol after another field", socket([now_field, protocol, version]), "encapsulated", 400),
-        ("socket with another :protocol", socket([(":protocol", "chat"), now_field, version]), "encapsulated", 400),
+        ("GET with :protocol on a socket", socket(CONNECT_FIELDS, method="GET"), _refused(400)),
+        ("socket without :protocol", socket([now_field, version]), _refused(400)),
+        ("socket with two :protocol fields", socket([protocol, *CONNECT_FIELDS]), _refused(400)),
+        ("socket with :protocol after another field", socket([now_field, protocol, version]), _refused(400)),
+        ("socket with another :protocol", socket([(":protocol", "chat"), now_field, version]), _refused(400)),
         (
             "socket with another pseudo-field",
             socket([protocol, (":path", "/"), now_field, version]),
-            "encapsulated",
-            400,
+            _refused(400),
         ),
-        ("socket with no date", socket([protocol, version]), "encapsulated", 400),
-        ("socket without sec-websocket-version", socket([protocol, now_field]), "encapsulated", 400),
-        ("socket with two sec-websocket-version fields", socket([*CONNECT_FIELDS, version_8]), "encapsulated", 400),
-        ("socket with sec-websocket-version 8", socket([protocol, now_field, version_8]), "encapsulated", 400),
-        ("socket with version 8 and no date", socket([protocol, version_8]), "encapsulated", 400),
-        ("socket with version 8 and an old date", socket([protocol, ("date", old), version_8]), "encapsulated", 400),
-        ("socket with an old date", socket([protocol, ("date", old), version]), "encapsulated", 400),
-        ("socket with a date too new", socket([protocol, ("date", too_new), version]), "encapsulated", 400),
-        ("socket with content-length", socket([*CONNECT_FIELDS, ("content-length", "0")]), "encapsulated", 400),
-        ("socket with a content coding", socket([*CONNECT_FIELDS, zstd_field]), "encapsulated", 400),
-        ("socket with another authority", elsewhere, "encapsulated", 421),
-        ("socket with another authority, sent again", elsewhere, "encapsulated", 409),
-        ("socket", connect, "admitted", 200),
-        ("socket, sent again", connect, "encapsulated", 409),
+        ("socket with no date", socket([protocol, version]), _refused(400)),
+        ("socket without sec-websocket-version", socket([protocol, now_field]), _refused(400)),
+        ("socket with two sec-websocket-version fields", socket([*CONNECT_FIELDS, version_8]), _refused(400)),
+        (
+            "socket with sec-websocket-version 8",
+            socket([protocol, now_field, version_8]),
+            _refused(400, ("sec-websocket-version", "13")),
+        ),
+        ("socket with version 8 and no date", socket([protocol, version_8]), _refused(400)),
+        (
+            "socket with version 8 and an old date",
+            socket([protocol, ("date", old), version_8]),
+            _refused(400, ("sec-websocket-version", "13")),
+        ),
+        ("socket with an old date", socket([protocol, ("date", old), version]), _bad_date()),
+        ("socket with a date too new", socket([protocol, ("date", too_new), version]), _bad_date()),
+        ("socket with content-length", socket([*CONNECT_FIELDS, ("content-length", "0")]), _refused(400)),
+        ("socket with a content coding", socket([*CONNECT_FIELDS, zstd_field]), _refused(400)),
+        ("socket with another authority", elsewhere, _refused(421)),
+        ("socket with another authority, sent again", elsewhere, _refused(409)),
+        ("socket", connect, _admitted(CONNECT_FIELDS, method="CONNECT", path="/v6/socket")),
+        ("socket, sent again", connect, _refused(409)),
     ]
-    server = Server({KEY_ID: key}, {PSK_ID: PSK}, authority=AUTHORITY)
-    clocks = {
-        "date with second 60 at 23:59": 1_798_761_600,  # 1 January
-        "date with hour 24": 1_799_971_200,  # 15 January
-        "date of 30 February": 1_803_974_400,  # 2 March
-    }
     out: list[dict[str, object]] = []
     for use, group in (("http", entries), ("channel", channel_entries)):
-        for name, data, result, status in group:
-            now = clocks.get(name, NOW)
-            got, detail = server.accept(data, now, channel=use == "channel")
-            found = detail.status if isinstance(detail, Reply) else 200 if isinstance(detail, Admitted) else detail
-            if (got, found) != (result, status):
-                raise AssertionError(f"{name}: {got} {found}")
-            entry: dict[str, object] = {"name": name, "use": use, "now": now, "encapsulated_request": _hex(data)}
-            entry["result"] = result
+        for name, data, want in group:
+            entry: dict[str, Any] = {"name": name, "use": use, "now": NOW, "encapsulated_request": _hex(data)}
+            entry |= want
             if name.startswith("head of"):
                 entry["max_header_bytes"] = MAX_HEAD_LEN  # the engine setting that shows the limit of the head
-            if isinstance(detail, Admitted):
-                entry["request"] = _request_json(detail)
-            else:
-                entry["close_code" if result == "close" else "status"] = status
-            if isinstance(detail, Reply):
-                entry["response_nonce"] = _hex(REFUSAL_NONCE)
-                entry["encapsulated_response"] = _hex(detail.seal(REFUSAL_NONCE))
-                entry["reply"] = {"fields": _fields_json(detail.fields), "content": _hex(detail.content)}
+            if "reply" in want:
+                reply = _seal_refusal(key, data, want["status"], want["reply"], channel=use == "channel")
+                entry |= {"response_nonce": _hex(REFUSAL_NONCE), "encapsulated_response": _hex(reply)}
             out.append(entry)
     return out
-
-
-def _request_json(admitted: Admitted) -> dict[str, object]:
-    head = admitted.head
-    return {
-        "method": head.method,
-        "authority": head.authority,
-        "path": head.path,
-        "fields": _fields_json(head.fields),
-        "decoded_content_sha256": hashlib.sha256(admitted.content).hexdigest(),
-    }
 
 
 def _make_replies(case: dict[str, object]) -> list[dict[str, object]]:
@@ -1700,117 +1141,111 @@ def _make_replies(case: dict[str, object]) -> list[dict[str, object]]:
         return reply(200, zstd_raw_frame(body, window_descriptor=0x69, **options), coding)
 
     second_window = coded + zstd_raw_frame(body, window_descriptor=0x69)
-    # name, method, plaintexts of the chunks, whether the client accepts the reply
-    entries: list[tuple[str, str, list[bytes], bool]] = [
-        ("one chunk", "GET", [whole], True),
-        ("three chunks", "GET", [head, content_chunk(body), END], True),
-        ("content chunk over two chunks", "GET", [head, content_chunk(body)[:7], content_chunk(body)[7:] + END], True),
-        ("known-length form", "GET", [known], True),
-        ("informational reply first", "GET", [varint(3) + early + whole[1:]], True),
-        ("ends after its status", "GET", [varint(3) + varint(200)], True),
-        ("ends after its head", "GET", [head], True),
-        ("ends after its content", "GET", [head + content_chunk(body) + varint(0)], True),
-        ("informational replies 100 and 199", "GET", [varint(3) + bare + whole[1:]], True),
-        ("head of 49,152 bytes", "GET", [full_head(MAX_HEAD_LEN), END], True),
-        ("empty final chunk", "GET", [whole, b""], True),
-        ("content-length", "GET", reply(200, body, plain, length(len(body))), True),
-        ("padding", "GET", [whole + bytes(9)], True),
-        ("coded content-length", "GET", reply(200, coded, plain, coding, length(len(coded))), True),
-        ("HEAD with content-length", "HEAD", reply(200, b"", plain, length(9)), True),
-        ("304 with content-length", "GET", reply(304, b"", length(9)), True),
-        ("205 with content-length 0", "GET", reply(205, b"", length(0)), True),
-        ("SSE with a parameter and capitals", "GET", reply(200, body, (sse[0], "Text/Event-Stream; a=b")), True),
+
+    def accepted(content: bytes, *fields: tuple[str, str], status: int = 200, live: bool = False) -> dict[str, object]:
+        """What the app gets."""
+        reply: dict[str, object] = {"status": status, "fields": _fields_json([*fields])}
+        return reply | {"decoded_content": _hex(content), "sse": live}
+
+    # name, method, plaintexts of the chunks, and what the app gets, or None for a reply that the client refuses
+    good, size = accepted(body, plain), length(len(body))
+    capitals = (sse[0], "Text/Event-Stream; a=b")
+    entries: list[tuple[str, str, list[bytes], dict[str, object] | None]] = [
+        ("one chunk", "GET", [whole], good),
+        ("three chunks", "GET", [head, content_chunk(body), END], good),
+        ("content chunk over two chunks", "GET", [head, content_chunk(body)[:7], content_chunk(body)[7:] + END], good),
+        ("known-length form", "GET", [known], good),
+        ("informational reply first", "GET", [varint(3) + early + whole[1:]], good),
+        ("ends after its status", "GET", [varint(3) + varint(200)], accepted(b"")),
+        ("ends after its head", "GET", [head], accepted(b"", plain)),
+        ("ends after its content", "GET", [head + content_chunk(body) + varint(0)], good),
+        ("informational replies 100 and 199", "GET", [varint(3) + bare + whole[1:]], good),
+        ("head of 49,152 bytes", "GET", [full_head(MAX_HEAD_LEN), END], accepted(b"", plain)),
+        ("empty final chunk", "GET", [whole, b""], good),
+        ("content-length", "GET", reply(200, body, plain, size), accepted(body, plain, size)),
+        ("padding", "GET", [whole + bytes(9)], good),
+        ("coded content-length", "GET", reply(200, coded, plain, coding, length(len(coded))), good),
+        ("HEAD with content-length", "HEAD", reply(200, b"", plain, length(9)), accepted(b"", plain, length(9))),
+        ("304 with content-length", "GET", reply(304, b"", length(9)), accepted(b"", length(9), status=304)),
+        ("205 with content-length 0", "GET", reply(205, b"", length(0)), accepted(b"", length(0), status=205)),
+        ("SSE with a parameter and capitals", "GET", reply(200, body, capitals), accepted(body, capitals, live=True)),
         # With this type, but not SSE.
-        ("event stream with status 201", "GET", reply(201, body, sse), True),
-        ("event stream with content-length", "GET", reply(200, body, sse, length(len(body))), True),
-        ("event stream for HEAD", "HEAD", reply(200, b"", sse), True),
-        ("event stream with status 204", "GET", reply(204, b"", sse), True),
-        ("head in two chunks", "GET", [head[:9], head[9:] + END], False),
-        ("head of 49,153 bytes", "GET", [full_head(MAX_HEAD_LEN + 1), END], False),
-        ("chunk of 65,537 bytes", "GET", [head, content_chunk(bytes(MAX_CHUNK_LEN - 3)), END], False),
-        ("content with no end", "GET", [head + content_chunk(body)], False),
-        ("chunk 0 with the status only", "GET", [varint(3) + varint(200), whole[3:]], False),
-        ("chunk 0 with an informational reply only", "GET", [varint(3) + early, whole[1:]], False),
-        ("empty chunk that is not final", "GET", [head, b"", content_chunk(body) + END], False),
-        ("trailers", "GET", [head + varint(0) + _field_section([("x-trailer", "1")])], False),
-        ("nonzero padding", "GET", [whole + b"\x01"], False),
-        ("framing indicator 2", "GET", [encode_request("GET", AUTHORITY, "/", [], b"")], False),
-        ("status 99", "GET", reply(99, b"", plain), False),
-        ("status 600", "GET", reply(600, b"", plain), False),
-        ("refused field", "GET", reply(200, body, ("connection", "close")), False),
+        ("event stream with status 201", "GET", reply(201, body, sse), accepted(body, sse, status=201)),
+        ("event stream with content-length", "GET", reply(200, body, sse, size), accepted(body, sse, size)),
+        ("event stream for HEAD", "HEAD", reply(200, b"", sse), accepted(b"", sse)),
+        ("event stream with status 204", "GET", reply(204, b"", sse), accepted(b"", sse, status=204)),
+        ("head in two chunks", "GET", [head[:9], head[9:] + END], None),
+        ("head of 49,153 bytes", "GET", [full_head(MAX_HEAD_LEN + 1), END], None),
+        ("chunk of 65,537 bytes", "GET", [head, content_chunk(bytes(MAX_CHUNK_LEN - 3)), END], None),
+        ("content with no end", "GET", [head + content_chunk(body)], None),
+        ("chunk 0 with the status only", "GET", [varint(3) + varint(200), whole[3:]], None),
+        ("chunk 0 with an informational reply only", "GET", [varint(3) + early, whole[1:]], None),
+        ("empty chunk that is not final", "GET", [head, b"", content_chunk(body) + END], None),
+        ("trailers", "GET", [head + varint(0) + _field_section([("x-trailer", "1")])], None),
+        ("nonzero padding", "GET", [whole + b"\x01"], None),
+        ("framing indicator 2", "GET", [encode_request("GET", AUTHORITY, "/", [], b"")], None),
+        ("status 99", "GET", reply(99, b"", plain), None),
+        ("status 600", "GET", reply(600, b"", plain), None),
+        ("refused field", "GET", reply(200, body, ("connection", "close")), None),
         (
             "refused field in an informational reply",
             "GET",
             [varint(3) + varint(103) + _field_section([("te", "a")]) + whole[1:]],
-            False,
+            None,
         ),
         (
             "field name in capitals in an informational reply",
             "GET",
             [varint(3) + varint(103) + _field_section([("Link", "a")]) + whole[1:]],
-            False,
+            None,
         ),
         (
             "content-length in an informational reply",
             "GET",
             [varint(3) + varint(103) + _field_section([length(5)]) + whole[1:]],
-            False,
+            None,
         ),
-        ("two content-type fields", "GET", reply(200, body, plain, sse), False),
-        ("pseudo-field", "GET", reply(200, body, (":status", "200")), False),
-        ("content-length that is not the length", "GET", reply(200, body, length(5)), False),
-        ("content-length of the decoded content", "GET", reply(200, coded, coding, length(len(body))), False),
-        ("content-length with a leading zero", "GET", reply(200, body, length("019")), False),
-        ("other content coding", "GET", reply(200, body, ("content-encoding", "gzip")), False),
-        ("zstd frame that is cut", "GET", reply(200, coded[:-3], coding), False),
-        ("skippable zstd frame", "GET", reply(200, skippable + coded, coding), False),
-        ("skippable zstd frame after a good one", "GET", reply(200, coded + skippable, coding), False),
-        ("zstd with no frame", "GET", reply(200, b"", coding), False),
-        ("zstd window of 9 MiB", "GET", windowed(), False),
-        ("zstd window of 9 MiB with a content size", "GET", windowed(sized=True), False),
-        ("zstd window of 9 MiB in a second frame", "GET", reply(200, second_window, coding), False),
-        ("HEAD with content", "HEAD", reply(200, body, plain), False),
-        ("HEAD with a content coding", "HEAD", reply(200, b"", coding), False),
-        ("HEAD with content-length 05", "HEAD", reply(200, b"", length("05")), False),
-        ("304 with content", "GET", reply(304, body), False),
-        ("304 with a content coding", "GET", reply(304, b"", coding), False),
-        ("304 with content-length 05", "GET", reply(304, b"", length("05")), False),
-        ("205 with content", "GET", reply(205, body), False),
-        ("204 with content", "GET", reply(204, body), False),
-        ("204 with content-length", "GET", reply(204, b"", length(0)), False),
-        ("204 with a content coding", "GET", reply(204, b"", coding), False),
-        ("205 with content-length 1", "GET", reply(205, b"", length(1)), False),
-        ("205 with a content coding", "GET", reply(205, b"", coding), False),
-        ("204 to HEAD with content-length", "HEAD", reply(204, b"", length(0)), False),
-        ("205 to HEAD with content-length 1", "HEAD", reply(205, b"", length(1)), False),
+        ("two content-type fields", "GET", reply(200, body, plain, sse), None),
+        ("pseudo-field", "GET", reply(200, body, (":status", "200")), None),
+        ("content-length that is not the length", "GET", reply(200, body, length(5)), None),
+        ("content-length of the decoded content", "GET", reply(200, coded, coding, length(len(body))), None),
+        ("content-length with a leading zero", "GET", reply(200, body, length("019")), None),
+        ("other content coding", "GET", reply(200, body, ("content-encoding", "gzip")), None),
+        ("zstd frame that is cut", "GET", reply(200, coded[:-3], coding), None),
+        ("skippable zstd frame", "GET", reply(200, skippable + coded, coding), None),
+        ("skippable zstd frame after a good one", "GET", reply(200, coded + skippable, coding), None),
+        ("zstd with no frame", "GET", reply(200, b"", coding), None),
+        ("zstd window of 9 MiB", "GET", windowed(), None),
+        ("zstd window of 9 MiB with a content size", "GET", windowed(sized=True), None),
+        ("zstd window of 9 MiB in a second frame", "GET", reply(200, second_window, coding), None),
+        ("HEAD with content", "HEAD", reply(200, body, plain), None),
+        ("HEAD with a content coding", "HEAD", reply(200, b"", coding), None),
+        ("HEAD with content-length 05", "HEAD", reply(200, b"", length("05")), None),
+        ("304 with content", "GET", reply(304, body), None),
+        ("304 with a content coding", "GET", reply(304, b"", coding), None),
+        ("304 with content-length 05", "GET", reply(304, b"", length("05")), None),
+        ("205 with content", "GET", reply(205, body), None),
+        ("204 with content", "GET", reply(204, body), None),
+        ("204 with content-length", "GET", reply(204, b"", length(0)), None),
+        ("204 with a content coding", "GET", reply(204, b"", coding), None),
+        ("205 with content-length 1", "GET", reply(205, b"", length(1)), None),
+        ("205 with a content coding", "GET", reply(205, b"", coding), None),
+        ("204 to HEAD with content-length", "HEAD", reply(204, b"", length(0)), None),
+        ("205 to HEAD with content-length 1", "HEAD", reply(205, b"", length(1)), None),
     ]
     out: list[dict[str, object]] = []
 
-    def add(name: str, method: str, chunks: list[bytes], *, accepted: bool, nonce: bytes) -> None:
-        keys = ResponseKeys.derive(context, RESPONSE_LABEL, enc, nonce)
+    def add(name: str, method: str, chunks: list[bytes], want: dict[str, object] | None, nonce: bytes) -> None:
         entry: dict[str, object] = {"name": name, "case": case["name"], "method": method}
         entry["encapsulated_response"] = _hex(nonce + b"".join(chunks))
         if name.startswith("head of"):
             entry["max_header_bytes"] = MAX_HEAD_LEN
-        try:
-            message, content, sse = read_reply(keys, b"".join(chunks), method)
-            entry["reply"] = {
-                "status": message.status,
-                "fields": _fields_json(message.fields),
-                "decoded_content": _hex(content),
-                "sse": sse,
-            }
-        except (MalformedError, InvalidTag):
-            pass
-        entry["result"] = "accepted" if "reply" in entry else "refused"
-        if ("reply" in entry) != accepted:
-            raise AssertionError(name)
-        out.append(entry)
+        out.append(entry | ({"result": "refused"} if want is None else {"result": "accepted", "reply": want}))
 
-    for name, method, plaintexts, accepted in entries:
+    for name, method, plaintexts, want in entries:
         nonce = hashlib.sha256(name.encode()).digest()
         keys = ResponseKeys.derive(context, RESPONSE_LABEL, enc, nonce)
-        add(name, method, keys.seal(plaintexts, check=False), accepted=accepted, nonce=nonce)
+        add(name, method, keys.seal(plaintexts), want, nonce)
     # Faults in the chunks of one good reply.
     nonce = hashlib.sha256(b"chunks").digest()
     keys = ResponseKeys.derive(context, RESPONSE_LABEL, enc, nonce)
@@ -1824,31 +1259,8 @@ def _make_replies(case: dict[str, object]) -> list[dict[str, object]]:
         ("bytes after the final chunk", [first, second, third, last, b"\x00"]),
         ("final chunk that is not marked as final", [first, second, third, vec(last[1:]), varint(0)]),
     ):
-        add(name, "GET", chunks, accepted=False, nonce=nonce)
+        add(name, "GET", chunks, None, nonce)
     return out
-
-
-def read_socket(server: Server, messages: list[bytes], now: int) -> tuple[str, int | None, int | None]:
-    """Read the messages of a client. Return "closed", "cut", or "fault".
-
-    A fault has the number of the bad message, and the code of the Close frame that answers it, if the server has not
-    sent its final chunk yet.
-    """
-    result, admitted = server.accept(messages[0], now, channel=True)
-    if not isinstance(admitted, Admitted):
-        raise MalformedError(result)
-    stream = SocketReader(from_client=True)
-    for index, message in enumerate(messages[1:], 1):
-        try:
-            reader = Reader(message)
-            final, sealed = next_chunk(reader)
-            if not reader.done():
-                raise MalformedError("one outer message holds one chunk")
-            stream.read(admitted.context.open(b"final" if final else b"", sealed), final=final)
-        except (MalformedError, InvalidTag) as error:
-            code = 1007 if isinstance(error, TextError) else 1002
-            return "fault", index, None if stream.ended else code
-    return "closed" if stream.ended else "cut", None, None
 
 
 def _make_socket_streams(key: HybridKey) -> list[dict[str, object]]:
@@ -1868,11 +1280,19 @@ def _make_socket_streams(key: HybridKey) -> list[dict[str, object]]:
     hello = ws_frame(1, b"hello", one)
     in_2_bytes, in_8_bytes = b"\x81\xfe\x00\x05" + hello[2:], b"\x81\xff" + bytes(7) + b"\x05" + hello[2:]
     word = "h\u00e9".encode()  # 3 bytes
-    entries: list[tuple[str, list[tuple[bytes, bool]], str, int | None]] = [
-        ("text, then close", [(text, False), end], "closed", None),
-        ("close only", [end], "closed", None),
-        ("close with no code", [(content_chunk(ws_frame(8, b"", one)) + END, True)], "closed", None),
-        ("ping and pong", [raw(ws_frame(9, b"a", one)), raw(ws_frame(10, b"a", two)), end], "closed", None),
+    closed: dict[str, object] = {"result": "closed"}
+    cut: dict[str, object] = {"result": "cut"}
+
+    def fault(at: int, close_code: int | None = 1002) -> dict[str, object]:
+        """Give the number of the bad message, and the code of the Close that answers it, if one can still go out."""
+        found: dict[str, object] = {"result": "fault", "fault_at": at}
+        return found if close_code is None else found | {"inner_close_code": close_code}
+
+    entries: list[tuple[str, list[tuple[bytes, bool]], dict[str, object]]] = [
+        ("text, then close", [(text, False), end], closed),
+        ("close only", [end], closed),
+        ("close with no code", [(content_chunk(ws_frame(8, b"", one)) + END, True)], closed),
+        ("ping and pong", [raw(ws_frame(9, b"a", one)), raw(ws_frame(10, b"a", two)), end], closed),
         (
             "one message in three frames, with a ping inside",
             [
@@ -1882,91 +1302,74 @@ def _make_socket_streams(key: HybridKey) -> list[dict[str, object]]:
                 raw(ws_frame(0, b"c", two)),
                 end,
             ],
-            "closed",
-            None,
+            closed,
         ),
-        ("frame with a two-byte length", [raw(ws_frame(2, bytes(300), one)), end], "closed", None),
-        ("close with code 1014 and no reason", [closing(b"\x03\xf6")], "closed", None),
-        ("close with code 4999 and a UTF-8 reason", [closing(b"\x13\x87" + word)], "closed", None),
+        ("frame with a two-byte length", [raw(ws_frame(2, bytes(300), one)), end], closed),
+        ("close with code 1014 and no reason", [closing(b"\x03\xf6")], closed),
+        ("close with code 4999 and a UTF-8 reason", [closing(b"\x13\x87" + word)], closed),
         (
             "text cut inside a character, over two frames",
             [raw(ws_frame(1, word[:2], one, fin=False)), raw(ws_frame(0, word[2:], two)), end],
-            "closed",
-            None,
+            closed,
         ),
-        ("binary that is not UTF-8", [raw(ws_frame(2, b"\xff", one)), end], "closed", None),
-        ("text, then binary that is not UTF-8", [(text, False), raw(ws_frame(2, b"\xff", one)), end], "closed", None),
-        ("close inside a message in fragments", [raw(ws_frame(1, b"a", one, fin=False)), end], "closed", None),
+        ("binary that is not UTF-8", [raw(ws_frame(2, b"\xff", one)), end], closed),
+        ("text, then binary that is not UTF-8", [(text, False), raw(ws_frame(2, b"\xff", one)), end], closed),
+        ("close inside a message in fragments", [raw(ws_frame(1, b"a", one, fin=False)), end], closed),
         (
             "close chunk with lengths in 8 bytes",
             [(_wide(len(last_frame)) + last_frame + _wide(0) * 2, True)],
-            "closed",
-            None,
+            closed,
         ),
-        ("no close", [(text, False)], "cut", None),
-        ("frame with no mask", [raw(ws_frame(1, b"hello", None)), end], "fault", 1),
+        ("no close", [(text, False)], cut),
+        ("frame with no mask", [raw(ws_frame(1, b"hello", None)), end], fault(1)),
+        *((f"reserved bit {bit}", [raw(bytes([0x81 | 0x80 >> bit]) + hello[1:]), end], fault(1)) for bit in (1, 2, 3)),
+        ("reserved opcode 3", [raw(ws_frame(3, b"hello", one)), end], fault(1)),
+        ("reserved opcode 11", [raw(ws_frame(11, b"hello", one)), end], fault(1)),
+        ("frame length of 5 in two bytes", [raw(in_2_bytes), end], fault(1)),
+        ("frame length of 5 in eight bytes", [raw(in_8_bytes), end], fault(1)),
+        ("ping of 126 bytes", [raw(ws_frame(9, bytes(126), one)), end], fault(1)),
+        ("ping in fragments", [raw(ws_frame(9, b"a", one, fin=False)), end], fault(1)),
+        ("close with one byte", [closing(b"a")], fault(1)),
         *(
-            (f"reserved bit {bit}", [raw(bytes([0x81 | 0x80 >> bit]) + hello[1:]), end], "fault", 1)
-            for bit in (1, 2, 3)
-        ),
-        ("reserved opcode 3", [raw(ws_frame(3, b"hello", one)), end], "fault", 1),
-        ("reserved opcode 11", [raw(ws_frame(11, b"hello", one)), end], "fault", 1),
-        ("frame length of 5 in two bytes", [raw(in_2_bytes), end], "fault", 1),
-        ("frame length of 5 in eight bytes", [raw(in_8_bytes), end], "fault", 1),
-        ("ping of 126 bytes", [raw(ws_frame(9, bytes(126), one)), end], "fault", 1),
-        ("ping in fragments", [raw(ws_frame(9, b"a", one, fin=False)), end], "fault", 1),
-        ("close with one byte", [closing(b"a")], "fault", 1),
-        *(
-            (f"close with code {code}", [closing(code.to_bytes(2, "big"))], "fault", 1)
+            (f"close with code {code}", [closing(code.to_bytes(2, "big"))], fault(1))
             for code in (0, 999, 1004, 1005, 1006, 1015, 2999, 5000)
         ),
-        ("close with a reason that is not UTF-8", [closing(b"\x03\xe8\xff")], "fault", 1),
-        ("text that is not UTF-8", [raw(ws_frame(1, b"\xff", one)), end], "fault", 1),
-        ("fragment that is not UTF-8", [raw(ws_frame(1, b"\xff", one, fin=False)), end], "fault", 1),
+        ("close with a reason that is not UTF-8", [closing(b"\x03\xe8\xff")], fault(1)),
+        ("text that is not UTF-8", [raw(ws_frame(1, b"\xff", one)), end], fault(1, 1007)),
+        ("fragment that is not UTF-8", [raw(ws_frame(1, b"\xff", one, fin=False)), end], fault(1, 1007)),
         (
             "text that ends inside a character",
             [raw(ws_frame(1, word, one, fin=False)), raw(ws_frame(0, word[:2], two)), end],
-            "fault",
-            2,
+            fault(2, 1007),
         ),
-        ("continuation with no start", [raw(ws_frame(0, b"a", one)), end], "fault", 1),
-        ("new message in a message", [raw(ws_frame(1, b"a", one, fin=False)), (text, False), end], "fault", 2),
-        ("part of a frame", [(content_chunk(ws_frame(1, b"hello", one)[:-1]), False), end], "fault", 1),
-        ("two frames in one content chunk", [raw(ws_frame(1, b"a", one) + ws_frame(1, b"b", two)), end], "fault", 1),
-        ("two content chunks in one chunk", [(text + text, False), end], "fault", 1),
-        ("no frame", [(varint(0), False), end], "fault", 1),
-        ("close in a chunk that is not final", [(close, False), (END, True)], "fault", 1),
-        ("final chunk with no close", [(text + END, True)], "fault", 1),
-        ("final chunk with trailers", [(close + varint(0) + _field_section([("a", "b")]), True)], "fault", 1),
-        ("final chunk with no end of content", [(close, True)], "fault", 1),
-        ("final chunk with no trailer section", [(close + varint(0), True)], "fault", 1),
-        ("final chunk with padding", [(close + END + b"\x00", True)], "fault", 1),
-        ("a message after the close", [end, (text, False)], "fault", 2),
+        ("continuation with no start", [raw(ws_frame(0, b"a", one)), end], fault(1)),
+        ("new message in a message", [raw(ws_frame(1, b"a", one, fin=False)), (text, False), end], fault(2)),
+        ("part of a frame", [(content_chunk(ws_frame(1, b"hello", one)[:-1]), False), end], fault(1)),
+        ("two frames in one content chunk", [raw(ws_frame(1, b"a", one) + ws_frame(1, b"b", two)), end], fault(1)),
+        ("two content chunks in one chunk", [(text + text, False), end], fault(1)),
+        ("no frame", [(varint(0), False), end], fault(1)),
+        ("close in a chunk that is not final", [(close, False), (END, True)], fault(1)),
+        ("final chunk with no close", [(text + END, True)], fault(1)),
+        ("final chunk with trailers", [(close + varint(0) + _field_section([("a", "b")]), True)], fault(1)),
+        ("final chunk with no end of content", [(close, True)], fault(1)),
+        ("final chunk with no trailer section", [(close + varint(0), True)], fault(1)),
+        ("final chunk with padding", [(close + END + b"\x00", True)], fault(1)),
+        ("a message after the close", [end, (text, False)], fault(2, None)),
     ]
     out: list[dict[str, object]] = []
 
-    def add(name: str, messages: list[bytes], result: str, fault_at: int | None) -> None:
-        server = Server({KEY_ID: key}, {PSK_ID: PSK}, authority=AUTHORITY)
-        *got, close_code = read_socket(server, messages, NOW)
-        if got != [result, fault_at]:
-            raise AssertionError(f"{name}: {got}")
-        entry: dict[str, object] = {"name": name, "now": NOW, "messages": [_hex(message) for message in messages]}
-        entry["result"] = result
-        if fault_at is not None:
-            entry["fault_at"] = fault_at
-        if close_code is not None:
-            entry["inner_close_code"] = close_code
-        out.append(entry)
+    def add(name: str, messages: list[bytes], want: dict[str, object]) -> None:
+        out.append({"name": name, "now": NOW, "messages": [_hex(message) for message in messages]} | want)
 
-    for name, parts, result, fault_at in entries:
-        add(name, _sealed_messages(key, [(head, False), *parts], channel=True), result, fault_at)
+    for name, parts, want in entries:
+        add(name, _sealed_messages(key, [(head, False), *parts], channel=True), want)
     good = _sealed_messages(key, [(head, False), (text, False), (text, False), end], channel=True)
     changed = good[1][:-1] + bytes([good[1][-1] ^ 1])
-    add("one bit changes", [good[0], changed, *good[2:]], "fault", 1)
-    add("two messages change places", [good[0], good[2], good[1], good[3]], "fault", 1)
-    add("two chunks in one message", [good[0], good[1] + good[2], good[3]], "fault", 1)
+    add("one bit changes", [good[0], changed, *good[2:]], fault(1))
+    add("two messages change places", [good[0], good[2], good[1], good[3]], fault(1))
+    add("two chunks in one message", [good[0], good[1] + good[2], good[3]], fault(1))
     first, last = _sealed_messages(key, [(head, False), (close + END, False)], channel=True)
-    add("close in a chunk that is not final, sent as final", [first, _as_final(last)], "fault", 1)
+    add("close in a chunk that is not final, sent as final", [first, _as_final(last)], fault(1))
     return out
 
 

@@ -193,16 +193,18 @@ fn a_failed_random_source_gives_no_key() {
     });
 }
 
-/// `sha256` takes its input in parts. Wycheproof has no cases for a plain hash.
+/// `sha256` takes its input in parts. Wycheproof has no cases for a plain hash, so this is the one-block
+/// example of NIST, "abc": <https://csrc.nist.gov/projects/cryptographic-standards-and-guidelines/example-values>.
 #[test]
 fn sha256_hashes_each_part_on_both_libraries() {
-    let whole = AwsLc::sha256(&[b"label, header, enc"]);
-    for parts in [
-        &[&b"label, "[..], b"header, ", b"enc"][..],
-        &[b"label, header", b"", b", enc"],
-    ] {
-        assert_eq!(AwsLc::sha256(parts), whole);
-        assert_eq!(RustCrypto::sha256(parts), whole);
+    const ABC: [u8; 32] = [
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22,
+        0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00,
+        0x15, 0xad,
+    ];
+    for parts in [&[&b"a"[..], b"bc"][..], &[b"", b"ab", b"c"]] {
+        assert_eq!(AwsLc::sha256(parts), ABC);
+        assert_eq!(RustCrypto::sha256(parts), ABC);
     }
 }
 

@@ -841,10 +841,9 @@ async def test_asgi_middleware_discards_head_body_and_preserves_length_metadata(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [204, 205, 304])
-async def test_asgi_middleware_rejects_nonempty_bodyless_statuses(status: int) -> None:
+async def test_an_app_reply_that_the_engine_refuses_becomes_a_500() -> None:
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
-        await send({"type": "http.response.start", "status": status, "headers": []})
+        await send({"type": "http.response.start", "status": 204, "headers": []})
         await send({"type": "http.response.body", "body": b"invalid", "more_body": False})
 
     with _exchange(app) as (middleware, wire, reader):
@@ -1110,11 +1109,10 @@ async def test_asgi_lifespan_closes_native_server() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["expect", "te", "upgrade"])
-async def test_an_app_reply_loses_each_field_that_the_engine_refuses(name: str) -> None:
-    # The engine refuses these fields in both directions. A reply with one must reach the client without it.
+async def test_an_app_reply_loses_a_field_that_the_engine_refuses() -> None:
+    # The engine gives the list of the names. A reply with one of them must reach the client without it.
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
-        headers = [(name.encode(), b"x"), (b"x-logical", b"yes")]
+        headers = [(b"te", b"x"), (b"x-logical", b"yes")]
         await send({"type": "http.response.start", "status": 200, "headers": headers})
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 

@@ -7,7 +7,6 @@ from typing import NamedTuple
 
 from hpke_http import (
     Admitted,
-    RefusalError,
     RequestHead,
     RequestStart,
     Response,
@@ -44,22 +43,6 @@ def open_request(server: Server, wire: bytes, psk: bytes) -> OpenedRequest:
     """Do all steps of the server for one whole request."""
     (head, reader, right), rest = admit(server, wire, psk)
     return OpenedRequest(head, reader.read_to_end(rest), right)
-
-
-def refuse(server: Server, start: RequestStart, psk: bytes, status: int) -> bytes:
-    """Refuse a request with only its start: 409 as a replay, 503 for the store, and any other status by policy."""
-    authenticated = server.authenticate(start, psk)
-    if status == 503:
-        return authenticated.refuse(503)
-    if status != 409:
-        return authenticated.admit(accepted=True).right.protect(status)
-    try:
-        authenticated.admit(accepted=False)
-    except RefusalError as refusal:
-        assert refusal.status == 409
-        assert refusal.reply is not None
-        return refusal.reply
-    raise AssertionError("the server admitted a replay")
 
 
 def read_reply(reader: ResponseReader, wire: bytes) -> Response:

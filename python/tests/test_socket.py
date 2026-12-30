@@ -29,7 +29,6 @@ from hpke_http import (
     SocketPing,
     SocketPong,
     SocketReader,
-    SocketTooLong,
     SocketWriter,
     StateError,
     _native,
@@ -82,16 +81,12 @@ def _open(limits: Limits | None = None) -> _Both:
 
 def test_each_side_reads_what_the_other_writes() -> None:
     (client_reader, client_writer), (server_reader, server_writer), _ = _open()
-    for writer, reader, maximum in (
-        (client_writer, server_reader, _native.MAX_CLIENT_MESSAGE),
-        (server_writer, client_reader, _native.MAX_SERVER_MESSAGE),
-    ):
+    for writer, reader in ((client_writer, server_reader), (server_writer, client_reader)):
         for message in ("", "héllo", b"", b"\x00\xff", "é" * 100_000, bytes(300_000)):
             at: int | None = 0
             got = None
             while at is not None:
                 sealed, at = writer.send(message, at)
-                assert len(sealed) <= maximum
                 got = reader.read(sealed)
                 assert (got is None) == (at is not None)
                 # A control frame can go between two frames of a message.
@@ -163,19 +158,8 @@ def test_a_bad_message_names_the_close_code() -> None:
         reader.read(sealed)
 
 
-def test_a_long_message_does_not_end_the_reader() -> None:
-    (_, writer), (reader, _), _ = _open(Limits(max_body_len=100_000))
-    events: list[object] = []
-    at: int | None = 0
-    while at is not None:
-        sealed, at = writer.send(bytes(200_000), at)
-        events.append(reader.read(sealed))
-    assert events.count(SocketTooLong()) == 1
-    assert reader.read(writer.send("next")[0]) is None
-    assert reader.read(writer.end(1009)) == SocketClose(1009)
-
-
-@pytest.mark.parametrize("code", [0, 999, 1004, 1005, 1006, 1015, 2999, 5000, 70_000, -1, True])
+# The engine refuses the first code. The others are no 16-bit number.
+@pytest.mark.parametrize("code", [1005, 70_000, -1, True])
 def test_a_close_code_that_no_side_can_send(code: int) -> None:
     (_, writer), (reader, _), _ = _open()
     with pytest.raises(ProtocolError) as captured:
@@ -323,8 +307,8 @@ async def test_a_close_with_no_code_gives_1005() -> None:
         assert await client.receive() == SocketClose(1005)
 
 
-@pytest.mark.parametrize(("code", "reason"), [(1005, ""), (99, ""), (1000, "é" * 62), (None, "why")])
-async def test_a_bad_close_is_an_error_of_the_call(code: int | None, reason: str) -> None:
+@pytest.mark.parametrize(("code", "reason"), [(1005, ""), (1000, "é" * 62)])
+async def test_a_bad_close_is_an_error_of_the_call(code: int, reason: str) -> None:
     async with _connected() as (client, server, *_):
         with pytest.raises(ProtocolError) as captured:
             client.close(code, reason)

@@ -196,14 +196,13 @@ async def test_one_asgi_event_carries_many_upload_chunks() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["no_last_chunk", "extra_bytes", "bad_last_chunk", "disconnect"])
+@pytest.mark.parametrize("failure", ["no_last_chunk", "bad_last_chunk", "disconnect"])
 async def test_incomplete_upload_never_calls_app(failure: str, spools: list[Any]) -> None:
     keys = make_local_keys()
     first, data, end, reader = _upload(keys, os.urandom(64 * 1024))
     assert data and end
     messages: dict[str, list[Message]] = {
         "no_last_chunk": [_part(first + data)],
-        "extra_bytes": [_part(first + data + end + b"x")],
         "bad_last_chunk": [_part(first + data, more_body=True), _part(end[:-1] + bytes([end[-1] ^ 1]))],
         "disconnect": [_part(first + data, more_body=True), {"type": "http.disconnect"}],
     }

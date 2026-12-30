@@ -689,8 +689,8 @@ review of this text is a step before the release.
 - [ohttp-rfc.json](rust/hpke-http/tests/vectors/ohttp-rfc.json): RFC 9458, appendix A;
   chunked-08, appendix A; RFC 9292, figures 8, 9, and 11; and RFC 9180, appendix A.1.2 (PSK
   mode), byte for byte. These vectors use X25519, SHA-256, AES-128-GCM, and the RFC labels.
-  The independent program checks their cryptography; the engine, which has one suite, checks
-  the Binary HTTP figures and the chunk framing.
+  The independent program makes their encrypted messages again; the engine, which has one
+  suite, reads the Binary HTTP figures and the chunk framing.
 - [protocol-v6.json](rust/hpke-http/tests/vectors/protocol-v6.json): this format, with its
   labels and its PSK ID field. Joined, the `request_chunks` of a case give its HTTP body, and
   the `request_plaintexts` its Binary HTTP message.
@@ -724,7 +724,9 @@ review of this text is a step before the release.
   parts that do not come from this project.
 
 An [independent program](python/tests/ohttp_v6.py), written from this text with another
-cryptography library and without the engine, checks the RFC vectors, makes the vectors of
-this format, and gives each entry its result. Its
-[tests](python/tests/test_protocol_v6.py) check the frozen files. Use the tables and the
-pseudocode above as the format; use the vectors to check an implementation.
+cryptography library and without the engine, makes the vectors of this format. It has no
+reader: its tables give the result of each entry, as this text says it. Its
+[tests](python/tests/test_protocol_v6.py) show that it makes the RFC messages and each
+frozen case, byte for byte. The tests of the engine read the frozen files and compare each
+result. Use the tables and the pseudocode above as the format; use the vectors to check an
+implementation.

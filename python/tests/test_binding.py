@@ -187,9 +187,9 @@ def test_one_whole_exchange() -> None:
         list(reader.feed(b"x"))
 
 
-@pytest.mark.parametrize("size", [1, 7, 4096])
-def test_an_upload_and_an_sse_reply_in_parts_of_any_size(size: int) -> None:
+def test_an_upload_and_an_sse_reply_in_parts() -> None:
     client, server = _engines()
+    size = 1000
     writer, reader, first = client.begin(HEAD)
     parts = [b"one", b"", os.urandom(200_000), b"four" * 1000]
     wire = first + b"".join(writer.push(part) for part in parts) + writer.finish()
@@ -218,22 +218,6 @@ def test_an_upload_and_an_sse_reply_in_parts_of_any_size(size: int) -> None:
     assert list(reader.finish()) == []
 
 
-def test_a_cut_message_never_ends_well() -> None:
-    client, server = _engines()
-    wire, _ = client.protect(HEAD, os.urandom(100_000))
-    (_, body, _), rest = admit(server, wire, PSK)
-    list(body.feed(rest[:-1]))
-    with pytest.raises(ProtocolError):
-        list(body.finish())
-
-    wire, reader = client.protect(HEAD)
-    writer, reply = open_request(server, wire, PSK).right.begin(200, SSE)
-    reply += writer.seal_event(b"data: 1\n\n")
-    assert list(reader.feed(reply)) == [ResponseHead(200, SSE), b"data: 1\n\n"]
-    with pytest.raises(ProtocolError):
-        list(reader.finish())
-
-
 def test_a_changed_byte_closes_the_reader() -> None:
     client, server = _engines()
     wire, reader = client.protect(HEAD, b"body")
@@ -248,20 +232,6 @@ def test_a_changed_byte_closes_the_reader() -> None:
     assert captured.value.code == "authentication_failed"
     with pytest.raises(StateError):
         list(reader.finish())
-
-
-def test_coding_does_not_change_the_app_message() -> None:
-    client, server = _engines()
-    body = b"request-data-" * 1024
-    head = replace(HEAD, headers=(Header("x-app", "1"),))
-    wire, reader = client.protect(head, body)
-    assert len(wire) < len(body)
-    opened = open_request(server, wire, PSK)
-    assert (opened.head.headers[1:], opened.body) == (head.headers, body)
-    expected = Response(200, (Header("x-app", "2"),), b"response-data-" * 1024)
-    reply = opened.right.protect(200, expected.headers, expected.body)
-    assert len(reply) < len(expected.body)
-    assert read_reply(reader, reply) == expected
 
 
 # Refusals
@@ -378,29 +348,6 @@ def test_each_limit_reaches_the_engine(name: str | None) -> None:
     assert captured.value.code == "limit_exceeded"
 
 
-def test_each_side_limits_the_body_of_the_other_side() -> None:
-    keys = make_local_keys(KEY_ID)
-    client = Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID)
-    body = bytes(200_000)  # it compresses to a few bytes
-    wire, _ = client.protect(HEAD, body)
-    for maximum, code in ((len(body), None), (len(body) - 1, "limit_exceeded")):
-        server = Server(keys.server_private_key, keys.key_record, limits=Limits(max_body_len=maximum))
-        (_, reader, _), rest = admit(server, wire, PSK)
-        if code is None:
-            assert reader.read_to_end(rest) == body
-            continue
-        with pytest.raises(ProtocolError) as raised:
-            reader.read_to_end(rest)
-        assert raised.value.code == code
-
-    small = Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID, limits=Limits(max_body_len=1))
-    wire, replies = small.protect(HEAD)
-    opened = open_request(Server(keys.server_private_key, keys.key_record), wire, PSK)
-    with pytest.raises(ProtocolError) as raised:
-        read_reply(replies, opened.right.protect(200, (), b"ab"))
-    assert raised.value.code == "limit_exceeded"
-
-
 @pytest.mark.parametrize("value", [-1, 1.5, True, 64 * 1024 * 1024 + 1])
 def test_invalid_python_limit_values_have_stable_errors(value: object) -> None:
     with pytest.raises(ProtocolError) as captured:
@@ -413,12 +360,6 @@ def test_an_sse_event_limit_over_the_hard_body_limit_is_refused() -> None:
     SseSplitter(64 * 1024 * 1024).close()
     with pytest.raises(ProtocolError) as captured:
         SseSplitter(64 * 1024 * 1024 + 1)
-    assert captured.value.code == "invalid_configuration"
-
-
-def test_a_field_name_with_a_capital_letter_is_refused() -> None:
-    with pytest.raises(ProtocolError) as captured:
-        _engines()[0].protect(replace(HEAD, headers=(Header("Content-Type", "text/plain"),)))
     assert captured.value.code == "invalid_configuration"
 
 

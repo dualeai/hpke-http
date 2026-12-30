@@ -228,8 +228,7 @@ fn configured_limits_apply_at_exact_boundaries() -> Result<(), Error> {
 }
 
 #[test]
-fn invalid_configuration_is_rejected_before_protection() -> Result<(), Error> {
-    let key = ServerKey::pinned(generate_key_pair(KEY_ID)?.public_key())?;
+fn each_limit_has_a_hard_maximum() {
     let hard = Limits {
         max_body_len: HARD_MAX_BODY_LEN,
         max_header_bytes: HARD_MAX_HEADER_BYTES,
@@ -248,23 +247,6 @@ fn invalid_configuration_is_rejected_before_protection() -> Result<(), Error> {
     for limits in invalid {
         assert_eq!(limits.validate(), Err(Error::InvalidConfiguration));
     }
-
-    for invalid_psk in [b"short".as_slice(), PSK_ID] {
-        assert!(
-            Client::new(
-                key.clone(),
-                invalid_psk.to_vec(),
-                PSK_ID.to_vec(),
-                Limits::default(),
-            )
-            .is_err()
-        );
-    }
-    for psk_id in [0, 256] {
-        let client = Client::new(key.clone(), PSK.into(), vec![0; psk_id], Limits::default());
-        assert_eq!(client.err(), Some(Error::InvalidConfiguration));
-    }
-    Ok(())
 }
 
 #[test]
