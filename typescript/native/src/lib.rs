@@ -598,8 +598,7 @@ impl WasmAuthenticated {
     ///
     /// Returns a state, validation, or cryptographic error.
     pub fn refuse(&mut self, status: u16) -> Result<Vec<u8>, JsValue> {
-        let reply = take(&mut self.0)?.right.protect(status, &[], b"");
-        reply.map_err(|(error, _)| fail(error))
+        take(&mut self.0)?.refuse(status).map_err(fail)
     }
 }
 

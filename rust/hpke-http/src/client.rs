@@ -4,12 +4,12 @@ use zeroize::Zeroizing;
 
 use crate::{
     Error, HARD_MAX_ID_LEN, HeaderField, Limits, Method, RequestHead, Response, ServerKey,
-    bhttp::{self, END},
+    bhttp::{self, END, Rest},
     chunk::{ChunkOpener, ChunkSealer, Splitter, fill},
     coding::{MIN_BODY, UploadWriter, compress_body},
     content::{Content, MessageReader},
     date::{self, unix_time_seconds},
-    envelope::{RESPONSE_NONCE_LEN, ReplySecret, info, write_header},
+    envelope::{HTTP, Labels, RESPONSE_NONCE_LEN, ReplySecret, info, write_header},
     hpke::{self, MIN_PSK_LEN, Opener},
     message::{self, ReplyContent, decode_error},
 };
@@ -19,7 +19,7 @@ pub struct Client {
     key: ServerKey,
     psk: Zeroizing<Vec<u8>>,
     psk_id: Vec<u8>,
-    limits: Limits,
+    pub(crate) limits: Limits,
 }
 
 opaque_debug!(Client, RequestWriter, ResponseReader);
@@ -105,7 +105,8 @@ impl Client {
         let coded = length.is_none_or(|length| length >= MIN_BODY as u64);
         let text = self.head(head, coded, now_unix_s)?;
         let coding = coded.then(UploadWriter::new).transpose()?;
-        let (sealer, reader, first) = self.seal(head.method, &text, false)?;
+        let (sealer, secret, first) = self.seal(&HTTP, &text, false)?;
+        let reader = ResponseReader::new(secret, head.method, self.limits);
         let upload = Upload {
             sealer,
             coding,
@@ -154,15 +155,13 @@ impl Client {
         let mut text = self.head(head, coded.is_some(), now_unix_s)?;
         bhttp::write_content(&mut text, coded.as_deref().unwrap_or(body));
         text.extend_from_slice(&END);
-        let (_, reader, body) = self.seal(head.method, &text, true)?;
-        Ok((body, reader))
+        let (_, secret, body) = self.seal(&HTTP, &text, true)?;
+        Ok((body, ResponseReader::new(secret, head.method, self.limits)))
     }
 
     fn head(&self, head: &RequestHead, zstd: bool, now_unix_s: u64) -> Result<Vec<u8>, Error> {
-        self.key.check_time(now_unix_s)?;
-        message::validate_target(head.method, &head.authority, &head.path, self.limits)?;
-        let date = Some(date::write(now_unix_s)?);
-        let fields = message::sent_fields(&head.headers, date, zstd, self.limits)?;
+        let date = self.start(head.method, &head.authority, &head.path, now_unix_s)?;
+        let fields = message::sent_fields(&head.headers, Some(date), zstd, self.limits)?;
         bhttp::write_request(
             head.method.as_bytes(),
             &head.authority,
@@ -171,22 +170,33 @@ impl Client {
         )
     }
 
-    /// Make a new encapsulation, and seal the first text of the message.
-    fn seal(
+    /// Check the key and the target of a new request. Gives its `date`.
+    pub(crate) fn start(
         &self,
         method: Method,
+        authority: &[u8],
+        path: &[u8],
+        now_unix_s: u64,
+    ) -> Result<String, Error> {
+        self.key.check_time(now_unix_s)?;
+        message::validate_target(method, authority, path, self.limits)?;
+        date::write(now_unix_s)
+    }
+
+    /// Make a new encapsulation, and seal the first text of the message.
+    pub(crate) fn seal(
+        &self,
+        labels: &Labels,
         text: &[u8],
         last: bool,
-    ) -> Result<(ChunkSealer, ResponseReader, Vec<u8>), Error> {
+    ) -> Result<(ChunkSealer, ReplySecret, Vec<u8>), Error> {
         let header = write_header(self.key.key_id(), &self.psk_id);
         let psk = (self.psk.as_slice(), self.psk_id.as_slice());
-        let (enc, sealer, exporter) = hpke::sender(&self.key.key, &info(&header), psk)?;
+        let (enc, sealer, exporter) = hpke::sender(&self.key.key, &info(labels, &header), psk)?;
         let mut out = [&header[..], &enc].concat();
         let mut sealer = ChunkSealer::new(sealer);
         sealer.seal(text, last, &mut out)?;
-        let secret = ReplySecret::new(&exporter, enc)?;
-        let reader = ResponseReader::new(secret, method, self.limits);
-        Ok((sealer, reader, out))
+        Ok((sealer, ReplySecret::new(labels, &exporter, enc)?, out))
     }
 }
 
@@ -265,6 +275,24 @@ pub struct ResponseHead {
     pub status: u16,
     /// Fields in their order.
     pub headers: Vec<HeaderField>,
+}
+
+/// Read the head of a reply, and check its fields.
+pub(crate) fn read_head(
+    chunk: &[u8],
+    last: bool,
+    limits: Limits,
+) -> Result<(ResponseHead, Rest), Error> {
+    let (raw, rest) = bhttp::read_response(chunk, last, limits)?;
+    let informational = message::received_fields(&raw.informational)?;
+    if message::content_length(&informational) != Ok(None) {
+        return Err(Error::MalformedEnvelope);
+    }
+    let head = ResponseHead {
+        status: raw.status,
+        headers: message::received_fields(&raw.fields)?,
+    };
+    Ok((head, rest))
 }
 
 /// What a reader gives of a reply.
@@ -396,15 +424,7 @@ impl ResponseReader {
         chunk: Vec<u8>,
         opener: Option<ChunkOpener>,
     ) -> Result<(State, Option<ResponsePart>), Error> {
-        let (raw, rest) = bhttp::read_response(&chunk, opener.is_none(), self.limits)?;
-        let informational = message::received_fields(&raw.informational)?;
-        if message::content_length(&informational) != Ok(None) {
-            return Err(Error::MalformedEnvelope);
-        }
-        let mut head = ResponseHead {
-            status: raw.status,
-            headers: message::received_fields(&raw.fields)?,
-        };
+        let (mut head, rest) = read_head(&chunk, opener.is_none(), self.limits)?;
         let ReplyContent { length, zstd, sse } =
             ReplyContent::of(self.method, head.status, &head.headers).map_err(decode_error)?;
         if zstd {

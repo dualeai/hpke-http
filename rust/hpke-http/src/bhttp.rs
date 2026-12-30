@@ -46,13 +46,13 @@ pub(crate) struct Rest {
     pub form: Form,
 }
 
-fn integer(input: &mut &[u8]) -> Result<u64, Error> {
+pub(crate) fn integer(input: &mut &[u8]) -> Result<u64, Error> {
     let (value, width) = varint::read(input).ok_or(Error::MalformedEnvelope)?;
     *input = &input[width..];
     Ok(value)
 }
 
-fn vector<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+pub(crate) fn vector<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Error> {
     let length = usize::try_from(integer(input)?).map_err(|_| Error::MalformedEnvelope)?;
     let (value, later) = input
         .split_at_checked(length)

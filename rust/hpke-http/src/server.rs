@@ -11,7 +11,7 @@ use crate::{
     content::{Content, MessageReader},
     crypto::{Active, Backend, Secret, random},
     date::{self, unix_time_seconds},
-    envelope::{IDS_LEN, RESPONSE_NONCE_LEN, ReplySecret, SUITE, info},
+    envelope::{HTTP, IDS_LEN, Labels, RESPONSE_NONCE_LEN, ReplySecret, SUITE, info},
     hpke::{self, ENC_LEN, MIN_PSK_LEN, Sealer},
     keys::ServerPrivate,
     message::{self, ReplyContent, decode_error},
@@ -49,7 +49,7 @@ impl From<Refusal> for Error {
 }
 
 impl Refusal {
-    const fn plain(status: u16, error: Error) -> Self {
+    pub(crate) const fn plain(status: u16, error: Error) -> Self {
         Self {
             status,
             error,
@@ -57,11 +57,11 @@ impl Refusal {
         }
     }
 
-    fn protected(right: ResponseRight, status: u16, error: Error) -> Self {
+    pub(crate) fn protected(right: ResponseRight, status: u16, error: Error) -> Self {
         Self::with_content(right, status, error, &[], &[])
     }
 
-    fn with_content(
+    pub(crate) fn with_content(
         right: ResponseRight,
         status: u16,
         error: Error,
@@ -87,7 +87,6 @@ opaque_debug!(
     StartReader,
     RequestStart,
     Server,
-    Authenticated,
     RequestReader,
     ResponseRight,
     ResponseWriter
@@ -189,7 +188,7 @@ impl RequestStart {
 pub struct Server {
     /// The first one is the key that the server gives to clients.
     keys: Vec<ServerPrivate>,
-    limits: Limits,
+    pub(crate) limits: Limits,
 }
 
 impl Server {
@@ -278,6 +277,40 @@ impl Server {
         psk: Option<&[u8]>,
         source: impl FnOnce() -> Result<(u64, Secret<RESPONSE_NONCE_LEN>), Error>,
     ) -> Result<Authenticated, Refusal> {
+        self.open(
+            &HTTP,
+            start,
+            psk,
+            source,
+            |chunk0, opener, mut right| match read_head(chunk0, opener, self.limits) {
+                Ok((head, reader, issued)) => {
+                    right.0.method = head.method;
+                    let admitted = Admitted {
+                        head,
+                        reader,
+                        right,
+                    };
+                    Ok((admitted, issued))
+                }
+                Err(error) => Err(Refusal::protected(right, 400, error)),
+            },
+        )
+    }
+
+    /// Steps 2 to 4. `read` is step 3: it reads the head in chunk 0, and gives the time of its date too, or a
+    /// refusal. Its opener opens the later chunks: `None` if chunk 0 is the final chunk.
+    pub(crate) fn open<A: Into<ResponseRight>>(
+        &self,
+        labels: &Labels,
+        start: RequestStart,
+        psk: Option<&[u8]>,
+        source: impl FnOnce() -> Result<(u64, Secret<RESPONSE_NONCE_LEN>), Error>,
+        read: impl FnOnce(
+            Vec<u8>,
+            Option<ChunkOpener>,
+            ResponseRight,
+        ) -> Result<(A, Option<u64>), Refusal>,
+    ) -> Result<Authenticated<A>, Refusal> {
         let failed = |error| Refusal::plain(503, error);
         let closed = |error| Refusal::plain(422, error);
         let key = self.keys.iter().find(|key| key.key_id == start.header[0]);
@@ -292,34 +325,25 @@ impl Server {
         }
         let (now, nonce) = source().map_err(failed)?;
         let (opener, exporter) =
-            hpke::receiver(key, &start.enc, &info(&start.header), (psk, psk_id))
+            hpke::receiver(key, &start.enc, &info(labels, &start.header), (psk, psk_id))
                 .map_err(|_| closed(Error::AuthenticationFailed))?;
         let replay_id = Active::sha256(&[&start.enc]);
-        let mut right = ReplySecret::new(&exporter, start.enc)
+        let right = ReplySecret::new(labels, &exporter, start.enc)
             .and_then(|secret| ResponseRight::new(&secret, &nonce, self.limits))
             .map_err(failed)?;
         let mut opener = ChunkOpener::new(opener);
         let chunk0 = opener.open(start.chunk0, start.last).map_err(closed)?;
 
         // From here, each error goes in a protected reply.
-        let opener = (!start.last).then_some(opener);
-        match read_head(chunk0, opener, self.limits) {
-            Err(error) => Err(Refusal::protected(right, 400, error)),
-            Ok((head, reader, issued)) => {
-                right.0.method = head.method;
-                let retain_until = issued.and_then(|issued| retain_until(issued, now));
-                let Some(retain_until) = retain_until else {
-                    return Err(date_refusal(right, now));
-                };
-                Ok(Authenticated {
-                    replay_id,
-                    retain_until,
-                    right,
-                    head,
-                    reader,
-                })
-            }
-        }
+        let (admitted, issued) = read(chunk0, (!start.last).then_some(opener), right)?;
+        let Some(retain_until) = issued.and_then(|issued| retain_until(issued, now)) else {
+            return Err(date_refusal(admitted.into(), now));
+        };
+        Ok(Authenticated {
+            replay_id,
+            retain_until,
+            admitted,
+        })
     }
 }
 
@@ -336,11 +360,7 @@ fn read_head(
     let method = Method::from_bytes(raw.method)?;
     message::validate_target(method, raw.authority, raw.path, limits).map_err(decode_error)?;
     let mut headers = message::received_fields(&raw.fields)?;
-    let mut dates = headers.iter().filter(|field| field.name == b"date");
-    let (Some(date), None) = (dates.next(), dates.next()) else {
-        return Err(Error::MalformedEnvelope);
-    };
-    let issued = date::read(&date.value);
+    let issued = read_date(&headers)?;
     let length = message::content_length(&headers).map_err(decode_error)?;
     let zstd = message::is_zstd(&headers).map_err(decode_error)?;
     if zstd {
@@ -358,6 +378,15 @@ fn read_head(
         max_body_len: limits.max_body_len,
     };
     Ok((head, reader, issued))
+}
+
+/// The time of the one `date` field, if it is a date.
+pub(crate) fn read_date(headers: &[HeaderField]) -> Result<Option<u64>, Error> {
+    let mut dates = message::values(headers, "date");
+    match (dates.next(), dates.next()) {
+        (Some(date), None) => Ok(date::read(date)),
+        _ => Err(Error::MalformedEnvelope),
+    }
 }
 
 /// Step 4. Gives the first second at which the server refuses the date, or `None` if it does so now.
@@ -380,16 +409,21 @@ fn date_refusal(right: ResponseRight, now: u64) -> Refusal {
     }
 }
 
-/// A request with a good start. It gives no clear byte before the replay store accepts it.
-pub struct Authenticated {
+/// A request or a socket with a good start. It gives no clear byte before the replay store accepts it.
+pub struct Authenticated<A = Admitted> {
     /// Reserve this ID in the one replay store of all workers, until [`Self::retain_until`].
     pub replay_id: [u8; 32],
     /// Unix second. Add the largest clock difference between the workers and the store.
     pub retain_until: u64,
-    /// Use it to refuse the request if the store fails.
-    pub right: ResponseRight,
-    head: RequestHead,
-    reader: RequestReader,
+    admitted: A,
+}
+
+impl<A> fmt::Debug for Authenticated<A> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Authenticated")
+            .finish_non_exhaustive()
+    }
 }
 
 /// A request that the replay store accepted. Compare the authority with your policy now.
@@ -403,7 +437,27 @@ pub struct Admitted {
     pub right: ResponseRight,
 }
 
-impl Authenticated {
+impl From<Admitted> for ResponseRight {
+    fn from(admitted: Admitted) -> Self {
+        admitted.right
+    }
+}
+
+impl<A: Into<ResponseRight>> Authenticated<A> {
+    /// Refuse the request before the answer of the store, such as with 503 if the store fails. The status is
+    /// from 300 to 599. Gives the body of the outer reply, or the message of a socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfiguration`] for another status, and [`Error::CryptoFailure`].
+    pub fn refuse(self, status: u16) -> Result<Vec<u8>, Error> {
+        if status < 300 {
+            return Err(Error::InvalidConfiguration);
+        }
+        let right: ResponseRight = self.admitted.into();
+        right.protect(status, &[], &[]).map_err(Error::from)
+    }
+
     /// Give the answer of the replay store. `accepted`: the store had no entry for [`Self::replay_id`], and
     /// holds it now.
     ///
@@ -411,7 +465,7 @@ impl Authenticated {
     ///
     /// Returns a protected refusal, status 409, for a request that is not accepted or whose time ended,
     /// and 503 if the clock fails.
-    pub fn admit(self, accepted: bool) -> Result<Admitted, Refusal> {
+    pub fn admit(self, accepted: bool) -> Result<A, Refusal> {
         self.admit_with(accepted, unix_time_seconds)
     }
 
@@ -420,7 +474,7 @@ impl Authenticated {
     /// # Errors
     ///
     /// The errors of [`Self::admit`].
-    pub fn admit_at(self, accepted: bool, now_unix_s: u64) -> Result<Admitted, Refusal> {
+    pub fn admit_at(self, accepted: bool, now_unix_s: u64) -> Result<A, Refusal> {
         self.admit_with(accepted, || Ok(now_unix_s))
     }
 
@@ -428,23 +482,17 @@ impl Authenticated {
         self,
         accepted: bool,
         clock: impl FnOnce() -> Result<u64, Error>,
-    ) -> Result<Admitted, Refusal> {
+    ) -> Result<A, Refusal> {
         let (status, error) = if accepted {
             match clock() {
-                Ok(now) if now < self.retain_until => {
-                    return Ok(Admitted {
-                        head: self.head,
-                        reader: self.reader,
-                        right: self.right,
-                    });
-                }
+                Ok(now) if now < self.retain_until => return Ok(self.admitted),
                 Ok(_) => (409, Error::InvalidRequestTime),
                 Err(error) => (503, error),
             }
         } else {
             (409, Error::ReplayRejected)
         };
-        Err(Refusal::protected(self.right, status, error))
+        Err(Refusal::protected(self.admitted.into(), status, error))
     }
 }
 
@@ -498,13 +546,13 @@ impl RequestReader {
 }
 
 /// The right to protect one reply to one request.
-pub struct ResponseRight(Box<Right>);
+pub struct ResponseRight(pub(crate) Box<Right>);
 
-struct Right {
+pub(crate) struct Right {
     nonce: Secret<RESPONSE_NONCE_LEN>,
-    sealer: ChunkSealer,
+    pub(crate) sealer: ChunkSealer,
     method: Method,
-    limits: Limits,
+    pub(crate) limits: Limits,
 }
 
 /// For a host that does not send another reply.
@@ -573,7 +621,7 @@ impl ResponseRight {
 }
 
 impl Right {
-    fn protect(
+    pub(crate) fn protect(
         &mut self,
         status: u16,
         headers: &[HeaderField],
@@ -600,7 +648,17 @@ impl Right {
         if !self.content(status, headers)?.sse {
             return Err(Error::InvalidConfiguration);
         }
-        let fields = message::sent_fields(headers, None, true, self.limits)?;
+        self.start(status, headers, true)
+    }
+
+    /// The head alone, in a chunk that is not final.
+    pub(crate) fn start(
+        &mut self,
+        status: u16,
+        headers: &[HeaderField],
+        zstd: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let fields = message::sent_fields(headers, None, zstd, self.limits)?;
         let head = bhttp::write_response(status, message::pairs(&fields))?;
         let mut out = self.nonce.to_vec();
         self.sealer.seal(&head, false, &mut out)?;

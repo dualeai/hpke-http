@@ -553,8 +553,8 @@ impl NativeAuthenticated {
     /// Refuse the request in place of `admit`.
     fn refuse(&self, status: u16) -> PyResult<Vec<u8>> {
         self.inner
-            .consume(|authenticated| authenticated.right.protect(status, &[], b""))?
-            .map_err(|error| native_error(error.into()))
+            .consume(|authenticated| authenticated.refuse(status))?
+            .map_err(native_error)
     }
 
     fn close(&self) {

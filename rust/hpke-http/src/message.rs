@@ -46,7 +46,8 @@ pub struct RequestHead {
     pub headers: Vec<HeaderField>,
 }
 
-fn values<'a>(headers: &'a [HeaderField], name: &str) -> impl Iterator<Item = &'a [u8]> {
+/// The values of the fields with this name, in their order.
+pub(crate) fn values<'a>(headers: &'a [HeaderField], name: &str) -> impl Iterator<Item = &'a [u8]> {
     headers
         .iter()
         .filter(move |field| field.name == name.as_bytes())

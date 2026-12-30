@@ -16,27 +16,27 @@ use crate::{
     vectors::hex,
 };
 
-const NOW: u64 = 1_800_000_000;
+pub(crate) const NOW: u64 = 1_800_000_000;
 /// Sizes of the body parts: single bytes, small parts, and the whole body.
 const CUTS: [usize; 3] = [1, 7, usize::MAX];
 
-static VECTORS: LazyLock<Value> = LazyLock::new(|| {
+pub(crate) static VECTORS: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../tests/vectors/protocol-v6.json")).unwrap()
 });
 
-fn list<'a>(value: &'a Value, name: &str) -> &'a [Value] {
+pub(crate) fn list<'a>(value: &'a Value, name: &str) -> &'a [Value] {
     value[name].as_array().unwrap()
 }
 
-fn text(value: &Value) -> &[u8] {
+pub(crate) fn text(value: &Value) -> &[u8] {
     value.as_str().unwrap().as_bytes()
 }
 
-fn status(value: &Value) -> u16 {
+pub(crate) fn status(value: &Value) -> u16 {
     value["status"].as_u64().unwrap().try_into().unwrap()
 }
 
-fn fields(value: &Value) -> Vec<HeaderField> {
+pub(crate) fn fields(value: &Value) -> Vec<HeaderField> {
     list(value, "fields")
         .iter()
         .map(|field| HeaderField {
@@ -46,7 +46,7 @@ fn fields(value: &Value) -> Vec<HeaderField> {
         .collect()
 }
 
-fn headers(fields: &[(&str, &str)]) -> Vec<HeaderField> {
+pub(crate) fn headers(fields: &[(&str, &str)]) -> Vec<HeaderField> {
     fields
         .iter()
         .map(|(name, value)| HeaderField {
@@ -57,7 +57,7 @@ fn headers(fields: &[(&str, &str)]) -> Vec<HeaderField> {
 }
 
 /// Bytes that zstd cannot make shorter.
-fn noise(size: usize) -> Vec<u8> {
+pub(crate) fn noise(size: usize) -> Vec<u8> {
     (0_u32..)
         .flat_map(|number| Active::sha256(&[&number.to_be_bytes()]))
         .take(size)
@@ -76,14 +76,14 @@ fn limits(entry: &Value) -> Limits {
 }
 
 /// The private key file and the public key file of a seed.
-fn key_files(seed: &[u8], key_id: u8) -> (String, String) {
+pub(crate) fn key_files(seed: &[u8], key_id: u8) -> (String, String) {
     let private = pem::encode(KeyFileKind::ServerPrivate, &[&[0, 0x51], seed].concat());
     let public = public_key_from_private(&private, key_id).unwrap();
     (private.to_string(), public)
 }
 
 /// A client and a server with the key and the PSK of the vectors.
-fn pair(limits: Limits) -> (Client, Server) {
+pub(crate) fn pair(limits: Limits) -> (Client, Server) {
     let key_id = u8::try_from(VECTORS["key_id"].as_u64().unwrap()).unwrap();
     let (private, public) = key_files(&hex(&VECTORS["server_private_seed"]), key_id);
     let (psk, psk_id) = (hex(&VECTORS["psk"]), hex(&VECTORS["psk_id"]));
@@ -897,8 +897,9 @@ fn a_server_fault_is_not_the_fault_of_the_client() {
     let result = authenticated().admit(true);
     assert!(result.err().is_none_or(|refusal| refusal.status == 409));
     // The store failed: the host refuses the request itself.
-    let reply = authenticated().right.protect(503, &[], b"");
-    let reply = reply.map_err(Error::from).unwrap();
+    let refused = authenticated().refuse(299);
+    assert_eq!(refused, Err(Error::InvalidConfiguration));
+    let reply = authenticated().refuse(503).unwrap();
     assert_eq!(read_finite(&mut reader, &reply, 1).status, 503);
 }
 

@@ -227,6 +227,24 @@ fn limits_have_fixed_numbers_and_their_own_error() {
     assert_eq!(chunk, Err(Error::LimitExceeded));
 }
 
+/// A socket must end before its key does.
+#[test]
+fn a_key_near_its_limit_says_so() {
+    for (records, bytes, near) in [
+        (0, 0, false),
+        (MAX_RECORDS / 8 * 7 - 1, MAX_BYTES / 8 * 7 - 1, false),
+        (MAX_RECORDS / 8 * 7, 0, true),
+        (0, MAX_BYTES / 8 * 7, true),
+    ] {
+        let (mut sealer, mut opener) = schedule::<Active>();
+        for keys in [&mut sealer.0, &mut opener.0] {
+            (keys.next, keys.bytes) = (records, bytes);
+        }
+        assert_eq!(ChunkSealer::new(sealer).near_limit(), near);
+        assert_eq!(ChunkOpener::new(opener).near_limit(), near);
+    }
+}
+
 fn limits<B: Backend>() {
     // The last record passes. The next one ends the object.
     let (mut sealer, mut opener) = schedule::<B>();

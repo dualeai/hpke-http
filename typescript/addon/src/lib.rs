@@ -541,8 +541,8 @@ impl Authenticated {
 
     #[napi(catch_unwind)]
     pub fn refuse(&mut self, status: u16) -> Result<Uint8Array> {
-        let reply = take(&mut self.0)?.right.protect(status, &[], b"");
-        Ok(reply.map_err(|(error, _)| fail(error))?.into())
+        let reply = take(&mut self.0)?.refuse(status).map_err(fail)?;
+        Ok(reply.into())
     }
 
     #[napi]

@@ -224,6 +224,11 @@ impl<B: Backend> Records<B> {
         })
     }
 
+    /// One eighth of a limit is left, or less.
+    const fn near_limit(&self) -> bool {
+        self.next >= MAX_RECORDS / 8 * 7 || self.bytes >= MAX_BYTES / 8 * 7
+    }
+
     /// Run one library call with the next nonce. The number moves before the call, so no error can
     /// lead to a second use of a nonce.
     fn step<T>(
@@ -256,6 +261,10 @@ impl<B: Backend> Sealer<B> {
         Records::new(key, base_nonce).map(Self)
     }
 
+    pub(crate) const fn near_limit(&self) -> bool {
+        self.0.near_limit()
+    }
+
     pub(crate) fn seal(&mut self, aad: &[u8], buffer: &mut [u8]) -> Result<[u8; TAG_LEN], Error> {
         self.0
             .step(buffer.len(), |key, nonce| B::seal(key, nonce, aad, buffer))
@@ -268,6 +277,10 @@ pub(crate) struct Opener<B: Backend>(Records<B>);
 impl<B: Backend> Opener<B> {
     pub(crate) fn new(key: &[u8; 32], base_nonce: Secret<12>) -> Result<Self, Error> {
         Records::new(key, base_nonce).map(Self)
+    }
+
+    pub(crate) const fn near_limit(&self) -> bool {
+        self.0.near_limit()
     }
 
     /// Decrypt in place. After an error the buffer holds only zeros.

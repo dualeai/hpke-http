@@ -108,6 +108,10 @@ impl ChunkOpener {
         Self(Some(opener))
     }
 
+    pub(crate) fn near_limit(&self) -> bool {
+        self.0.as_ref().is_some_and(Opener::near_limit)
+    }
+
     /// Check one ciphertext. Gives its plaintext in the same buffer.
     pub(crate) fn open(&mut self, mut chunk: Vec<u8>, last: bool) -> Result<Vec<u8>, Error> {
         let mut opener = self.0.take().ok_or(Error::AuthenticationFailed)?;
@@ -136,6 +140,10 @@ pub(crate) struct ChunkSealer(Sealer<Active>);
 impl ChunkSealer {
     pub(crate) const fn new(sealer: Sealer<Active>) -> Self {
         Self(sealer)
+    }
+
+    pub(crate) const fn near_limit(&self) -> bool {
+        self.0.near_limit()
     }
 
     /// Append `text` to `out` in chunks of at most 64 KiB. `last`: the final chunk ends them, also if

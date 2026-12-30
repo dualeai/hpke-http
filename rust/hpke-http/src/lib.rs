@@ -157,6 +157,50 @@
 //! }
 //! ```
 //!
+//! # Socket
+//!
+//! A socket uses a WebSocket with the subprotocol [`SOCKET_PROTOCOL`]. Each outer message is binary.
+//! [`Client::connect`] gives the first one, and [`Server::authenticate_socket`] checks it. After the
+//! answer, each side has a [`SocketWriter`] and a [`SocketReader`]. The
+//! [protocol specification](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#socket) gives the
+//! timers and the close codes, which are the work of the host:
+//!
+//! ```
+//! use hpke_http::{
+//!     Client, Error, Limits, RequestStart, Server, ServerKey, SocketAnswer, SocketEvent, SocketHead,
+//!     SocketMessage, generate_key_pair,
+//! };
+//!
+//! fn main() -> Result<(), Error> {
+//!     let (private_key, public_key) = generate_key_pair(26)?.into_parts();
+//!     let psk = b"example pre-shared key with 48 bytes, not random!";
+//!     let key = ServerKey::pinned(&public_key)?;
+//!     let client = Client::new(key, psk.to_vec(), b"tenant-1".to_vec(), Limits::default())?;
+//!     let server = Server::new(&private_key, &public_key, Limits::default())?;
+//!     let head = SocketHead {
+//!         authority: b"api.example.test".to_vec(),
+//!         path: b"/chat".to_vec(),
+//!         headers: Vec::new(),
+//!     };
+//!     let (opening, first) = client.connect(&head)?;
+//!
+//!     let start = RequestStart::from_message(&first)?;
+//!     let socket = server.authenticate_socket(start, Some(psk))?.admit(true)?;
+//!     assert_eq!(socket.head.path, head.path);
+//!     let (mut from_client, _, first) = socket.accept(&[])?;
+//!
+//!     let SocketAnswer::Open { mut writer, .. } = opening.read(&first)? else {
+//!         return Err(Error::MalformedEnvelope);
+//!     };
+//!     // A long message has more than one frame: call `send` again with the number that it gives.
+//!     let (message, next) = writer.send(SocketMessage::Text("hello"), 0)?;
+//!     assert_eq!(next, None);
+//!     let event = from_client.read(&message)?;
+//!     assert_eq!(event, Some(SocketEvent::Text("hello".into())));
+//!     Ok(())
+//! }
+//! ```
+//!
 //! # C code and AWS-LC
 //!
 //! The build needs a C compiler: for AWS-LC, except in browsers, and for zstd. On
@@ -192,6 +236,7 @@ mod envelope;
 mod error;
 #[cfg(test)]
 mod exchange_tests;
+mod frame;
 mod hpke;
 mod keys;
 mod limits;
@@ -202,6 +247,7 @@ mod server;
 mod signature;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod signing;
+mod socket;
 mod sse;
 mod varint;
 #[cfg(test)]
@@ -222,6 +268,12 @@ pub use method::Method;
 pub use server::{
     Admitted, Authenticated, Refusal, RequestReader, RequestStart, ResponseRight, ResponseWriter,
     Server, StartReader,
+};
+pub use socket::{
+    AdmittedSocket, MAX_CLIENT_MESSAGE, MAX_SERVER_MESSAGE, SOCKET_CLOSE_SECS,
+    SOCKET_LIFETIME_SECS, SOCKET_OPEN_SECS, SOCKET_PING_SECS, SOCKET_PINGS, SOCKET_PROTOCOL,
+    SocketAnswer, SocketEvent, SocketFault, SocketHead, SocketMessage, SocketOpening, SocketReader,
+    SocketWriter,
 };
 pub use sse::SseSplitter;
 

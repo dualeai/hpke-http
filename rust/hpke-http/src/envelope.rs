@@ -10,8 +10,20 @@ use crate::{
     varint,
 };
 
-const REQUEST_LABEL: &[u8] = b"hpke-http/6 request";
-const RESPONSE_LABEL: &[u8] = b"hpke-http/6 response";
+/// The labels of one use of the format. A message of one use does not open in the other.
+pub(crate) struct Labels {
+    request: &'static [u8],
+    response: &'static [u8],
+}
+
+pub(crate) const HTTP: Labels = Labels {
+    request: b"hpke-http/6 request",
+    response: b"hpke-http/6 response",
+};
+pub(crate) const SOCKET: Labels = Labels {
+    request: b"hpke-http/6 channel request",
+    response: b"hpke-http/6 channel response",
+};
 /// The KEM, KDF and AEAD IDs, without the text `HPKE` in front.
 pub(crate) const SUITE: &[u8] = hpke::SUITE.split_at(4).1;
 /// Size of the key ID and the suite, which stand in front of the PSK ID.
@@ -28,8 +40,8 @@ pub(crate) fn write_header(key_id: u8, psk_id: &[u8]) -> Vec<u8> {
 }
 
 /// `header` has the bytes as sent.
-pub(crate) fn info(header: &[u8]) -> Vec<u8> {
-    [REQUEST_LABEL, &[0], header].concat()
+pub(crate) fn info(labels: &Labels, header: &[u8]) -> Vec<u8> {
+    [labels.request, &[0], header].concat()
 }
 
 /// What both sides keep of a request to protect its reply.
@@ -39,9 +51,13 @@ pub(crate) struct ReplySecret {
 }
 
 impl ReplySecret {
-    pub(crate) fn new(exporter: &Exporter<Active>, enc: Vec<u8>) -> Result<Self, Error> {
+    pub(crate) fn new(
+        labels: &Labels,
+        exporter: &Exporter<Active>,
+        enc: Vec<u8>,
+    ) -> Result<Self, Error> {
         let mut secret = Zeroizing::new([0; 32]);
-        exporter.export(RESPONSE_LABEL, secret.as_mut())?;
+        exporter.export(labels.response, secret.as_mut())?;
         Ok(Self { secret, enc })
     }
 
