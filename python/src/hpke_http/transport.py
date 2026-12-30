@@ -13,6 +13,7 @@ _OUTER_OK_STATUS = 200
 _NON_FORWARDABLE_FIELDS = frozenset(
     {
         "connection",
+        "expect",
         "host",
         "keep-alive",
         "proxy-authenticate",
@@ -26,7 +27,7 @@ _NON_FORWARDABLE_FIELDS = frozenset(
     }
 )
 # The HTTP library sets Accept-Encoding, but a logical reply has no content coding.
-_REQUEST_ONLY_NON_FORWARDABLE_FIELDS = frozenset({"accept-encoding", "expect"})
+_REQUEST_ONLY_NON_FORWARDABLE_FIELDS = frozenset({"accept-encoding"})
 
 
 class TransportError(RuntimeError):
@@ -57,7 +58,7 @@ class TransportError(RuntimeError):
 
 
 def filter_request_headers(fields: Iterable[tuple[str, str]]) -> tuple[Header, ...]:
-    """Drop transport fields, ``Accept-Encoding``, and ``Expect``. Keep the order of the other fields."""
+    """Drop transport fields and ``Accept-Encoding``. Keep the order of the other fields."""
     return _filter_headers(fields, _NON_FORWARDABLE_FIELDS | _REQUEST_ONLY_NON_FORWARDABLE_FIELDS)
 
 

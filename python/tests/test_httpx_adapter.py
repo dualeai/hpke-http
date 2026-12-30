@@ -137,6 +137,7 @@ async def test_httpx_adapter_rejects_ambient_client_state() -> None:
 def test_transport_filters_are_direction_aware_and_honor_connection_nominations() -> None:
     for name in (
         "connection",
+        "expect",
         "host",
         "keep-alive",
         "proxy-authenticate",
@@ -152,10 +153,9 @@ def test_transport_filters_are_direction_aware_and_honor_connection_nominations(
         assert filter_request_headers(fields) == (Header("x-logical", "yes"),)
         assert filter_response_headers(fields) == (Header("x-logical", "yes"),)
 
-    for name in ("accept-encoding", "expect"):
-        fields = ((name, "12"), ("x-logical", "yes"))
-        assert filter_request_headers(fields) == (Header("x-logical", "yes"),)
-        assert filter_response_headers(fields) == (Header(name, "12"), Header("x-logical", "yes"))
+    fields = (("accept-encoding", "12"), ("x-logical", "yes"))
+    assert filter_request_headers(fields) == (Header("x-logical", "yes"),)
+    assert filter_response_headers(fields) == (Header("accept-encoding", "12"), Header("x-logical", "yes"))
 
     assert filter_request_headers((("content-length", "12"),)) == (Header("content-length", "12"),)
 
@@ -180,7 +180,6 @@ def test_transport_filters_are_direction_aware_and_honor_connection_nominations(
     )
     assert filter_response_headers(fields) == (
         Header("content-length", "12"),
-        Header("expect", "100-continue"),
         Header("set-cookie", "first=1"),
         Header("set-cookie", "second=2"),
     )

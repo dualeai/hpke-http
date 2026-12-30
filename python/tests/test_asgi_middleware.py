@@ -1195,6 +1195,22 @@ async def test_asgi_lifespan_closes_native_server() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["expect", "te", "upgrade"])
+async def test_an_app_reply_loses_each_field_that_the_engine_refuses(name: str) -> None:
+    # The engine refuses these fields in both directions. A reply with one must reach the client without it.
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        headers = [(name.encode(), b"x"), (b"x-logical", b"yes")]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+    with _exchange(app) as (middleware, protected):
+        messages = await _invoke(middleware, protected.envelope)
+        assert messages[0]["status"] == 200
+        response = protected.open_response(cast(bytes, messages[1]["body"]))
+        assert response == Response(status=200, headers=(Header("x-logical", "yes"),), body=b"ok")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ending", ["raise", "return", "raise_at_startup"])
 async def test_an_app_with_no_lifespan_support_keeps_the_middleware_open(ending: str) -> None:
     # ASGI: when the app raises for the lifespan scope, "the server must continue".
