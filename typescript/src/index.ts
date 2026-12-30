@@ -1284,8 +1284,12 @@ export function ownedBytes(value: Uint8Array, name: string): Uint8Array {
   return Uint8Array.from(checkedBytes(value, name));
 }
 
-/** Refuse each value that is not a `Uint8Array`. The native modules would read some of them as no bytes. */
-function checkedBytes(value: Uint8Array, name: string): Uint8Array {
+/**
+ * Refuse each value that is not a `Uint8Array`. The native modules would read some of them as no bytes.
+ *
+ * @internal
+ */
+export function checkedBytes(value: Uint8Array, name: string): Uint8Array {
   if (!ArrayBuffer.isView(value) || value[Symbol.toStringTag] !== "Uint8Array") {
     throw new TypeError(`${name} must be a Uint8Array`);
   }

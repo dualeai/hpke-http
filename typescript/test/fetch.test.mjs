@@ -1211,6 +1211,47 @@ test("Browser Fetch sends a body when the browser has no Request.body", async ()
   }
 });
 
+test("Fetch refuses a body stream with a part that is not a Uint8Array", async () => {
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  let posts = 0;
+  const hpkeFetch = createHpkeFetch({
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (_input, init) => {
+        if (init.body instanceof ReadableStream) { await new Response(init.body).arrayBuffer(); }
+        posts += 1;
+        throw new Error("no server");
+      },
+    }),
+    psk: PSK,
+    pskId: PSK_ID,
+  });
+  const process = Object.getOwnPropertyDescriptor(globalThis, "process");
+  try {
+    for (const browser of [false, true]) {
+      if (browser) { Object.defineProperty(globalThis, "process", { ...process, get: () => undefined }); }
+      for (const part of [new Uint8Array([1, 2]).buffer, "text", new Uint16Array([1])]) {
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array([0]));
+            controller.enqueue(part);
+            controller.close();
+          },
+        });
+        await assert.rejects(
+          hpkeFetch("https://api.example.test/items", { method: "POST", body, duplex: "half" }),
+          (error) => /Uint8Array/.test(String(error.cause ?? error)),
+        );
+      }
+    }
+    assert.equal(posts, 0);
+  } finally {
+    Object.defineProperty(globalThis, "process", process);
+    hpkeFetch.close();
+  }
+});
+
 test("Browser Fetch refuses a large body when the browser cannot send a stream", async () => {
   await initialize();
   const keys = generateKeyPair(KEY_ID);

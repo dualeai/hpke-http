@@ -1,4 +1,4 @@
-import { Client, HpkeError, ServerKey, checkTrustedRoots, maximumBodyLength, normalizeLimits, ownedBytes, requireFacts, stateError } from "./index.js";
+import { Client, HpkeError, ServerKey, checkTrustedRoots, checkedBytes, maximumBodyLength, normalizeLimits, ownedBytes, requireFacts, stateError } from "./index.js";
 import type { Header, Limits, Method, RequestHead, Response, ResponsePart, ResponseReader } from "./index.js";
 
 /** Media type of the outer POST. */
@@ -651,7 +651,7 @@ function makeStreamEnvelope(
             reader.releaseLock();
             return;
           }
-          part = next.value;
+          part = checkedBytes(next.value, "each part of a body stream");
           offset = 0;
         }
         const cut = part.subarray(offset, offset + MAX_BUFFER_CHUNK);
@@ -739,7 +739,8 @@ async function inspectBody(
     while (true) {
       const next = await waitForCaller(reader.read(), signal);
       if (next.done) { break; }
-      const part = next.value;
+      // As native Fetch. The set() below would copy an ArrayBuffer as zero bytes.
+      const part = checkedBytes(next.value, "each part of a body stream");
       const total = length + part.byteLength;
       if (total > maximum) {
         return { kind: "stream", source: reader, read: [buffer.subarray(0, length), part] };
