@@ -430,7 +430,7 @@ def _refuse_early(server: Server, after: asyncio.Event | None = None) -> _Handle
 
 @pytest.mark.asyncio
 async def test_a_refusal_ends_an_upload_that_has_no_end() -> None:
-    # aiohttp reads the reply during the upload. HTTPX sends the whole body first.
+    # aiohttp reads the reply during the upload. HTTPX2 sends the whole body first.
     keys = make_local_keys(KEY_ID)
     with Server(keys.server_private_key, keys.key_record) as server:
         async with (

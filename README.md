@@ -32,7 +32,7 @@ As with HTTPS, message sizes, timing, and IP addresses stay visible: see
 
 | Language | Client | Server | Key tools |
 | --- | --- | --- | --- |
-| [Python](https://github.com/dualeai/hpke-http/blob/main/python/README.md) | Async HTTPX and aiohttp adapters | ASGI middleware for Starlette and FastAPI | Make, sign, and check keys |
+| [Python](https://github.com/dualeai/hpke-http/blob/main/python/README.md) | Async HTTPX2 and aiohttp adapters | ASGI middleware for Starlette and FastAPI | Make, sign, and check keys |
 | [TypeScript](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md) | Fetch function and WebSocket class for Node.js, Bun, and browsers | `Server` API for your own HTTP server | Make server key pairs |
 | [Rust](https://docs.rs/hpke-http/6/hpke_http/) | `Client` API for your own HTTP client | `Server` API for your own HTTP server | Make, sign, and check keys |
 
@@ -120,8 +120,8 @@ Observers can also learn this:
 
 | Task | Install | Guide |
 | --- | --- | --- |
-| Try client and server on one computer | `python -m pip install 'hpke-http[httpx,fastapi]~=6.0'` | [Python demo](https://github.com/dualeai/hpke-http/blob/main/python/README.md#run-a-local-round-trip) |
-| Call from Python | `python -m pip install 'hpke-http[httpx]~=6.0'`, or `[aiohttp]` | [HTTPX](https://github.com/dualeai/hpke-http/blob/main/python/README.md#send-requests-with-httpx), [aiohttp](https://github.com/dualeai/hpke-http/blob/main/python/README.md#send-requests-with-aiohttp) |
+| Try client and server on one computer | `python -m pip install 'hpke-http[httpx2,fastapi]~=6.0'` | [Python demo](https://github.com/dualeai/hpke-http/blob/main/python/README.md#run-a-local-round-trip) |
+| Call from Python | `python -m pip install 'hpke-http[httpx2]~=6.0'`, or `[aiohttp]` | [HTTPX2](https://github.com/dualeai/hpke-http/blob/main/python/README.md#send-requests-with-httpx2), [aiohttp](https://github.com/dualeai/hpke-http/blob/main/python/README.md#send-requests-with-aiohttp) |
 | Serve from Python | `python -m pip install 'hpke-http[fastapi]~=6.0'` | [ASGI app](https://github.com/dualeai/hpke-http/blob/main/python/README.md#protect-an-asgi-app) |
 | Call from Node.js, Bun, or a browser, or serve from Node.js or Bun | `npm install '@dualeai/hpke-http@^6.0.0'` | [First call](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#send-a-request-and-read-its-reply), [upload](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#upload-a-file-or-body-stream), [SSE](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#read-an-sse-reply), [low-level server](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#low-level-server) |
 | Use your own HTTP stack in Rust | `cargo add hpke-http@6.0` | [Examples](https://docs.rs/hpke-http/6/hpke_http/), [key signing](https://docs.rs/hpke-http/6/hpke_http/signing/), [HTTP fields](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#https-binding) |
@@ -271,7 +271,7 @@ These rules are for each server, in any language:
     your reply. So read the rest, but set a time limit for it, for example 10 seconds: a
     client with no PSK can send without end. If the body did not end by then, close the
     connection, or on HTTP/2 and HTTP/3 only the stream. A size limit for the rest is
-    optional: with one, HTTPX, and browsers over HTTP/1.1, can lose the reply to a larger
+    optional: with one, HTTPX2, and browsers over HTTP/1.1, can lose the reply to a larger
     upload.
   - On ASGI, also with the Python middleware, only your ASGI server can do this. Some set no
     time limit, for the rest or for the whole body: then use a proxy that reads the whole

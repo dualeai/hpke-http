@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import cast
 
-import httpx
+import httpx2
 import pytest
 from starlette.applications import Starlette
 from starlette.routing import Mount
@@ -33,7 +33,7 @@ from hpke_http.middleware._discovery import (
 )
 from hpke_http.middleware._shared_key import KeyLease
 from hpke_http.middleware.fastapi import HPKEMiddleware
-from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
+from hpke_http.middleware.httpx2 import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import RESPONSE_MEDIA_TYPE
 from tests.exchange import OpenedRequest, open_request, read_start
@@ -47,13 +47,13 @@ FIXTURE = Path(__file__).resolve().parents[2] / "rust/hpke-http/tests/vectors/ke
 FIXTURE_ROOT = json.loads(FIXTURE.read_text())["root_public_key_pem"]
 
 
-def _key_reply(record: bytes | None) -> httpx.Response:
-    return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=record)
+def _key_reply(record: bytes | None) -> httpx2.Response:
+    return httpx2.Response(200, headers={"content-type": "application/octet-stream"}, content=record)
 
 
-def _ok_reply(opened: OpenedRequest) -> httpx.Response:
+def _ok_reply(opened: OpenedRequest) -> httpx2.Response:
     reply = opened.right.protect(200, (), b"ok")
-    return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=reply)
+    return httpx2.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=reply)
 
 
 def test_public_key_from_private_gives_the_frozen_public_file() -> None:
@@ -98,16 +98,16 @@ def test_https_origin_normalizes_host_forms_and_rejects_other_sources() -> None:
 
 
 @pytest.mark.asyncio
-async def test_httpx_shared_source_applies_logical_defaults_and_timeout() -> None:
+async def test_httpx2_shared_source_applies_logical_defaults_and_timeout() -> None:
     keys = make_local_keys(KEY_ID)
     server = Server(keys.server_private_key, keys.key_record)
     methods: list[str] = []
 
-    async def transport(request: httpx.Request) -> httpx.Response:
+    async def transport(request: httpx2.Request) -> httpx2.Response:
         methods.append(request.method)
         if request.method == "GET":
             return _key_reply(record_body(keys))
-        assert request.extensions["timeout"] == httpx.Timeout(2).as_dict()
+        assert request.extensions["timeout"] == httpx2.Timeout(2).as_dict()
         opened = open_request(server, await request.aread(), PSK)
         assert opened.head.path == "/items?q=1"
         assert any(field.name == "x-logical" and field.value == "yes" for field in opened.head.headers)
@@ -115,7 +115,7 @@ async def test_httpx_shared_source_applies_logical_defaults_and_timeout() -> Non
 
     try:
         async with HPKEEndpoint(
-            ENDPOINT, trusted_roots=[keys.root_public_key], transport=httpx.MockTransport(transport), timeout=2
+            ENDPOINT, trusted_roots=[keys.root_public_key], transport=httpx2.MockTransport(transport), timeout=2
         ) as source:
             async with HPKEAsyncClient(source, PSK, PSK_ID, headers={"x-logical": "yes"}, params={"q": "1"}) as client:
                 assert (await client.get("https://api.example.test/items")).content == b"ok"
@@ -125,12 +125,12 @@ async def test_httpx_shared_source_applies_logical_defaults_and_timeout() -> Non
 
 
 @pytest.mark.asyncio
-async def test_httpx_shares_one_key_across_clients_then_posts_to_same_url() -> None:
+async def test_httpx2_shares_one_key_across_clients_then_posts_to_same_url() -> None:
     keys = make_local_keys(KEY_ID)
     server = Server(keys.server_private_key, keys.key_record)
     methods: list[str] = []
 
-    async def transport(request: httpx.Request) -> httpx.Response:
+    async def transport(request: httpx2.Request) -> httpx2.Response:
         methods.append(request.method)
         assert str(request.url) == ENDPOINT
         if request.method == "GET":
@@ -144,7 +144,7 @@ async def test_httpx_shares_one_key_across_clients_then_posts_to_same_url() -> N
         return _ok_reply(opened)
 
     async with HPKEEndpoint(
-        ENDPOINT, trusted_roots=[keys.root_public_key], transport=httpx.MockTransport(transport)
+        ENDPOINT, trusted_roots=[keys.root_public_key], transport=httpx2.MockTransport(transport)
     ) as source:
         async with HPKEAsyncClient(source, PSK, PSK_ID) as client:
             assert (await client.get("https://API.example.test:443/items")).content == b"ok"
@@ -185,11 +185,11 @@ async def test_a_bad_header_gives_the_same_code_for_each_key_source() -> None:
     # The engine checks the server key when it reads the record, so a bad app field is never a fault of the key.
     keys = make_local_keys(KEY_ID)
 
-    async def transport(_request: httpx.Request) -> httpx.Response:
+    async def transport(_request: httpx2.Request) -> httpx2.Response:
         return _key_reply(record_body(keys))
 
     async with HPKEEndpoint(
-        ENDPOINT, trusted_roots=[keys.root_public_key], transport=httpx.MockTransport(transport)
+        ENDPOINT, trusted_roots=[keys.root_public_key], transport=httpx2.MockTransport(transport)
     ) as source:
         async with HPKEAsyncClient(source, PSK, PSK_ID) as client:
             with pytest.raises(ProtocolError) as discovered:
@@ -213,7 +213,7 @@ def test_client_refuses_raw_key_bytes() -> None:
 
 
 @pytest.mark.asyncio
-async def test_httpx_bridge_and_library_keep_distinct_keys_and_protected_bearer() -> None:
+async def test_httpx2_bridge_and_library_keep_distinct_keys_and_protected_bearer() -> None:
     bridge = make_local_keys(1)
     library = make_local_keys(2)
     token = b"a complete API token with more than 32 bytes"
@@ -224,7 +224,7 @@ async def test_httpx_bridge_and_library_keep_distinct_keys_and_protected_bearer(
     bridge_endpoint = "https://api.example.test/http-bridge/v1/hpke"
     library_endpoint = "https://api.example.test/libraries/v1/hpke"
 
-    async def transport(request: httpx.Request) -> httpx.Response:
+    async def transport(request: httpx2.Request) -> httpx2.Response:
         path = request.url.path
         methods.append((path, request.method))
         server = bridge_server if path == "/http-bridge/v1/hpke" else library_server
@@ -240,10 +240,10 @@ async def test_httpx_bridge_and_library_keep_distinct_keys_and_protected_bearer(
 
     try:
         async with HPKEEndpoint(
-            bridge_endpoint, trusted_roots=[bridge.root_public_key], transport=httpx.MockTransport(transport)
+            bridge_endpoint, trusted_roots=[bridge.root_public_key], transport=httpx2.MockTransport(transport)
         ) as bridge_source:
             async with HPKEEndpoint(
-                library_endpoint, trusted_roots=[library.root_public_key], transport=httpx.MockTransport(transport)
+                library_endpoint, trusted_roots=[library.root_public_key], transport=httpx2.MockTransport(transport)
             ) as library_source:
                 for source in (bridge_source, library_source):
                     for _ in range(2):
@@ -266,15 +266,15 @@ async def test_httpx_bridge_and_library_keep_distinct_keys_and_protected_bearer(
 
 
 @pytest.mark.asyncio
-async def test_httpx_unicode_origin_matches_the_wire_host() -> None:
+async def test_httpx2_unicode_origin_matches_the_wire_host() -> None:
     calls: list[tuple[str, str]] = []
 
-    def transport(request: httpx.Request) -> httpx.Response:
+    def transport(request: httpx2.Request) -> httpx2.Response:
         calls.append((request.method, str(request.url)))
-        return httpx.Response(503)
+        return httpx2.Response(503)
 
     async with HPKEEndpoint(
-        "https://faß.example/protected", trusted_roots=[UNUSED_ROOT], transport=httpx.MockTransport(transport)
+        "https://faß.example/protected", trusted_roots=[UNUSED_ROOT], transport=httpx2.MockTransport(transport)
     ) as source:
         async with HPKEAsyncClient(source, PSK, PSK_ID) as client:
             with pytest.raises(TransportError) as wrong:
@@ -387,7 +387,7 @@ async def test_asgi_key_route_works_inside_starlette_mount() -> None:
     try:
         endpoint = "https://api.example.test/api/protected"
         async with HPKEEndpoint(
-            endpoint, trusted_roots=[keys.root_public_key], transport=httpx.ASGITransport(app=host)
+            endpoint, trusted_roots=[keys.root_public_key], transport=httpx2.ASGITransport(app=host)
         ) as source:
             async with HPKEAsyncClient(source, PSK, PSK_ID) as client:
                 assert (await client.get("https://api.example.test/items")).content == b"mounted"

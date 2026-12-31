@@ -1,4 +1,4 @@
-"""HTTPX client adapter for checked finite and live SSE responses. It runs on asyncio only, not on trio."""
+"""HTTPX2 client adapter for checked finite and live SSE responses. It runs on asyncio only, not on trio."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from contextlib import aclosing, asynccontextmanager
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from typing import Any, Self, cast
 
-import httpx
+import httpx2
 
 from hpke_http.middleware._client import (
     DEFAULT_GET_TIMEOUT_S,
@@ -25,7 +25,7 @@ from hpke_http.transport import TransportError
 
 # Options that add credentials, cookies, hooks, redirects, or request defaults to the outer requests.
 _FORBIDDEN_OPTIONS = {"auth", "base_url", "cookies", "event_hooks", "follow_redirects", "headers", "params"}
-_NETWORK_ERRORS = (httpx.HTTPError,)
+_NETWORK_ERRORS = (httpx2.HTTPError,)
 
 
 class _RejectAllCookiePolicy(DefaultCookiePolicy):
@@ -38,16 +38,16 @@ class _RejectAllCookiePolicy(DefaultCookiePolicy):
         return False
 
 
-class _RequestOnlyTransport(httpx.AsyncBaseTransport):
-    """Let HTTPX build logical requests without opening a second pool."""
+class _RequestOnlyTransport(httpx2.AsyncBaseTransport):
+    """Let HTTPX2 build logical requests without opening a second pool."""
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         del request
         raise StateError("logical request client cannot send outer HTTP")
 
 
 class HPKEEndpoint(EndpointCore):
-    """One HTTPS endpoint of the service: its server key and one HTTPX pool.
+    """One HTTPS endpoint of the service: its server key and one HTTPX2 pool.
 
     Give one of ``trusted_roots`` and ``pinned_key``. ``trusted_roots`` holds the
     root public keys of the service as PEM text: the endpoint gets the server key
@@ -75,15 +75,18 @@ class HPKEEndpoint(EndpointCore):
         trusted_roots: Sequence[str] | None = None,
         pinned_key: str | None = None,
         get_timeout_s: float = DEFAULT_GET_TIMEOUT_S,
-        transport: httpx.AsyncBaseTransport | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
         **transport_options: Any,
     ) -> None:
         reject_options(transport_options, _FORBIDDEN_OPTIONS)
         if isinstance(transport_options.get("limits"), Limits):
-            raise TypeError("limits of an endpoint must be httpx.Limits; give hpke_http.Limits to the client")
+            raise TypeError("limits of an endpoint must be httpx2.Limits; give hpke_http.Limits to the client")
         # First, so that an error leaves no open HTTP client.
         super().__init__(endpoint, trusted_roots, pinned_key, get_timeout_s)
-        self._http = httpx.AsyncClient(
+        # NOTE: Do not go back to HTTPX. If asyncio cancels a call at the wrong moment, its pool (httpcore 1.0.9) keeps
+        # a dead connection, and in the end no new call can start.
+        # Source: https://github.com/encode/httpcore/discussions/1137
+        self._http = httpx2.AsyncClient(
             transport=transport,
             cookies=CookieJar(policy=_RejectAllCookiePolicy()),
             follow_redirects=False,
@@ -94,7 +97,7 @@ class HPKEEndpoint(EndpointCore):
     _network_errors = _NETWORK_ERRORS
 
     async def _get(self, headers: dict[str, str]) -> OuterReply:
-        return await _send(self._http, "GET", self._url, headers, None, httpx.Timeout(None).as_dict())
+        return await _send(self._http, "GET", self._url, headers, None, httpx2.Timeout(None).as_dict())
 
     async def _close_http(self) -> None:
         await self._http.aclose()
@@ -114,8 +117,8 @@ class HPKEEndpoint(EndpointCore):
         await self.aclose()
 
 
-class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, Any, httpx.Response]]):
-    """Send protected HTTPX requests with one PSK through one endpoint.
+class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx2.URL, Coroutine[Any, Any, httpx2.Response]]):
+    """Send protected HTTPX2 requests with one PSK through one endpoint.
 
     Set the TLS, pool, and timeout options on the ``HPKEEndpoint``. ``headers`` and
     ``params`` are defaults of each app request. The URL of a request must have the
@@ -138,12 +141,12 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
         *,
         target_origin: str | None = None,
         limits: Limits = DEFAULT_LIMITS,
-        headers: httpx.Headers | Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
-        params: httpx.QueryParams | Mapping[str, Any] | Sequence[tuple[str, Any]] | str | None = None,
+        headers: httpx2.Headers | Mapping[str, str] | Sequence[tuple[str, str]] | None = None,
+        params: httpx2.QueryParams | Mapping[str, Any] | Sequence[tuple[str, Any]] | str | None = None,
     ) -> None:
         self._configure(endpoint, psk, psk_id, target_origin, limits)
         self._outer_http = endpoint._http  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-        self._http = httpx.AsyncClient(
+        self._http = httpx2.AsyncClient(
             transport=_RequestOnlyTransport(),
             headers=headers,
             params=cast(Any, params),
@@ -152,7 +155,7 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
             follow_redirects=False,
             trust_env=False,
         )
-        self._endpoint = httpx.URL(endpoint.endpoint)
+        self._endpoint = httpx2.URL(endpoint.endpoint)
 
     async def __aenter__(self) -> Self:
         return self
@@ -171,7 +174,7 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
 
     @asynccontextmanager
     async def stream(
-        self, method: str, url: str | httpx.URL, **request_options: Any
+        self, method: str, url: str | httpx2.URL, **request_options: Any
     ) -> AsyncGenerator[HPKEStreamResponse, None]:
         """Open a reply with ``async with``.
 
@@ -186,9 +189,9 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
     async def request(
         self,
         method: str,
-        url: str | httpx.URL,
+        url: str | httpx2.URL,
         **request_options: Any,
-    ) -> httpx.Response:
+    ) -> httpx2.Response:
         """Send one protected request, and return its whole checked reply.
 
         The URL must be absolute HTTPS on the target origin, with no credentials in
@@ -205,7 +208,7 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
         async with aclosing(await self._open_stream(method, url, request_options, live=False)) as stream:
             if stream.mode == "sse":
                 raise StateError("use stream() for an SSE reply")
-            return httpx.Response(
+            return httpx2.Response(
                 status_code=stream.status_code,
                 headers=stream.headers,
                 content=await stream.read(),
@@ -215,7 +218,7 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
     async def _open_stream(
         self,
         method: str,
-        url: str | httpx.URL,
+        url: str | httpx2.URL,
         request_options: dict[str, Any],
         *,
         live: bool,
@@ -244,7 +247,7 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx.URL, Coroutine[Any, A
             driver,
             logical,
             driver.reply.status,
-            httpx.Headers([(field.name, field.value) for field in headers]),
+            httpx2.Headers([(field.name, field.value) for field in headers]),
             self._streams,
         )
 
@@ -259,9 +262,9 @@ class HPKEStreamResponse(CheckedReply):
     def __init__(
         self,
         driver: CheckedStream,
-        request: httpx.Request,
+        request: httpx2.Request,
         status_code: int,
-        headers: httpx.Headers,
+        headers: httpx2.Headers,
         registry: set[Closable],
     ) -> None:
         super().__init__(driver, registry)
@@ -271,14 +274,14 @@ class HPKEStreamResponse(CheckedReply):
 
 
 async def _send(
-    http: httpx.AsyncClient,
+    http: httpx2.AsyncClient,
     method: str,
-    url: str | httpx.URL,
+    url: str | httpx2.URL,
     headers: dict[str, str],
     body: AsyncIterator[bytes] | None,
     timeout: dict[str, Any],  # noqa: ASYNC109
 ) -> OuterReply:
-    outer = httpx.Request(method, url, headers=headers, content=body)
+    outer = httpx2.Request(method, url, headers=headers, content=body)
     outer.extensions["timeout"] = timeout
     response = await http.send(outer, stream=True, auth=None, follow_redirects=False)
     return OuterReply(
@@ -290,7 +293,7 @@ async def _send(
     )
 
 
-async def _raw_chunks(response: httpx.Response) -> AsyncIterator[bytes]:
+async def _raw_chunks(response: httpx2.Response) -> AsyncIterator[bytes]:
     # A custom transport can return a reply that is already read.
     if response.is_stream_consumed:
         yield response.content
@@ -299,8 +302,8 @@ async def _raw_chunks(response: httpx.Response) -> AsyncIterator[bytes]:
             yield chunk
 
 
-async def _request_chunks(source: httpx.SyncByteStream | httpx.AsyncByteStream) -> AsyncGenerator[bytes, None]:
-    if isinstance(source, httpx.AsyncByteStream):
+async def _request_chunks(source: httpx2.SyncByteStream | httpx2.AsyncByteStream) -> AsyncGenerator[bytes, None]:
+    if isinstance(source, httpx2.AsyncByteStream):
         async for chunk in source:
             yield chunk
     else:

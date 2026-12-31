@@ -1,6 +1,6 @@
 # hpke-http for Python
 
-**Post-quantum encryption for HTTPX, aiohttp, and ASGI apps: a proxy that decrypts HTTPS still cannot read the calls.**
+**Post-quantum encryption for HTTPX2, aiohttp, and ASGI apps: a proxy that decrypts HTTPS still cannot read the calls.**
 
 A CDN or reverse proxy can route your calls, but cannot read the app method, path,
 query, headers, body, or reply. Each side refuses a changed message. A post-quantum
@@ -11,7 +11,7 @@ Use it when you control both the client and the server, can give each client a s
 pre-shared key (PSK), and can run a replay store. All server workers share this store: it
 remembers each request, so that the server refuses a copy.
 
-- Call with async HTTPX or aiohttp: send JSON, forms, files, or byte streams, and read
+- Call with async HTTPX2 or aiohttp: send JSON, forms, files, or byte streams, and read
   complete replies or live server-sent events (SSE).
 - Protect a FastAPI or Starlette app with `HPKEMiddleware`. Your app gets a protected request
   only after the whole request passes its checks. The browser and Node.js clients of the
@@ -20,18 +20,18 @@ remembers each request, so that the server refuses a copy.
 - Open and serve protected WebSockets with aiohttp and `HPKEMiddleware`.
 - Make and sign the keys with the included command, `python -m hpke_http.keys`.
 
-For an existing app, go to [HTTPX](#send-requests-with-httpx),
+For an existing app, go to [HTTPX2](#send-requests-with-httpx2),
 [aiohttp](#send-requests-with-aiohttp), [ASGI middleware](#protect-an-asgi-app),
 [SSE replies](#read-an-sse-reply), [WebSockets](#open-a-websocket), or
 [errors](#errors).
 
 ## Install the published package
 
-Install version 6 with the HTTPX and aiohttp clients and the FastAPI middleware used
+Install version 6 with the HTTPX2 and aiohttp clients and the FastAPI middleware used
 below:
 
 ```sh
-python -m pip install 'hpke-http[httpx,aiohttp,fastapi]~=6.0'
+python -m pip install 'hpke-http[httpx2,aiohttp,fastapi]~=6.0'
 ```
 
 Keep only the extras you need. The `fastapi` extra installs Starlette and multipart
@@ -71,20 +71,20 @@ your app must still handle.
 ## Run a local round trip
 
 Save this as `demo.py` and run `python demo.py`. It sends JSON to a local app
-and prints the checked reply. HTTPX connects to the app in the same process, so
+and prints the checked reply. HTTPX2 connects to the app in the same process, so
 you need no server and no TLS certificate.
 
 ```python
 import asyncio
 import secrets
 
-import httpx
+import httpx2
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from hpke_http.middleware.fastapi import HPKEMiddleware
-from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
+from hpke_http.middleware.httpx2 import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.testing import make_local_keys
 
 
@@ -119,7 +119,7 @@ async def main():
         transport_path="/protected",
     )
     try:
-        transport = httpx.ASGITransport(app=protected_app)
+        transport = httpx2.ASGITransport(app=protected_app)
         async with HPKEEndpoint(
             "https://api.example.test/protected",
             trusted_roots=[keys.root_public_key],
@@ -329,7 +329,10 @@ browser_app = CORSMiddleware(
 
 Expose `Content-Encoding`: the client must see a coding that a proxy adds.
 
-## Send requests with HTTPX
+## Send requests with HTTPX2
+
+[HTTPX2](https://github.com/pydantic/httpx2) is a fork of HTTPX with almost the same API. Its
+import name is `httpx2`.
 
 You need three values. [What a real service
 needs](https://github.com/dualeai/hpke-http/blob/main/README.md#what-a-real-service-needs)
@@ -340,7 +343,7 @@ explains them:
 - `psk_id`: the PSK ID, as `bytes`, for example `b"tenant-42"`.
 
 ```python
-from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
+from hpke_http.middleware.httpx2 import HPKEAsyncClient, HPKEEndpoint
 
 url = "https://api.example.test/protected"
 async with HPKEEndpoint(url, trusted_roots=[root]) as endpoint:
@@ -355,7 +358,7 @@ async with HPKEEndpoint(url, trusted_roots=[root]) as endpoint:
 ```
 
 `post()` and the other request methods wait for a **finite reply** (any reply that
-is not SSE) and return a checked `httpx.Response`. Use HTTPX `content`, `data`,
+is not SSE) and return a checked `httpx2.Response`. Use HTTPX2 `content`, `data`,
 `json`, or `files`. Give a binary `content` as `bytes` or as an async iterable of `bytes`.
 
 For an SSE reply, call `client.stream()` while the client is open. Supply
@@ -369,13 +372,13 @@ async with client.stream("GET", "https://api.example.test/events", timeout=30.0)
         handle_event(event)
 ```
 
-The reply of `stream()` has its own type, not `httpx.Response`: see its [API and reader
+The reply of `stream()` has its own type, not `httpx2.Response`: see its [API and reader
 rules](#read-an-sse-reply).
 
 ## Send requests with aiohttp
 
-This example uses the `url`, `root`, `psk`, and `psk_id` of the [HTTPX
-example](#send-requests-with-httpx).
+This example uses the `url`, `root`, `psk`, and `psk_id` of the [HTTPX2
+example](#send-requests-with-httpx2).
 
 ```python
 import aiohttp
@@ -426,12 +429,12 @@ if socket.close_code == 1006:
   code 1001 before it is one hour old: then open a new one. After a lost socket, first wait
   a random time, and longer after each new failure (RFC 6455, section 7.2.3).
 
-HTTPX has no WebSocket.
+The HTTPX2 client of this library has no WebSocket.
 
 ## Read an SSE reply
 
 In both libraries, the reply of `stream()` has `headers`, `mode`, `read()`, and `iter_sse()`.
-HTTPX uses `status_code`; aiohttp uses `status`.
+HTTPX2 uses `status_code`; aiohttp uses `status`.
 
 - Check `mode`, then read the body once: `iter_sse()` for SSE, or
   `await response.read()` for a finite reply. A finite reply is whole and checked
@@ -451,7 +454,7 @@ HTTPX uses `status_code`; aiohttp uses `status`.
 Use a pin when you already have the server public key file (`server-7.public.pem`):
 
 ```python
-from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
+from hpke_http.middleware.httpx2 import HPKEAsyncClient, HPKEEndpoint
 
 async with HPKEEndpoint(url, pinned_key=server_public_key) as endpoint:
     async with HPKEAsyncClient(endpoint, psk, psk_id) as client:
@@ -475,13 +478,13 @@ port) as the endpoint. If the app has another origin, such as behind a gateway, 
 `target_origin` on the client and `expected_authority` on the server: see
 [routing](#routing-and-server-setup). The clients do not send a URL fragment.
 
-- HTTPX requests accept the usual body options, and `headers`, `params`, and
+- HTTPX2 requests accept the usual body options, and `headers`, `params`, and
   `timeout`.
 - aiohttp requests accept `params`, `headers`, `data`, `json`, and `timeout`. The
   session has only part of the `ClientSession` API.
 - Credentials: put bearer tokens in `headers`: the client encrypts them. A proxy can read
   the outer request, so `HPKEEndpoint` refuses each option that can add credentials to it:
-  `auth`, `headers`, cookies, `trust_env`, for HTTPX also `event_hooks`, and for aiohttp also
+  `auth`, `headers`, cookies, `trust_env`, for HTTPX2 also `event_hooks`, and for aiohttp also
   `middlewares`, `trace_configs`, and `request_class`.
 - Redirects: you get an app redirect as its 3xx reply; the clients do not follow it.
 - Headers: the clients remove transport fields, such as `Connection` and `Host`. Do not
@@ -496,9 +499,12 @@ on one event loop only. It holds the HTTP connections, and gives its clients the
 server key until the key's **lease** ends (one hour by default; the key record sets
 it).
 
-Set the options of the HTTP library on `HPKEEndpoint`: TLS, pool, and timeout for HTTPX, or
+Set the options of the HTTP library on `HPKEEndpoint`: TLS, pool, and timeout for HTTPX2, or
 connector and session for aiohttp. Set default `headers` and `params` of the app requests
 on `HPKEAsyncClient`.
+
+HTTPX2 uses the root certificates of the system. A small container image can have none: install
+its `ca-certificates` package, or pass your own `ssl.SSLContext` as `verify`.
 
 For your own transport, `await endpoint.get_key()` returns a `hpke_http.middleware.KeyLease` with
 `server_key` and `valid()`. Check `valid()` just before you start a POST.
@@ -508,7 +514,7 @@ For your own transport, `await endpoint.get_key()` returns a `hpke_http.middlewa
 | Limit of | Set it with | Default | Error |
 | --- | --- | --- | --- |
 | Key GET | `get_timeout_s` of `HPKEEndpoint` | 10 seconds | `TimeoutError` |
-| POST and its reply | `timeout` of the request, or else of `HPKEEndpoint` | HTTPX: 5 seconds without data. aiohttp: 5 minutes in total. | `TransportError` with `network_error` |
+| POST and its reply | `timeout` of the request, or else of `HPKEEndpoint` | HTTPX2: 5 seconds without data. aiohttp: 5 minutes in total. | `TransportError` with `network_error` |
 | Live reply of `stream()` | `timeout` of the call, as in the SSE examples | No read timeout, and with aiohttp no total timeout | `TransportError` with `network_error` |
 | Opening of a WebSocket | `open_timeout_s` of `ws_connect()` | 30 seconds, from the end of the key GET to the answer of the app | `TimeoutError` |
 | Whole call | Your own deadline, such as `asyncio.wait_for()` | None | The error of your deadline |
@@ -522,16 +528,17 @@ end your task. Use `anyio.create_task_group()`, or put the limit inside each cal
 
 Use `async with` to close clients, endpoints, and live replies. For manual cleanup:
 
-- HTTPX: call `await client.aclose()`, then `await endpoint.aclose()`.
+- HTTPX2: call `await client.aclose()`, then `await endpoint.aclose()`.
 - aiohttp: call `await session.close()`, then `await endpoint.close()`.
 - If you close a client or an endpoint, each of its open calls and live replies raises
   `StateError`, or `TransportError` with `network_error`. A call that waits for your body
   source or for the server can raise it only after that wait.
 - An open WebSocket: `await socket.close()` ends it well. A close of its client or its
   endpoint cuts it, and both sides get code 1006.
-- Async body sources: the client does not close your async iterable. Put the cleanup
-  of an async generator in a `finally` block inside it. Do not call `aclose()` just
-  after a cancel, a timeout, or an early reply: with aiohttp and some HTTPX transports,
+- Async body sources: put the cleanup of an async generator in a `finally` block inside
+  it. The HTTPX2 client closes the generator, but the call can end before this cleanup does.
+  The aiohttp client does not close your async iterable. Do not call `aclose()` just
+  after a cancel, a timeout, or an early reply: with aiohttp and some HTTPX2 transports,
   another task can still read the source, and `aclose()` raises `RuntimeError`.
 
 Keep few copies of secrets: Python cannot erase `bytes` in place.
@@ -565,7 +572,7 @@ empty, your app gets its clear size in `Content-Length`, also if the client sent
 The limits of your app for forms, files, and replies still apply, but your app runs only
 after the whole upload arrived. To refuse a large upload before its end, set
 `max_request_bytes` on the server. The middleware then stores no more, and refuses the call
-with a 400. A client with the same limit raises `limit_exceeded` itself. Over HTTP/1.1, HTTPX
+with a 400. A client with the same limit raises `limit_exceeded` itself. Over HTTP/1.1, HTTPX2
 sends the whole upload before it reads the 400. If your ASGI server closes the connection
 before a client reads the 400, this client can raise `network_error`. Then only the [log of
 the middleware](https://github.com/dualeai/hpke-http/blob/main/README.md#log-of-the-refusals)

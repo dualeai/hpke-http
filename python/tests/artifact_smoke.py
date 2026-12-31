@@ -81,13 +81,13 @@ def check_events(client: Client, server: Server) -> None:
 
 
 async def check_adapter_discovery(keys: LocalKeys) -> None:
-    """Use the installed host and HTTPX adapter through their public APIs."""
-    import httpx
+    """Use the installed host and HTTPX2 adapter through their public APIs."""
+    import httpx2
     from starlette.types import Receive, Scope, Send
 
     from hpke_http.middleware.aiohttp import HPKEClientSession
     from hpke_http.middleware.fastapi import HPKEMiddleware
-    from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
+    from hpke_http.middleware.httpx2 import HPKEAsyncClient, HPKEEndpoint
 
     if not (
         HPKEClientSession.__module__.startswith("hpke_http.") and HPKEMiddleware.__module__.startswith("hpke_http.")
@@ -131,7 +131,7 @@ async def check_adapter_discovery(keys: LocalKeys) -> None:
     try:
         endpoint = "https://artifact.example.test/protected"
         async with HPKEEndpoint(
-            endpoint, trusted_roots=[keys.root_public_key], transport=httpx.ASGITransport(app=host)
+            endpoint, trusted_roots=[keys.root_public_key], transport=httpx2.ASGITransport(app=host)
         ) as source:
             for _ in range(2):
                 async with HPKEAsyncClient(source, PSK, PSK_ID) as client:

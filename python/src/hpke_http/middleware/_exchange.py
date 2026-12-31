@@ -1,4 +1,4 @@
-"""The request body writer and the reply reader that HTTPX and aiohttp share."""
+"""The request body writer and the reply reader that HTTPX2 and aiohttp share."""
 
 from __future__ import annotations
 

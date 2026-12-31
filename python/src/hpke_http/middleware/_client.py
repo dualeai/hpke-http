@@ -1,4 +1,4 @@
-"""The steps of one protected call that are the same for HTTPX and aiohttp."""
+"""The steps of one protected call that are the same for HTTPX2 and aiohttp."""
 
 from __future__ import annotations
 
@@ -132,7 +132,7 @@ class EndpointCore(ABC):
 
     async def _shutdown(self) -> None:
         self._key.check_loop()
-        # A cancel can stop a close, so a second close runs each step again. HTTPX then does nothing, because it marks
+        # A cancel can stop a close, so a second close runs each step again. HTTPX2 then does nothing, because it marks
         # its client as closed before it closes the connections.
         try:
             await self._key.aclose()

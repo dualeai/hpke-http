@@ -1,8 +1,8 @@
-"""Optional adapters for requests, live SSE replies, and WebSockets. HTTPX has no WebSockets.
+"""Optional adapters for requests, live SSE replies, and WebSockets. The HTTPX2 client has no WebSockets.
 
 Import each adapter from the module of its library:
 
-- ``hpke_http.middleware.httpx.HPKEEndpoint`` and ``HPKEAsyncClient``
+- ``hpke_http.middleware.httpx2.HPKEEndpoint`` and ``HPKEAsyncClient``
 - ``hpke_http.middleware.aiohttp.HPKEEndpoint`` and ``HPKEClientSession``
 - ``hpke_http.middleware.fastapi.HPKEMiddleware`` for FastAPI and Starlette
 

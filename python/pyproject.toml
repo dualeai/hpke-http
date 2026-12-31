@@ -20,7 +20,7 @@ keywords = [
     "ml-kem",
     "fastapi",
     "aiohttp",
-    "httpx",
+    "httpx2",
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -74,9 +74,10 @@ fastapi = [
 aiohttp = [
     "aiohttp~=3.13",
 ]
-# httpx client (optional for client-side)
-httpx = [
-    "httpx~=0.28",
+# httpx2 client (optional for client-side)
+# Before 2.18.2, a cancelled TLS handshake leaves its socket open. Source: https://github.com/pydantic/httpx2/pull/1436
+httpx2 = [
+    "httpx2>=2.18.2,<3",
 ]
 
 [project.urls]

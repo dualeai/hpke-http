@@ -1,15 +1,15 @@
-"""HTTPX uses one protected POST for each shape of the app body."""
+"""HTTPX2 uses one protected POST for each shape of the app body."""
 
 from __future__ import annotations
 
 import io
 from collections.abc import AsyncIterator
 
-import httpx
+import httpx2
 import pytest
 
 from hpke_http import Server
-from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
+from hpke_http.middleware.httpx2 import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE
 from tests.exchange import open_request
@@ -32,13 +32,13 @@ async def test_pinned_key_uses_one_post_for_each_body_shape() -> None:
         yield b"first-"
         yield b"second"
 
-    async def transport(request: httpx.Request) -> httpx.Response:
+    async def transport(request: httpx2.Request) -> httpx2.Response:
         calls.append(request.method)
         assert request.method == "POST"
         assert request.headers["content-type"] == REQUEST_MEDIA_TYPE
         opened = open_request(server, await request.aread(), PSK)
         bodies.append(opened.body)
-        return httpx.Response(
+        return httpx2.Response(
             200,
             headers={"content-type": RESPONSE_MEDIA_TYPE},
             content=opened.right.protect(200, (), b"ok"),
@@ -47,7 +47,7 @@ async def test_pinned_key_uses_one_post_for_each_body_shape() -> None:
     try:
         async with (
             HPKEEndpoint(
-                ENDPOINT, pinned_key=keys.server_public_key, transport=httpx.MockTransport(transport)
+                ENDPOINT, pinned_key=keys.server_public_key, transport=httpx2.MockTransport(transport)
             ) as endpoint,
             HPKEAsyncClient(endpoint, PSK, PSK_ID) as client,
         ):

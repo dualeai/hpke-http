@@ -1,4 +1,4 @@
-"""Rules of the endpoint and its clients that are the same for HTTPX and aiohttp, over a real TLS server."""
+"""Rules of the endpoint and its clients that are the same for HTTPX2 and aiohttp, over a real TLS server."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 import aiohttp
-import httpx
+import httpx2
 import pytest
 import trustme
 from aiohttp import web
@@ -29,7 +29,7 @@ from hpke_http import (
 from hpke_http.keys import generate_root_key_pair, sign_key_record
 from hpke_http.middleware import _client
 from hpke_http.middleware import aiohttp as aiohttp_adapter
-from hpke_http.middleware import httpx as httpx_adapter
+from hpke_http.middleware import httpx2 as httpx2_adapter
 from hpke_http.middleware._discovery import MAX_KEY_RECORD
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import RESPONSE_MEDIA_TYPE
@@ -45,22 +45,22 @@ PINNED: dict[str, Any] = {"pinned_key": KEYS.server_public_key}
 # No server listens there.
 NO_SERVER = "https://127.0.0.1:1/protected"
 
-each_library = pytest.mark.parametrize("library", ["httpx", "aiohttp"])
+each_library = pytest.mark.parametrize("library", ["httpx2", "aiohttp"])
 each_key_source = pytest.mark.parametrize("key", [ROOTS, PINNED], ids=["roots", "pinned"])
 
 
 def _endpoint(
     library: str, url: str, tls: ssl.SSLContext | None = None, *, connections: int = 10, timeout: float = 30, **key: Any
 ) -> Any:
-    if library == "httpx":
-        limits = httpx.Limits(max_connections=connections)
-        return httpx_adapter.HPKEEndpoint(url, verify=tls or True, limits=limits, timeout=timeout, **key)
+    if library == "httpx2":
+        limits = httpx2.Limits(max_connections=connections)
+        return httpx2_adapter.HPKEEndpoint(url, verify=tls or True, limits=limits, timeout=timeout, **key)
     connector = aiohttp.TCPConnector(ssl=tls or True, limit=connections)
     return aiohttp_adapter.HPKEEndpoint(url, connector=connector, timeout=aiohttp.ClientTimeout(total=timeout), **key)
 
 
 def _new_client(library: str, endpoint: Any, **options: Any) -> Any:
-    adapter: Any = httpx_adapter.HPKEAsyncClient if library == "httpx" else aiohttp_adapter.HPKEClientSession
+    adapter: Any = httpx2_adapter.HPKEAsyncClient if library == "httpx2" else aiohttp_adapter.HPKEClientSession
     return adapter(endpoint, PSK, PSK_ID, **options)
 
 
@@ -70,19 +70,19 @@ async def _close(owner: Any) -> None:
 
 async def _get(client: Any, url: str, **options: Any) -> bytes:
     reply = await client.get(url, **options)
-    return reply.content if isinstance(reply, httpx.Response) else await reply.read()
+    return reply.content if isinstance(reply, httpx2.Response) else await reply.read()
 
 
 async def _post(client: Any, url: str, body: AsyncIterator[bytes]) -> int:
     """Return the status of the reply."""
-    if isinstance(client, httpx_adapter.HPKEAsyncClient):
+    if isinstance(client, httpx2_adapter.HPKEAsyncClient):
         return (await client.post(url, content=body)).status_code
     return (await client.post(url, data=body)).status
 
 
 def _pool_is_closed(endpoint: Any) -> bool:
     http = endpoint._http  # noqa: SLF001
-    return http.is_closed if isinstance(http, httpx.AsyncClient) else http.closed
+    return http.is_closed if isinstance(http, httpx2.AsyncClient) else http.closed
 
 
 class _Service:
@@ -178,14 +178,14 @@ async def _connected(library: str, service: _Service, **options: Any) -> AsyncGe
 @pytest.mark.parametrize(
     ("library", "option"),
     [
-        *(("httpx", name) for name in ("auth", "base_url", "cookies", "event_hooks", "follow_redirects")),
-        *(("httpx", name) for name in ("headers", "params", "trust_env")),
+        *(("httpx2", name) for name in ("auth", "base_url", "cookies", "event_hooks", "follow_redirects")),
+        *(("httpx2", name) for name in ("headers", "params", "trust_env")),
         *(("aiohttp", name) for name in ("auth", "base_url", "cookie_jar", "cookies", "headers", "middlewares")),
         *(("aiohttp", name) for name in ("request_class", "trace_configs", "trust_env")),
     ],
 )
 def test_an_endpoint_refuses_each_option_that_adds_credentials(library: str, option: str) -> None:
-    adapter: Any = httpx_adapter if library == "httpx" else aiohttp_adapter
+    adapter: Any = httpx2_adapter if library == "httpx2" else aiohttp_adapter
     # trust_env can only be False: also None and 0 are refused.
     for value in (True, None, 0):
         with pytest.raises(ValueError, match=option):
@@ -195,16 +195,16 @@ def test_an_endpoint_refuses_each_option_that_adds_credentials(library: str, opt
 @pytest.mark.asyncio
 @each_library
 async def test_a_client_names_the_wrong_argument(library: str) -> None:
-    other = "aiohttp" if library == "httpx" else "httpx"
+    other = "aiohttp" if library == "httpx2" else "httpx2"
     endpoint, wrong = _endpoint(library, NO_SERVER, **PINNED), _endpoint(other, NO_SERVER, **PINNED)
     for value in (wrong, NO_SERVER):
         with pytest.raises(TypeError, match=rf"hpke_http\.middleware\.{library}\.HPKEEndpoint"):
             _new_client(library, value)
     with pytest.raises(TypeError, match=r"limits must be hpke_http\.Limits"):
-        _new_client(library, endpoint, limits=httpx.Limits())
+        _new_client(library, endpoint, limits=httpx2.Limits())
     with pytest.raises(TypeError, match="verify"):
         _new_client(library, endpoint, verify=False)
-    adapter: Any = httpx_adapter.HPKEAsyncClient if library == "httpx" else aiohttp_adapter.HPKEClientSession
+    adapter: Any = httpx2_adapter.HPKEAsyncClient if library == "httpx2" else aiohttp_adapter.HPKEClientSession
     # bytes([1] * 40) would give a PSK of 40 bytes with no error.
     with pytest.raises(TypeError, match="bytes-like object is required"):
         adapter(endpoint, [1] * 40, PSK_ID)
@@ -223,9 +223,9 @@ async def test_an_endpoint_takes_one_key_source(library: str) -> None:
             _endpoint(library, NO_SERVER, **key)
 
 
-def test_an_httpx_endpoint_refuses_the_limits_of_a_client() -> None:
-    with pytest.raises(TypeError, match=r"httpx\.Limits"):
-        httpx_adapter.HPKEEndpoint(NO_SERVER, **PINNED, limits=Limits())
+def test_an_httpx2_endpoint_refuses_the_limits_of_a_client() -> None:
+    with pytest.raises(TypeError, match=r"httpx2\.Limits"):
+        httpx2_adapter.HPKEEndpoint(NO_SERVER, **PINNED, limits=Limits())
 
 
 @pytest.mark.asyncio
@@ -588,7 +588,7 @@ async def test_a_lost_reply_is_not_sent_again(library: str) -> None:
         with pytest.raises(TransportError) as captured:
             await _get(client, service.origin + "/items")
         assert captured.value.code == "network_error"
-        assert isinstance(captured.value.__cause__, (httpx.HTTPError, aiohttp.ClientError))
+        assert isinstance(captured.value.__cause__, (httpx2.HTTPError, aiohttp.ClientError))
         assert service.methods == ["GET", "POST"]
         service.on_post = service.send_ok
         assert await _get(client, service.origin + "/items") == b"ok"
@@ -736,7 +736,7 @@ async def test_the_endpoint_timeout_limits_the_post_and_not_the_key_get(library:
         assert captured.value.code == "network_error"
         assert service.methods == ["GET", "POST"]
         # The limit of one request replaces it, and a live reply has no read limit.
-        own: Any = 30 if library == "httpx" else aiohttp.ClientTimeout(total=30)
+        own: Any = 30 if library == "httpx2" else aiohttp.ClientTimeout(total=30)
         assert await _get(client, service.origin + "/items", timeout=own) == b"ok"
         async with client.stream("GET", service.origin + "/items") as reply:
             assert await reply.read() == b"ok"

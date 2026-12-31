@@ -1,10 +1,10 @@
-"""httpx adapter coverage against the native server binding."""
+"""The HTTPX2 adapter over a transport in memory, with the real server of the library."""
 
 from __future__ import annotations
 
 import json
 
-import httpx
+import httpx2
 import pytest
 
 from hpke_http import (
@@ -13,7 +13,7 @@ from hpke_http import (
     StateError,
     TransportError,
 )
-from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
+from hpke_http.middleware.httpx2 import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.protocol import ResponseReader
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import RESPONSE_MEDIA_TYPE
@@ -26,14 +26,14 @@ PSK_ID = b"tenant-42"
 
 
 @pytest.mark.asyncio
-async def test_httpx_adapter_protects_complete_exchange_without_ambient_headers() -> None:
+async def test_httpx2_adapter_protects_complete_exchange_without_ambient_headers() -> None:
     key_pair = make_local_keys(KEY_ID)
     server = Server(key_pair.server_private_key, key_pair.key_record)
     request_name = "Ada" * 1024
     response_id = "item-" + "1" * 1024
     response_body = b'{"id":"' + response_id.encode() + b'"}'
 
-    async def transport(request: httpx.Request) -> httpx.Response:
+    async def transport(request: httpx2.Request) -> httpx2.Response:
         assert request.method == "POST"
         assert "authorization" not in request.headers
         assert "cookie" not in request.headers
@@ -57,12 +57,12 @@ async def test_httpx_adapter_protects_complete_exchange_without_ambient_headers(
             ),
             body=response_body,
         )
-        return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=envelope)
+        return httpx2.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=envelope)
 
     endpoint = HPKEEndpoint(
         "https://api.example.test/protected",
         pinned_key=key_pair.server_public_key,
-        transport=httpx.MockTransport(transport),
+        transport=httpx2.MockTransport(transport),
     )
     adapter = HPKEAsyncClient(endpoint, PSK, PSK_ID, headers={"x-default": "logical-default"})
     async with endpoint, adapter:
@@ -86,7 +86,7 @@ async def test_httpx_adapter_protects_complete_exchange_without_ambient_headers(
 
 
 @pytest.mark.asyncio
-async def test_httpx_a_bad_reply_after_the_upload_closes_its_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_httpx2_a_bad_reply_after_the_upload_closes_its_reader(monkeypatch: pytest.MonkeyPatch) -> None:
     gate = WorkerGate()
     monkeypatch.setattr(ResponseReader, "close", gate.watch("close", ResponseReader.close))
     key_pair = make_local_keys(KEY_ID)
@@ -94,7 +94,7 @@ async def test_httpx_a_bad_reply_after_the_upload_closes_its_reader(monkeypatch:
         HPKEEndpoint(
             "https://api.example.test/protected",
             pinned_key=key_pair.server_public_key,
-            transport=httpx.MockTransport(lambda _request: httpx.Response(500)),
+            transport=httpx2.MockTransport(lambda _request: httpx2.Response(500)),
         ) as endpoint,
         HPKEAsyncClient(endpoint, PSK, PSK_ID) as client,
     ):

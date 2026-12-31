@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
 
-import httpx
+import httpx2
 import pytest
 from starlette.datastructures import Headers, UploadFile
 from starlette.requests import Request as StarletteRequest
@@ -29,7 +29,7 @@ from hpke_http import (
     ServerKey,
 )
 from hpke_http.middleware.fastapi import HPKEMiddleware
-from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
+from hpke_http.middleware.httpx2 import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.testing import LocalKeys, make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE
 from tests.exchange import read_reply
@@ -320,7 +320,7 @@ async def test_the_limit_refuses_an_upload_before_its_end() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cancelled_httpx_async_source_closes_with_no_last_chunk() -> None:
+async def test_cancelled_httpx2_async_source_closes_with_no_last_chunk() -> None:
     keys = make_local_keys()
     entered = asyncio.Event()
     closed = asyncio.Event()
@@ -333,7 +333,7 @@ async def test_cancelled_httpx_async_source_closes_with_no_last_chunk() -> None:
         finally:
             closed.set()
 
-    async def transport(request: httpx.Request) -> httpx.Response:
+    async def transport(request: httpx2.Request) -> httpx2.Response:
         assert request.method == "POST"
         await request.aread()
         pytest.fail("the cancel must come before the last chunk")
@@ -342,7 +342,7 @@ async def test_cancelled_httpx_async_source_closes_with_no_last_chunk() -> None:
         HPKEEndpoint(
             "https://api.example.test/protected",
             pinned_key=keys.server_public_key,
-            transport=httpx.MockTransport(transport),
+            transport=httpx2.MockTransport(transport),
         ) as endpoint,
         HPKEAsyncClient(endpoint, PSK, PSK_ID) as client,
     ):
@@ -355,7 +355,7 @@ async def test_cancelled_httpx_async_source_closes_with_no_last_chunk() -> None:
 
 
 @pytest.mark.asyncio
-async def test_file_backed_httpx_upload_over_64_mib_over_tls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_file_backed_httpx2_upload_over_64_mib_over_tls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     file_size = 64 * 1024 * 1024 + 1
     path = tmp_path / "large-upload.bin"
     expected_hash = hashlib.sha256()
@@ -421,13 +421,13 @@ async def test_file_backed_httpx_upload_over_64_mib_over_tls(tmp_path: Path, mon
     )
     async with live_host(middleware, tmp_path) as (endpoint, tls):
         async with (
-            # The wait_for below bounds the call. The 5 s read timeout of HTTPX fails on a busy machine.
+            # The wait_for below bounds the call. The 5 s read timeout of HTTPX2 fails on a busy machine.
             HPKEEndpoint(endpoint, pinned_key=keys.server_public_key, verify=tls, timeout=90) as source,
             HPKEAsyncClient(source, PSK, PSK_ID, target_origin="https://api.example.test") as client,
         ):
             with path.open("rb") as upload:
                 # The same request without HPKE. It has another boundary, of the same length.
-                plain = httpx.Request("POST", source.endpoint, data={"note": "one"}, files={"upload": upload})
+                plain = httpx2.Request("POST", source.endpoint, data={"note": "one"}, files={"upload": upload})
                 response = await asyncio.wait_for(
                     client.post("https://api.example.test/upload", data={"note": "one"}, files={"upload": upload}), 90
                 )

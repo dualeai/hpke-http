@@ -13,7 +13,7 @@ import pytest
 
 from hpke_http import ServerKey, StateError, TransportError
 from hpke_http.middleware import aiohttp as aiohttp_adapter
-from hpke_http.middleware import httpx as httpx_adapter
+from hpke_http.middleware import httpx2 as httpx2_adapter
 from hpke_http.middleware._shared_key import KeyLease, SharedKey
 from hpke_http.testing import make_local_keys
 from tests.cancelled_call import CancelledCall, Canceller, SlowEnd, with_each_canceller
@@ -99,7 +99,7 @@ async def test_slow_get_cannot_return_an_expired_key(monkeypatch: pytest.MonkeyP
         await source.aclose()
 
 
-@pytest.mark.parametrize("library", ["aiohttp", "httpx"])
+@pytest.mark.parametrize("library", ["aiohttp", "httpx2"])
 def test_a_bad_get_timeout_makes_no_http_client(library: str, monkeypatch: pytest.MonkeyPatch) -> None:
     made: list[str] = []
 
@@ -112,8 +112,8 @@ def test_a_bad_get_timeout_makes_no_http_client(library: str, monkeypatch: pytes
             monkeypatch.setattr(aiohttp_adapter.aiohttp, "ClientSession", record)
             aiohttp_adapter.HPKEEndpoint("https://example.com/protected", trusted_roots=roots, get_timeout_s=0)
         else:
-            monkeypatch.setattr(httpx_adapter.httpx, "AsyncClient", record)
-            httpx_adapter.HPKEEndpoint("https://example.com/protected", trusted_roots=roots, get_timeout_s=0)
+            monkeypatch.setattr(httpx2_adapter.httpx2, "AsyncClient", record)
+            httpx2_adapter.HPKEEndpoint("https://example.com/protected", trusted_roots=roots, get_timeout_s=0)
     assert made == []
 
 
