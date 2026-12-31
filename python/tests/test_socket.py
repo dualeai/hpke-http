@@ -251,13 +251,13 @@ class _Alone(NamedTuple):
 
 
 @asynccontextmanager
-async def _alone(*, server: bool) -> AsyncGenerator[_Alone]:
+async def _alone(*, server: bool, guard_s: float = 20) -> AsyncGenerator[_Alone]:
     both, (near, far) = _open(), _pipes()
     mine, other = (both.server, both.client) if server else (both.client, both.server)
     core = SocketCore(near, *mine, first=both.first if server else None)
     running = asyncio.create_task(core.run())
     try:
-        async with asyncio.timeout(20):
+        async with asyncio.timeout(guard_s):
             if server:
                 assert await far.receive() == both.first
             yield _Alone(core, far, *other, running)
@@ -492,6 +492,63 @@ async def test_a_peer_that_does_not_close(quick: pytest.MonkeyPatch) -> None:
         await running
         assert pipe.code == 4408
         assert await core.receive() == SocketClose(1006)
+
+
+@pytest.mark.parametrize("server", [True, False])
+async def test_pings_do_not_hold_back_the_messages_and_the_close(*, server: bool) -> None:
+    async with _alone(server=server) as (core, pipe, reader, writer, _):
+        for number in range(10):
+            await core.send(str(number))
+        core.close(1000)
+        got: list[object] = []
+        # A new ping comes for each message that goes out.
+        while len(got) < 100 and SocketClose(1000) not in got:
+            await pipe.send(writer.ping(b"p"))
+            message = await pipe.receive()
+            assert message is not None
+            got.append(reader.read(message))
+        assert [event for event in got if event != SocketPong(b"p")] == [*map(str, range(10)), SocketClose(1000)]
+        assert SocketPong(b"p") in got
+
+
+@pytest.mark.parametrize("server", [True, False])
+async def test_the_last_ping_gets_its_pong_during_a_long_message(*, server: bool) -> None:
+    async with _alone(server=server) as (core, pipe, reader, writer, _):
+        await core.send(bytes(1_000_000))
+        got: list[object] = []
+        for number in range(8):
+            await pipe.send(writer.ping(str(number).encode()))
+            message = await pipe.receive()
+            assert message is not None
+            got.append(reader.read(message))
+        while bytes(1_000_000) not in got:
+            message = await pipe.receive()
+            assert message is not None
+            got.append(reader.read(message))
+        assert SocketPong(b"7") in got
+
+
+@pytest.mark.parametrize("server", [True, False])
+def test_the_pings_of_this_side_do_not_hold_back_the_messages_and_the_close(*, server: bool) -> None:
+    async def case() -> None:
+        async with _alone(server=server, guard_s=2 * 3600) as (core, pipe, reader, writer, _):
+            for number in range(12):
+                await core.send(str(number))
+            core.close(1000)
+            got: list[object] = []
+            # Each place that gets free after 25 quiet seconds could go to a new ping.
+            while len(got) < 100 and SocketClose(1000) not in got:
+                await asyncio.sleep(25)
+                message = await pipe.receive()
+                assert message is not None
+                got.append(reader.read(message))
+                # The core does not wait for a peer that reads the Close so late.
+                with suppress(ConnectionResetError):
+                    await pipe.send(writer.send("alive")[0])
+            assert [event for event in got if event != SocketPing(b"")] == [*map(str, range(12)), SocketClose(1000)]
+            assert SocketPing(b"") in got
+
+    _in_virtual_time(case())
 
 
 async def test_a_client_closes_if_the_server_leaves_the_outer_socket_open(quick: pytest.MonkeyPatch) -> None:

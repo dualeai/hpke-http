@@ -119,6 +119,8 @@ class SocketCore:
         # The message that is not sent to its end, and where it goes on.
         self._open: tuple[str | bytes, int] | None = None
         self._pong: bytes | None = None
+        # The last message was a pong or a ping, so a message of the app goes first now.
+        self._controlled = False
         self._ping = False
         # The Close of this side. It goes out after the messages, or at once.
         self._end: tuple[int | None, str] | None = None
@@ -292,14 +294,18 @@ class SocketCore:
 
     def _next(self) -> bytes | None:
         """Seal a pong, a ping, or the next frame of the app. A control frame can go between two frames."""
-        if self._pong is not None:
-            data, self._pong = self._pong, None
-            return self._writer.pong(data)
-        if self._ping:
-            self._ping = False
-            return self._writer.ping(b"")
+        # Pongs and pings must not hold back the messages of the app, so two never go out before one that waits.
+        if not self._controlled or self._current() is None:
+            self._controlled = True
+            if self._pong is not None:
+                data, self._pong = self._pong, None
+                return self._writer.pong(data)
+            if self._ping:
+                self._ping = False
+                return self._writer.ping(b"")
         if (current := self._current()) is None:
             return None
+        self._controlled = False
         message, at = current
         sealed, following = self._writer.send(message, at)
         self._open = None if following is None else (message, following)
