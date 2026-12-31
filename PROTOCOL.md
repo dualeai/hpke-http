@@ -620,7 +620,8 @@ exchange with RFC 6455 frames **[own O6]**. For this long use, see [deviation D1
 The client opens a WebSocket (RFC 6455, RFC 8441 on HTTP/2, or RFC 9220 on HTTP/3) on the endpoint
 with the subprotocol `hpke-http-6`. The server refuses an opening that does not offer this
 subprotocol. If the server does not select it, the client sends nothing, and closes the outer
-WebSocket with 1000. Each outer message is binary and holds exactly one chunk with
+WebSocket with 1000. A browser adds `Origin` to the opening, and can add its cookies for the endpoint
+host: this format uses neither. Each outer message is binary and holds exactly one chunk with
 its varint prefix. Joined in order, the messages of each direction give the exact bytes of the
 protected request and response above, with the socket labels.
 

@@ -217,7 +217,9 @@ the platform:
 
 - The second argument can have `headers` next to `protocols`.
 - The class adds no `Origin` and no cookies to the request that your app gets. If your app
-  checks `Origin`, give `headers: { origin: location.origin }`.
+  checks `Origin`, give `headers: { origin: location.origin }`. In a browser, the outer
+  WebSocket can still carry both, and a proxy can read them: see [what observers can
+  see](https://github.com/dualeai/hpke-http/blob/main/README.md#what-observers-can-see).
 - If the app chooses none of your subprotocols, the socket still opens, with an empty
   `protocol`.
 - The `error` event says what failed. If the app refuses the socket, `error.code` is

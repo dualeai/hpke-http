@@ -219,6 +219,11 @@ Rules for your app:
 - Compression: use no HTTP compression in the app or around the middleware. The
   middleware answers 500 to an app reply with a `Content-Encoding`, and the clients
   refuse an outer reply with one.
+- Sessions and authentication: put their middleware in `app`, not around `protected_app`.
+  There, it reads the outer request, which a proxy can change, and your app gets its result,
+  such as `scope["session"]`, for a protected call too. The clients [keep no
+  cookies](https://github.com/dualeai/hpke-http/blob/main/README.md#supported-http-behavior):
+  use a bearer token in place of a session cookie.
 - Shutdown: if your server or your app does not use lifespan events, call
   `protected_app.close()`.
 

@@ -54,7 +54,8 @@ Each package also has the low-level `Client` and `Server` API for your own HTTP 
   [limit table](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits).
 - Credentials and redirects: send app authorization, such as a bearer token, in the
   app headers. The adapters keep no cookies and do not follow redirects: you get the
-  3xx reply.
+  3xx reply. But the outer WebSocket of a browser can send and store cookies: see [what
+  observers can see](#what-observers-can-see).
 
 ### Size and CPU cost
 
@@ -86,8 +87,10 @@ Observers can also learn this:
 
 - DNS or TLS settings can show the hostname.
 - Browsers add outer headers of their own, such as `Origin` and `User-Agent`. The
-  Fetch function sends no outer credentials and no referrer, but the outer WebSocket of a
-  browser can carry the cookies of the endpoint host.
+  Fetch function sends no outer credentials and no referrer. But the outer WebSocket of a
+  browser can carry the cookies of the endpoint host, also `HttpOnly` ones, and the browser
+  can store those that the outer reply sets. No option turns this off: to prevent it, use an
+  endpoint host that gets no cookies.
 - A PSK ID that never changes lets a proxy link the calls of one client.
 
 ## Protection limits
