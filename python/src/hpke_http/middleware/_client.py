@@ -1,4 +1,4 @@
-"""The steps of one protected call that are the same for HTTPX and aiohttp."""
+"""The steps of one protected call that are the same for HTTPX2 and aiohttp."""
 
 from __future__ import annotations
 
@@ -63,10 +63,11 @@ class OuterReply:
 
 
 def reject_options(options: dict[str, Any], forbidden: set[str]) -> None:
-    """Refuse outer HTTP options that add credentials or request state, and the proxy state of the environment."""
+    """Refuse outer HTTP options that the endpoint must control, and the proxy state of the environment."""
     if found := forbidden.intersection(options):
         raise ValueError(
-            f"HPKEEndpoint refuses these options, because they can change the outer request: {', '.join(sorted(found))}"
+            f"HPKEEndpoint refuses these options, because they can change the outer request or its end: "
+            f"{', '.join(sorted(found))}"
         )
     if options.pop("trust_env", False) is not False:
         raise ValueError("HPKEEndpoint refuses trust_env, because the environment can add a proxy or credentials")
@@ -100,7 +101,7 @@ class EndpointCore(ABC):
 
     @abstractmethod
     async def _close_http(self) -> None:
-        """Close the outer connections."""
+        """Close the outer connections. A cancel must not leave one open: a later close can do nothing."""
 
     async def _fetch_key(self) -> ServerKey:
         try:
@@ -132,8 +133,7 @@ class EndpointCore(ABC):
 
     async def _shutdown(self) -> None:
         self._key.check_loop()
-        # A cancel can stop a close, so a second close runs each step again. HTTPX then does nothing, because it marks
-        # its client as closed before it closes the connections.
+        # A cancel can stop a close, so a second close runs each step again.
         try:
             await self._key.aclose()
         finally:
@@ -225,7 +225,7 @@ class ClientCore(Generic[_EndpointT, _UrlT, _ReplyT]):
         lease: KeyLease,
         head: RequestHead,
         chunks: AsyncGenerator[bytes, None],
-        send: Callable[[AsyncIterator[bytes]], Awaitable[OuterReply]],
+        send: Callable[[AsyncGenerator[bytes, None]], Awaitable[OuterReply]],
     ) -> tuple[CheckedStream, tuple[Header, ...]]:
         """Send one protected request with ``send``, and check the head of its reply.
 

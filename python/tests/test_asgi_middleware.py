@@ -1241,17 +1241,6 @@ async def test_asgi_middleware_maps_psk_resolver_outages_to_503() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("psk", "status"), [(b"another credential with 32 bytes!!", 422), (b"too short", 503)])
-async def test_a_wrong_psk_gives_a_plain_status_with_no_body(psk: bytes, status: int) -> None:
-    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
-        pytest.fail("application must not receive an unauthenticated request")
-
-    with _exchange(app, resolve=lambda _id, _scope: psk) as (middleware, wire, _reader):
-        messages = await _invoke(middleware, wire)
-        assert (messages[0]["status"], messages[1]["body"]) == (status, b"")
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("failure", "expected_status"),
     [
@@ -1445,6 +1434,67 @@ async def test_the_log_has_the_refusal_of_a_closed_middleware(caplog: pytest.Log
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("moment", ["start", "callback"])
+async def test_a_close_refuses_an_open_call_whose_psk_has_no_check_yet(
+    moment: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def resolve(_psk_id: bytes, _scope: Scope) -> bytes:
+        # After the close, the app can have closed its PSK source too.
+        assert not middleware.closed
+        middleware.close()
+        return PSK
+
+    with _exchange(_no_app, resolve=resolve) as (middleware, wire, _reader):
+        parts = iter([wire[:20], wire[20:]])
+
+        async def receive() -> Message:
+            part = next(parts)
+            more = len(part) == 20
+            if moment == "start" and not more:
+                middleware.close()
+            return {"type": "http.request", "body": part, "more_body": more}
+
+        messages = await _invoke(middleware, wire, receive=receive)
+    assert (messages[0]["status"], messages[1]["body"]) == (503, b"")
+    _check_log(caplog, 503, "ERROR", None, "closed")
+
+
+@pytest.mark.asyncio
+async def test_a_call_with_a_checked_psk_goes_on_after_a_close() -> None:
+    async def admit(_replay_id: bytes, _deadline: int, _scope: Scope) -> bool:
+        middleware.close()
+        return True
+
+    async def app(_scope: Scope, receive: Receive, send: Send) -> None:
+        size = 0
+        while (part := await receive())["more_body"]:
+            size += len(part["body"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": str(size).encode(), "more_body": False})
+
+    # Over 256 KiB, so that a worker thread and a file take a part too.
+    with _exchange(app, _POST, os.urandom(300 * 1024), admit=admit) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
+    assert read_reply(reader, messages[1]["body"]) == Response(200, body=str(300 * 1024).encode())
+
+
+@pytest.mark.asyncio
+async def test_an_open_sse_reply_goes_on_after_a_close() -> None:
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        headers = [(b"content-type", b"text/event-stream")]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": b"data: 1\n\n", "more_body": True})
+        middleware.close()
+        await send({"type": "http.response.body", "body": b"data: 2\n\n", "more_body": False})
+
+    with _exchange(app) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
+    parts = [part for message in messages[1:] for part in reader.feed(message["body"])]
+    assert parts[1:] == [b"data: 1\n\n", b"data: 2\n\n"]
+    assert list(reader.finish()) == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("app", "options"), [(_no_app, {"admit": _source_fails}), (_broken_app, {})])
 async def test_no_frame_of_a_logged_error_holds_the_psk(
     app: ASGIApp, options: dict[str, Any], caplog: pytest.LogCaptureFixture
@@ -1495,6 +1545,38 @@ async def test_a_refusal_frees_the_receive_of_the_host_at_once(
             await _invoke(middleware, wire, receive=receive)
             del receive
             assert await is_freed(seen)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "changes", "expected"),
+    [
+        ({}, {"query_string": b"a=1"}, 0),
+        ({}, {"method": "PUT"}, 0),
+        ({}, {"headers": [(b"content-type", b"a/b")]}, 0),
+        ({"resolve": _gives(bytes(48))}, {}, 1),
+        ({"admit": _gives(None)}, {}, 1),
+        ({"expected_authority": "other.example.test"}, {}, 1),
+    ],
+    ids=["query", "method", "type", "wrong PSK", "replay", "authority"],
+)
+async def test_a_refusal_does_not_read_the_rest_of_the_body(
+    options: dict[str, Any], changes: dict[str, object], expected: int
+) -> None:
+    # The rest is the work of the ASGI server. The NOTE in HPKEMiddleware.__call__ says what such a read breaks.
+    reads = 0
+    with _exchange(_no_app, _POST, os.urandom(300 * 1024), **options) as (middleware, wire, _reader):
+
+        async def receive() -> Message:
+            nonlocal reads
+            reads += 1
+            if reads > expected:
+                return {"type": "http.disconnect"}  # so that a loop that reads the rest ends
+            return {"type": "http.request", "body": wire[:200_000], "more_body": True}
+
+        messages = await _invoke(middleware, wire, receive=receive, changes=changes)
+    assert messages[-1]["more_body"] is False
+    assert reads == expected
 
 
 @pytest.mark.asyncio
@@ -1624,6 +1706,10 @@ async def test_the_error_of_a_starlette_route_goes_to_the_host(caplog: pytest.Lo
     [
         ("other.example.test", 421, 0),
         ("API.example.test:443", 204, 1),
+        ("api.example.test:00443", 204, 1),
+        ("api.example.test:0", 421, 0),
+        ("api.example.test:8443", 421, 0),
+        ("[::1]:8443", 421, 0),
     ],
 )
 async def test_explicit_authority_checks_the_authenticated_target(
@@ -1648,45 +1734,38 @@ async def test_explicit_authority_checks_the_authenticated_target(
 
 
 @pytest.mark.asyncio
-async def test_asgi_lifespan_closes_native_server() -> None:
-    received = iter(
-        (
-            {"type": "lifespan.startup"},
-            {"type": "lifespan.shutdown"},
-        )
-    )
-    sent: list[Message] = []
+@pytest.mark.parametrize("app_fails", [False, True])
+async def test_the_middleware_closes_after_the_app_handled_the_shutdown(*, app_fails: bool) -> None:
+    during: list[Message] = []
+    sent: list[str] = []
 
-    async def app(_scope: Scope, receive: Receive, send: Send) -> None:
-        assert (await receive())["type"] == "lifespan.startup"
-        await send({"type": "lifespan.startup.complete"})
-        assert (await receive())["type"] == "lifespan.shutdown"
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            await _reply_of(200, b"x-logical", b"yes")(scope, receive, send)
+            return
+        while (await receive())["type"] != "lifespan.shutdown":
+            await send({"type": "lifespan.startup.complete"})
+        # Calls can be open until the app ends them here, so the middleware must still work.
+        during.extend(await _invoke(middleware, wire))
+        if app_fails:
+            raise ConnectionError("the cleanup of the app failed")
         await send({"type": "lifespan.shutdown.complete"})
 
-    async def receive() -> Message:
-        return next(received)
-
     async def send(message: Message) -> None:
-        sent.append(message)
+        sent.append(message["type"])
 
-    key_pair = make_local_keys(KEY_ID)
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.server_private_key,
-        key_pair.key_record,
-        _resolve_psk,
-        _ReplayStore().admit,
-        transport_path="/protected",
-    )
-    scope = cast(Scope, {"type": "lifespan", "asgi": {"version": "3.0", "spec_version": "2.0"}})
+    with _exchange(app) as (middleware, wire, reader):
+        events: Iterator[Message] = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
 
-    await middleware(scope, receive, send)
+        async def receive() -> Message:
+            return next(events)
 
-    assert middleware.closed
-    assert [message["type"] for message in sent] == [
-        "lifespan.startup.complete",
-        "lifespan.shutdown.complete",
-    ]
+        with pytest.raises(ConnectionError) if app_fails else contextlib.nullcontext():
+            await middleware({"type": "lifespan"}, receive, send)
+        after = await _invoke(middleware, wire)
+    assert read_reply(reader, during[1]["body"]).body == b"x"
+    assert after[0]["status"] == 503
+    assert sent == ["lifespan.startup.complete", "lifespan.shutdown.complete"][: 1 if app_fails else 2]
 
 
 @pytest.mark.asyncio

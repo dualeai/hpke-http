@@ -23,6 +23,10 @@ A server does these steps:
 
 Steps 1 to 3 can raise :class:`RefusalError`. It has what you send to the
 client. To refuse a request in a later step, send ``right.protect(status)``.
+If you reply before the end of the outer body, your HTTP server must then read
+the rest and drop it for a limited time, or close the connection: see
+"Resources" in
+https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties.
 
 A socket is a protected WebSocket. It runs inside an outer WebSocket that you
 open. :meth:`Client.connect` gives the first message, and
@@ -123,8 +127,9 @@ class Limits:
     request body that the library holds whole: ``Client.protect`` and
     ``read_to_end``. ``max_header_bytes`` and ``max_header_count`` are for all
     fields of one message. ``max_target_len`` is for the authority and the path
-    together, and ``max_request_bytes`` for the clear body of one request. A
-    client or a server refuses a value above its hard maximum: see
+    together, and ``max_request_bytes`` for the clear body of one request: it
+    must be at least one. A client or a server refuses a value above its hard
+    maximum: see
     https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits.
     """
 
@@ -200,6 +205,9 @@ class RefusalError(ProtocolError):
     If not, send ``reply`` as the body of an outer reply with status 200 and
     :data:`hpke_http.RESPONSE_MEDIA_TYPE`; ``status`` is the status inside.
     ``code`` is for the log of the server. Do not send it.
+
+    It can come before the end of the outer body: the docstring of
+    :mod:`hpke_http.protocol` says what to do with the rest.
 
     On a socket, send ``reply`` as a message, if there is one, and close the
     outer WebSocket with ``close_code``.
@@ -372,7 +380,8 @@ class Client:
         """Start an upload in parts. Return the writer, the reader of the reply, and the first bytes to send.
 
         The first bytes hold the whole head, so the server can refuse the
-        request before the upload. Read the reply also while you send.
+        request before the upload. Read the reply also while you send. If a
+        refusal comes first, stop the upload.
 
         Raises:
             ProtocolError: ``expired_key`` after the lease or the end date of the key,
@@ -538,6 +547,7 @@ class Server:
                 equals its ID, ``clock_unavailable``, or
                 ``entropy_unavailable``. With a ``reply`` for a request that
                 opens and is not good.
+            StateError: If the server is closed.
         """
         key = None if psk is None else _as_bytes(psk)
         native = start._inner  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
@@ -554,7 +564,11 @@ class Server:
 
     @property
     def key_record(self) -> bytes | None:
-        """Return the raw bytes for the body of a key GET, or ``None`` if ``public_key`` is a public key file."""
+        """Return the raw bytes for the body of a key GET, or ``None`` if ``public_key`` is a public key file.
+
+        Raises:
+            StateError: If the server is closed.
+        """
         return self._open().key_record
 
     @property
@@ -715,8 +729,9 @@ class ResponseRight:
     """The right to protect one reply to one request.
 
     It does not need the body, so a refusal can come before the end of an
-    upload. A reply that is not valid gives an error and keeps the right, so
-    you can send another one.
+    upload: the docstring of :mod:`hpke_http.protocol` says what to do with the
+    rest. A reply that is not valid gives an error and keeps the right, so you
+    can send another one.
     """
 
     __slots__ = ("_inner",)

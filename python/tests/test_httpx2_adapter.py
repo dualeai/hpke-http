@@ -1,10 +1,12 @@
-"""httpx adapter coverage against the native server binding."""
+"""The HTTPX2 adapter over a transport in memory, with the real server of the library."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
 
-import httpx
+import httpx2
 import pytest
 
 from hpke_http import (
@@ -13,10 +15,11 @@ from hpke_http import (
     StateError,
     TransportError,
 )
-from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
+from hpke_http.middleware.httpx2 import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.protocol import ResponseReader
 from hpke_http.testing import make_local_keys
-from hpke_http.transport import RESPONSE_MEDIA_TYPE, filter_request_headers, filter_response_headers
+from hpke_http.transport import RESPONSE_MEDIA_TYPE
+from tests.cancelled_call import CancelledCall, Canceller, with_each_canceller
 from tests.exchange import open_request
 from tests.worker_gate import WorkerGate
 
@@ -26,14 +29,14 @@ PSK_ID = b"tenant-42"
 
 
 @pytest.mark.asyncio
-async def test_httpx_adapter_protects_complete_exchange_without_ambient_headers() -> None:
+async def test_httpx2_adapter_protects_complete_exchange_without_ambient_headers() -> None:
     key_pair = make_local_keys(KEY_ID)
     server = Server(key_pair.server_private_key, key_pair.key_record)
     request_name = "Ada" * 1024
     response_id = "item-" + "1" * 1024
     response_body = b'{"id":"' + response_id.encode() + b'"}'
 
-    async def transport(request: httpx.Request) -> httpx.Response:
+    async def transport(request: httpx2.Request) -> httpx2.Response:
         assert request.method == "POST"
         assert "authorization" not in request.headers
         assert "cookie" not in request.headers
@@ -57,12 +60,12 @@ async def test_httpx_adapter_protects_complete_exchange_without_ambient_headers(
             ),
             body=response_body,
         )
-        return httpx.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=envelope)
+        return httpx2.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=envelope)
 
     endpoint = HPKEEndpoint(
         "https://api.example.test/protected",
         pinned_key=key_pair.server_public_key,
-        transport=httpx.MockTransport(transport),
+        transport=httpx2.MockTransport(transport),
     )
     adapter = HPKEAsyncClient(endpoint, PSK, PSK_ID, headers={"x-default": "logical-default"})
     async with endpoint, adapter:
@@ -85,61 +88,8 @@ async def test_httpx_adapter_protects_complete_exchange_without_ambient_headers(
     server.close()
 
 
-def test_transport_filters_are_direction_aware_and_honor_connection_nominations() -> None:
-    for name in (
-        "connection",
-        "expect",
-        "host",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authentication-info",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ):
-        fields = ((name, "field-value"), ("x-logical", "yes"))
-        assert filter_request_headers(fields) == (Header("x-logical", "yes"),)
-        assert filter_response_headers(fields) == (Header("x-logical", "yes"),)
-
-    fields = (("accept-encoding", "12"), ("x-logical", "yes"))
-    assert filter_request_headers(fields) == (Header("x-logical", "yes"),)
-    assert filter_response_headers(fields) == (Header("accept-encoding", "12"), Header("x-logical", "yes"))
-
-    assert filter_request_headers((("content-length", "12"),)) == (Header("content-length", "12"),)
-
-    for filter_headers in (filter_request_headers, filter_response_headers):
-        with pytest.raises(TransportError) as captured:
-            filter_headers((("content-encoding", "gzip"),))
-        assert captured.value.code == "inner_content_encoding"
-        # The engine writes this field itself, and refuses it from an adapter.
-        assert filter_headers((("content-encoding", "Identity"), ("x-app", "1"))) == (Header("x-app", "1"),)
-
-    fields = (
-        ("Connection", "X-Hop, X-Other"),
-        ("X-Hop", "remove-me"),
-        ("x-other", "remove-me-too"),
-        ("content-length", "12"),
-        ("expect", "100-continue"),
-        ("set-cookie", "first=1"),
-        ("set-cookie", "second=2"),
-    )
-    assert filter_request_headers(fields) == (
-        Header("content-length", "12"),
-        Header("set-cookie", "first=1"),
-        Header("set-cookie", "second=2"),
-    )
-    assert filter_response_headers(fields) == (
-        Header("content-length", "12"),
-        Header("set-cookie", "first=1"),
-        Header("set-cookie", "second=2"),
-    )
-
-
 @pytest.mark.asyncio
-async def test_httpx_a_bad_reply_after_the_upload_closes_its_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_httpx2_a_bad_reply_after_the_upload_closes_its_reader(monkeypatch: pytest.MonkeyPatch) -> None:
     gate = WorkerGate()
     monkeypatch.setattr(ResponseReader, "close", gate.watch("close", ResponseReader.close))
     key_pair = make_local_keys(KEY_ID)
@@ -147,10 +97,73 @@ async def test_httpx_a_bad_reply_after_the_upload_closes_its_reader(monkeypatch:
         HPKEEndpoint(
             "https://api.example.test/protected",
             pinned_key=key_pair.server_public_key,
-            transport=httpx.MockTransport(lambda _request: httpx.Response(500)),
+            transport=httpx2.MockTransport(lambda _request: httpx2.Response(500)),
         ) as endpoint,
         HPKEAsyncClient(endpoint, PSK, PSK_ID) as client,
     ):
         with pytest.raises(TransportError):
             await client.post("https://api.example.test/upload", content=b"small")
     assert gate.closed
+
+
+class _SlowClose(httpx2.AsyncByteStream):
+    """A reply that needs time to close, and closes only once.
+
+    The pool of HTTPX2 2.18.2 does the same: if a cancel stops that close, a second one does nothing.
+    """
+
+    def __init__(self) -> None:
+        self.body = b""
+        self.closing = asyncio.Event()
+        self.release = asyncio.Event()
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.body
+
+    async def aclose(self) -> None:
+        if not self.closing.is_set():
+            self.closing.set()
+            await self.release.wait()
+            self.closed = True
+
+
+@with_each_canceller
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["finite", "live, read to its end", "live, left early"])
+async def test_a_cancel_does_not_stop_the_close_of_a_reply(canceller: Canceller, reply: str) -> None:
+    key_pair = make_local_keys(KEY_ID)
+    server = Server(key_pair.server_private_key, key_pair.key_record)
+    stream = _SlowClose()
+
+    async def transport(request: httpx2.Request) -> httpx2.Response:
+        right = open_request(server, await request.aread(), PSK).right
+        if reply == "finite":
+            stream.body = right.protect(200, (), b"ok")
+        else:
+            writer, start = right.begin(200, (Header("content-type", "text/event-stream"),))
+            stream.body = start + writer.seal_event(b"data: 1\n\n") + writer.finish()
+        return httpx2.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, stream=stream)
+
+    async with (
+        HPKEEndpoint(
+            "https://api.example.test/protected",
+            pinned_key=key_pair.server_public_key,
+            transport=httpx2.MockTransport(transport),
+        ) as endpoint,
+        HPKEAsyncClient(endpoint, PSK, PSK_ID) as client,
+    ):
+
+        async def use() -> None:
+            async with client.stream("GET", "https://api.example.test/items") as response:
+                if response.mode == "sse":
+                    async for _event in response.iter_sse():
+                        if reply == "live, left early":
+                            break
+
+        call = CancelledCall(use())
+        await asyncio.wait_for(stream.closing.wait(), 5)
+        await call.cancel(canceller)
+        stream.release.set()
+        assert await call.was_cancelled()
+        assert stream.closed

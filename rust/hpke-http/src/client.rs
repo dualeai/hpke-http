@@ -73,7 +73,7 @@ impl Client {
     /// the reply, and the first bytes of the outer body.
     ///
     /// The first bytes hold the whole head, so the server can refuse the request before the upload. Read
-    /// the reply also while you send.
+    /// the reply also while you send. If a refusal comes first, stop the upload.
     ///
     /// # Errors
     ///

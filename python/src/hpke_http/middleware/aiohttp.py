@@ -8,18 +8,21 @@ import re
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
-    AsyncIterator,
-    Coroutine,
+    Awaitable,
+    Callable,
     Iterable,
     Mapping,
     Sequence,
 )
 from contextlib import aclosing, asynccontextmanager
+from contextvars import ContextVar
 from email.message import Message
+from functools import partial
 from http import HTTPStatus
+from types import AsyncGeneratorType
 from typing import Any, Self, cast
 from urllib.parse import urlencode
-from weakref import WeakSet
+from weakref import WeakKeyDictionary
 
 import aiohttp
 from multidict import CIMultiDict, CIMultiDictProxy
@@ -59,14 +62,21 @@ from hpke_http.protocol import (
 from hpke_http.transport import TransportError, filter_request_headers, media_type
 
 _CLIENT_ERROR_STATUS = 400
+# How long a close of the endpoint waits for the cleanup of the body sources. A cleanup can wait without end.
+_CLEANUP_TIMEOUT_S = 10.0
+# The ends of the uploads that run this code. A source can close its endpoint, and that close must not wait for the
+# source. There are more than one if a source sends a call that has a source of its own.
+_uploads_around: ContextVar[tuple[asyncio.Future[Any], ...]] = ContextVar("_uploads_around", default=())
 # RFC 6455, section 4.1: a subprotocol is a token. A comma would make two of one.
 _TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 # Options that add credentials, cookies, or request defaults to the outer requests. A client middleware, a trace
 # hook, and a request class can add credentials; a middleware can also send the one-use sealed body again.
 # Source: https://docs.aiohttp.org/en/stable/client_advanced.html#client-middleware
+# With ``connector_owner=False``, a close of the session does not end the calls in flight.
 _FORBIDDEN_OPTIONS = {
     "auth",
     "base_url",
+    "connector_owner",
     "cookie_jar",
     "cookies",
     "headers",
@@ -203,9 +213,10 @@ class HPKEEndpoint(EndpointCore):
     server public key file as PEM text: the endpoint uses it with no GET, no
     signature check, and no end date. ``get_timeout_s`` limits one key GET, in
     seconds. ``timeout`` limits the protected POST of each call that has no
-    ``timeout`` of its own. Set connector, proxy, and session options here. Make
-    this endpoint inside a running event loop, and share it among the clients of
-    that loop. A cancelled caller does not stop a key GET needed by other callers.
+    ``timeout`` of its own. Set connector, proxy, and session options here. The
+    endpoint closes its connector, so do not share a connector. Make this endpoint
+    inside a running event loop, and share it among the clients of that loop. A
+    cancelled caller does not stop a key GET needed by other callers.
 
     Raises:
         TransportError: ``invalid_target`` for a wrong endpoint URL.
@@ -213,7 +224,7 @@ class HPKEEndpoint(EndpointCore):
         TypeError: For both or neither of ``trusted_roots`` and ``pinned_key``, or an empty root list.
         ValueError: For a ``get_timeout_s`` that is not positive and finite, or an option that
             adds credentials, cookies, headers, client middlewares, trace hooks, a request
-            class, or a base URL.
+            class, or a base URL, or that keeps the connections open after a close.
     """
 
     def __init__(
@@ -236,7 +247,12 @@ class HPKEEndpoint(EndpointCore):
             middlewares=(_refuse_redirect,),
             **session_options,
         )
-        self._replies: WeakSet[aiohttp.ClientResponse] = WeakSet()
+        # Each reply that _close_reply() did not close yet, with the body of its request.
+        self._replies: WeakKeyDictionary[aiohttp.ClientResponse, AsyncGenerator[bytes, None] | None] = (
+            WeakKeyDictionary()
+        )
+        # close() waits for these: one future for each body source that runs, and the tasks of _end_body().
+        self._uploads: set[asyncio.Future[Any]] = set()
 
     _network_errors = _NETWORK_ERRORS
 
@@ -248,24 +264,28 @@ class HPKEEndpoint(EndpointCore):
         method: str,
         url: URL,
         headers: dict[str, str],
-        body: AsyncIterator[bytes] | None,
+        body: AsyncGenerator[bytes, None] | None,
         timeout: aiohttp.ClientTimeout,  # noqa: ASYNC109
     ) -> OuterReply:
-        response = await self._http.request(
-            method,
-            url,
-            data=body,
-            headers=headers,
-            allow_redirects=False,
-            auth=None,
-            auto_decompress=False,
-            raise_for_status=False,
-            timeout=timeout,
-        )
-        self._replies.add(response)
+        try:
+            response = await self._http.request(
+                method,
+                url,
+                data=body,
+                headers=headers,
+                allow_redirects=False,
+                auth=None,
+                auto_decompress=False,
+                raise_for_status=False,
+                timeout=timeout,
+            )
+        except BaseException:
+            self._end_body(body)
+            raise
+        self._replies[response] = body
 
         async def close() -> None:
-            response.close()
+            self._close_reply(response)
 
         return OuterReply(
             response.status,
@@ -275,18 +295,74 @@ class HPKEEndpoint(EndpointCore):
             close,
         )
 
+    def _close_reply(self, reply: aiohttp.ClientResponse) -> None:
+        """Close one reply and the body of its request, with one cancel of the upload task at most.
+
+        aiohttp cancels this task at the end of a reply, and each ``ClientResponse.close()`` cancels it again. An
+        async iterable runs in this task, so a second cancel would stop its cleanup.
+        NOTE: Use this method for each reply of ``_send()``, and not ``close()`` or ``release()`` of aiohttp.
+        Source: https://github.com/aio-libs/aiohttp/blob/v3.14.5/aiohttp/client_reqrep.py#L871
+        """
+        if not reply.closed:
+            reply.close()
+        else:
+            # What ClientResponse.close() does more: later reads fail, and the upload task does not keep the connection.
+            reply.content.set_exception(aiohttp.ClientConnectionError("Connection closed"))
+            if reply.connection is not None:
+                reply.connection.close()
+        # Forget the reply: the endpoint can close in the same loop turn, and a second aclose() of the body would fail.
+        self._end_body(self._replies.pop(reply, None))
+
+    def _end_body(self, body: AsyncGenerator[bytes, None] | None) -> None:
+        """Close a body that waits between two parts, in a task of its own.
+
+        If the upload task waits for the network, its cancel does not reach the body. Python then closes the body only
+        when it frees it, and the error that the caller gets can hold it for long. If the upload task waits for the
+        source, its cancel ends the body, and there is nothing to do here.
+        """
+        # A body that already ended has no frame.
+        if isinstance(body, AsyncGeneratorType) and body.ag_frame and not body.ag_running:
+            closing = asyncio.create_task(body.aclose())
+            self._uploads.add(closing)
+            closing.add_done_callback(self._uploads.discard)
+
+    async def _track_source(self, chunks: AsyncGenerator[bytes, None]) -> AsyncGenerator[bytes, None]:
+        """Yield ``chunks``. A close of this endpoint waits for the end of their source."""
+        ended = asyncio.get_running_loop().create_future()
+        self._uploads.add(ended)
+        around = (*_uploads_around.get(), ended)
+        _uploads_around.set(around)
+        try:
+            async for chunk in chunks:
+                yield chunk
+        finally:
+            # The task of _end_body() can run this end, and it has a context of its own.
+            _uploads_around.set(around)
+            try:
+                await chunks.aclose()
+            finally:
+                self._uploads.discard(ended)
+                ended.set_result(None)
+
     async def _close_http(self) -> None:
         # A close of the session does not wake a task that reads an open reply.
         for reply in tuple(self._replies):
-            reply.close()
+            self._close_reply(reply)
         await self._http.close()
+        # A program often ends just after this close, and asyncio.run() then cancels each task that still runs.
+        # A close inside a source waits for no upload: two sources that close this endpoint would wait for each other.
+        if self._uploads and self._uploads.isdisjoint(_uploads_around.get()):
+            await asyncio.wait(tuple(self._uploads), timeout=_CLEANUP_TIMEOUT_S)
 
     async def close(self) -> None:
-        """Stop new calls and close the outer session.
+        """Stop new calls, and close the outer session and its connector.
 
         A call that has not sent its POST raises ``StateError``. A call that waits for its
         reply, and an open live reply, raise ``TransportError`` with ``network_error``. An
         open socket is lost, with code 1006 on both sides.
+
+        The close waits up to 10 seconds for the cleanup of async body sources. It can
+        miss a source in a form. A close inside a source does not wait.
         """
         await self._shutdown()
 
@@ -325,6 +401,7 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
         self._configure(endpoint, psk, psk_id, target_origin, limits)
         self._http = endpoint._http  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         self._send = endpoint._send  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        self._track_source = endpoint._track_source  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
         self._endpoint = URL(endpoint.endpoint)
 
     async def __aenter__(self) -> Self:
@@ -381,6 +458,9 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
         open_timeout_s: float = DEFAULT_OPEN_TIMEOUT_S,
     ) -> AwaitableContext[HPKEWebSocket]:
         """Open a protected socket: ``async with client.ws_connect(url) as socket``.
+
+        You can also use it with ``await`` or ``asyncio.create_task()``: then close the
+        socket yourself.
 
         The scheme is ``wss`` or ``https``. ``protocols`` and ``headers``, such
         as ``origin``, go to the app inside. ``open_timeout_s`` limits the time
@@ -473,13 +553,13 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
         json: object = None,
         timeout: aiohttp.ClientTimeout | None = None,
     ) -> AwaitableContext[HPKEResponse]:
-        """Send one protected request. Use it with ``await`` or ``async with``.
+        """Send one protected request. Use it with ``await``, ``async with``, or ``asyncio.create_task()``.
 
         The URL must be absolute HTTPS, with no credentials in it. ``data`` is bytes,
-        text, a form mapping, ``aiohttp.FormData``, or an async iterable of bytes.
-        ``json`` is a value to send as JSON. You get an :class:`HPKEResponse` after the
-        whole reply passes its checks. The app may have run the request even if this
-        call fails.
+        text, a form mapping, ``aiohttp.FormData``, or an async iterable of bytes. The
+        client closes an async generator that it began to read. ``json`` is a value to
+        send as JSON. You get an :class:`HPKEResponse` after the whole reply passes its
+        checks. The app may have run the request even if this call fails.
 
         Raises:
             TransportError: For a wrong URL, and for a fault of the key GET, the POST,
@@ -489,10 +569,18 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
                 over its limit gives ``limit_exceeded``.
             StateError: If the client or the endpoint is closed, or the reply is SSE.
         """
-        opening = self._open_stream(
-            method, url, params=params, headers=headers, data=data, json=json, timeout=timeout, live=False
+        open_stream = partial(
+            self._open_stream,
+            method,
+            url,
+            params=params,
+            headers=headers,
+            data=data,
+            json=json,
+            timeout=timeout,
+            live=False,
         )
-        return AwaitableContext(_read_finite(opening))
+        return AwaitableContext(_read_finite(open_stream))
 
     async def _open_stream(
         self,
@@ -542,7 +630,7 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
                     sock_read=None,
                 )
 
-            async def send(body: AsyncIterator[bytes]) -> OuterReply:
+            async def send(body: AsyncGenerator[bytes, None]) -> OuterReply:
                 try:
                     return await self._send("POST", self._endpoint, POST_FIELDS, body, chosen_timeout)
                 except asyncio.CancelledError:
@@ -551,7 +639,10 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
                 except _NETWORK_ERRORS as error:
                     raise TransportError("network_error", "protected HTTP request failed") from error
 
-            driver, checked = await self._exchange(client, lease, head, _request_chunks(source), send)
+            chunks = _request_chunks(source)
+            if source_backed:
+                chunks = self._track_source(chunks)
+            driver, checked = await self._exchange(client, lease, head, chunks, send)
         finally:
             client.close()
             if payload is not None:
@@ -589,8 +680,10 @@ class HPKEStreamResponse(CheckedReply):
         self.method = method
 
 
-async def _read_finite(opening: Coroutine[Any, Any, HPKEStreamResponse]) -> HPKEResponse:
-    async with aclosing(await opening) as stream:
+async def _read_finite(open_stream: Callable[[], Awaitable[HPKEStreamResponse]]) -> HPKEResponse:
+    # The argument is a function, not a coroutine. Python warns about a coroutine that never starts, so a call that is
+    # cancelled before its start would give a warning.
+    async with aclosing(await open_stream()) as stream:
         if stream.mode == "sse":
             raise StateError("use stream() for an SSE reply")
         return HPKEResponse(
@@ -635,15 +728,23 @@ async def _request_chunks(
             if held:
                 yield b"".join(held)
         finally:
-            # aiohttp cancels its upload task at an early reply, and again when the reply of stream() or the endpoint
-            # closes. The second cancel must not stop the cleanup of the source.
+            # A cancel of this task during the wait must not stop the cleanup of the source.
+            # NOTE: If the source waits at a ``yield``, the cancel of the producer does not reach it. Only Python can
+            # close it then, because aiohttp keeps it in a private field. A close of the endpoint does not wait for it.
             if (cancel := await cancel_and_wait(producer)) is not None:
                 raise cancel
     elif isinstance(source, bytes):
         yield source
     else:
-        async for chunk in source:
-            yield chunk
+        chunks = aiter(source)
+        try:
+            async for chunk in chunks:
+                yield chunk
+        finally:
+            # A loop that ends early leaves a generator open. Close nothing else: the caller can use another iterator,
+            # such as an open file, after the call.
+            if isinstance(chunks, AsyncGenerator):
+                await chunks.aclose()
 
 
 def _encode_body(data: object, json: object) -> tuple[bytes, str | None]:

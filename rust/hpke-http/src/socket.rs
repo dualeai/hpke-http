@@ -28,11 +28,13 @@ pub const MAX_SERVER_MESSAGE: usize = RESPONSE_NONCE_LEN + MAX_LATER_MESSAGE;
 const MAX_LATER_MESSAGE: usize = 4 + MAX_CIPHERTEXT;
 /// A server closes a socket with no first message after this time.
 pub const SOCKET_OPEN_SECS: u64 = 10;
-/// A side waits this time for the final chunk of its peer, after it sent its own.
+/// A side waits this time for the final chunk of its peer, after it sent its own. A side that must end the
+/// socket at once also has this time to send its own.
 pub const SOCKET_CLOSE_SECS: u64 = 10;
 /// A side sends a ping after this time with no outer message from its peer.
 pub const SOCKET_PING_SECS: u64 = 20;
-/// This many pings with no outer message after them end the socket.
+/// This many pings with no outer message after them end the socket. The complete time is also the limit for each
+/// message that waits in front of the Close of an app.
 pub const SOCKET_PINGS: u32 = 3;
 /// Longest life of a socket. The server sends Close 1001 before, so that the socket ends in this time.
 pub const SOCKET_LIFETIME_SECS: u64 = 3600;

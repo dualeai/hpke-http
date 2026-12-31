@@ -179,7 +179,8 @@ fn read_finite(reader: &mut ResponseReader, body: &[u8], cut: usize) -> Response
 /// The status and, if the refusal is a protected reply, its bytes.
 type Answer = (u16, Option<Vec<u8>>);
 
-/// Steps 1 to 7. The host does step 6: here the policy is `api.example.test`.
+/// Steps 1 to 7. The host does step 6, so here the vector gives its result, and the tests of each host
+/// check its rule.
 fn serve(
     server: &Server,
     stored: &mut HashSet<[u8; 32]>,
@@ -203,9 +204,7 @@ fn serve(
         let reply = right.protect(status, &[], b"").map_err(Error::from);
         (status, Some(reply.unwrap()))
     };
-    let authority = String::from_utf8(head.authority.to_ascii_lowercase()).unwrap();
-    let (host, port) = authority.split_once(':').unwrap_or((&authority, "443"));
-    if host != "api.example.test" || port.parse() != Ok(443) {
+    if entry["status"] == 421 {
         return Err(refuse(421));
     }
     match read_request(&mut reader, rest, cut) {
@@ -567,6 +566,25 @@ fn an_upload_has_the_size_that_it_names() {
         let read = read_request(&mut opened.reader, rest, 7);
         assert_eq!(read, result);
         assert_eq!(opened.reader.finish().is_ok(), result.is_ok());
+    }
+}
+
+#[test]
+fn a_server_applies_its_own_target_limit() {
+    let (client, _) = pair(Limits::default());
+    let request = head(Method::Get, &[]);
+    let (wire, _) = client.protect_at(&request, b"", NOW).unwrap();
+    let length = request.authority.len() + request.path.len();
+    for (max_target_len, expected) in [
+        (length, None),
+        (length - 1, Some((400, Error::LimitExceeded))),
+    ] {
+        let (_, server) = pair(Limits {
+            max_target_len,
+            ..Limits::default()
+        });
+        let refusal = authenticate(&server, &wire, 7, NOW, [0; 32]).err();
+        assert_eq!(refusal.map(|it| (it.status, it.error)), expected);
     }
 }
 

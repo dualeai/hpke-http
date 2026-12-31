@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from hpke_http.middleware._native_async import cancel_and_wait, run_native
+from hpke_http.middleware._native_async import cancel_and_wait, finish, run_native
 from tests.cancelled_call import CancelledCall, Canceller, SlowEnd, with_each_canceller
 from tests.freed import is_freed, without_the_collector
 
@@ -233,6 +233,67 @@ async def test_cancel_and_wait_sends_one_cancel_and_lets_the_loop_sleep(cancelle
     # It returns the cancel, so that its caller can raise it after a cleanup.
     assert isinstance(await asyncio.wait_for(call.task, 1), asyncio.CancelledError)
     assert work.cleaned_up
+
+
+@with_each_canceller
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+async def test_finish_sends_no_cancel_and_lets_the_loop_sleep(canceller: Canceller, outcome: str) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+    ended: list[str] = []
+
+    async def close() -> None:
+        started.set()
+        await release.wait()
+        ended.append("closed")
+        if outcome == "failure":
+            raise OSError("bad close")
+
+    call = CancelledCall(finish(close()))
+    await asyncio.wait_for(started.wait(), 1)
+    await call.cancel(canceller)
+    release.set()
+    # The cancel wins over the error.
+    assert await call.was_cancelled()
+    assert ended == ["closed"]
+
+
+@pytest.mark.asyncio
+async def test_finish_raises_the_error_of_its_work() -> None:
+    async def close() -> None:
+        await asyncio.sleep(0)
+        raise OSError("bad close")
+
+    with pytest.raises(OSError, match="bad close"):
+        await finish(close())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["failure", "cancel"])
+async def test_the_error_of_finish_goes_away_at_once(outcome: str) -> None:
+    class Held:
+        """Stands for what the caller holds, such as a PSK."""
+
+    async def close() -> None:
+        await asyncio.sleep(0)
+        raise OSError("bad close")
+
+    async def caller(held: Held) -> None:
+        await finish(close())
+        del held
+
+    with without_the_collector():
+        held = Held()
+        kept = weakref.ref(held)
+        task = asyncio.create_task(caller(held))
+        del held
+        await asyncio.sleep(0)
+        if outcome == "cancel":
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else OSError):
+            await task
+        del task
+        assert await is_freed(kept)
 
 
 _NO_ANYIO = """

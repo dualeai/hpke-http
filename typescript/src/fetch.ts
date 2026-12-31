@@ -15,8 +15,9 @@ const FETCH_HIDDEN_RESPONSE_HEADERS = new Set(["set-cookie", "set-cookie2"]);
 
 const BODYLESS_RESPONSE_STATUSES = new Set([204, 205, 304]);
 
-/** The type of your own Fetch function for the key GET and the POST. */
-export type FetchTransport = typeof globalThis.fetch;
+/** The type of your own Fetch function for the key GET and the POST. `globalThis.fetch` has this type too. */
+// Not `typeof globalThis.fetch`: the types of Bun add `preconnect` to it, so a function of the app would not compile.
+export type FetchTransport = (input: URL, init: RequestInit) => Promise<globalThis.Response>;
 
 /** The type of your own class for the outer WebSocket. */
 export type WebSocketTransport = new (url: string, protocols: string) => WebSocket;
@@ -361,20 +362,23 @@ export interface HpkeFetch {
    * Read the body of an SSE reply to its end, or cancel it. A reply that you drop stays in memory until an abort of
    * your `signal` or `close()`.
    *
-   * The server can reply before the end of an upload, for example to refuse the request. The upload then stops.
+   * The server can refuse an upload before its end. The upload then stops, and you get the reply. But a browser can send
+   * the whole upload before it gives you the reply. If the server closes the connection before you get the reply, the
+   * call fails with `network_error`.
    *
    * A failed call rejects with an `HpkeError`, except in these cases:
    *
    * - A call that `fetch` would refuse too: a `TypeError`.
+   * - A `Request` whose body other code read, before the call or while it waits for its key: a `TypeError`. A call reads
+   *   the body, so to call again, make a `clone()` before the first call.
    * - A key GET over its time limit: a `DOMException` named `TimeoutError`.
    * - An abort: the reason of your `signal`.
    * - A body stream that fails: its own error.
    */
-  // TODO: A project without the DOM lib gets a type error from RequestInfo in fetch.d.ts. Only the DOM and
-  // WebWorker libs declare RequestInfo, and tsconfig.json adds DOM, so the build shows no error. Write
-  // `string | URL | Request`, the input type of fetch in @types/node.
+  // Not `RequestInfo`: only the DOM and WebWorker libs declare it. In a project without them it becomes `any`, or an error
+  // in fetch.d.ts. This build cannot see that, because tsconfig.json adds DOM: test/types/consumer.ts checks it.
   // Source: https://github.com/microsoft/TypeScript-DOM-lib-generator/blob/main/baselines/dom.generated.d.ts
-  (input: RequestInfo | URL, init?: RequestInit): Promise<globalThis.Response>;
+  (input: string | URL | Request, init?: RequestInit): Promise<globalThis.Response>;
 
   /**
    * Stop new calls and clear the copy of the PSK. Each call that waits for
@@ -410,7 +414,7 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
   const { transport, endpoint } = core.endpoint;
 
   const hpkeFetch = async (
-    input: RequestInfo | URL,
+    input: string | URL | Request,
     init?: RequestInit,
   ): Promise<globalThis.Response> => {
     if (stop.signal.aborted) {
@@ -424,10 +428,6 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
     const stream = init?.body instanceof ReadableStream && !("body" in globalThis.Request.prototype)
       ? init.body
       : undefined;
-    // TODO: A Request with a used body goes out with an empty body, but fetch() throws a TypeError for it.
-    // This shortcut skips the Request constructor and its check for a used body, and a used body with no
-    // lock reads as empty below. Throw a TypeError when request.bodyUsed is true.
-    // Source: https://fetch.spec.whatwg.org/#dom-request
     const request = input instanceof globalThis.Request && init === undefined
       ? input
       : new globalThis.Request(input, stream === undefined ? init : { ...init, body: new Uint8Array() });
@@ -459,6 +459,7 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
     };
     // Without a key, the call must not read the body.
     await core.endpoint.getKey(signal);
+    checkUnread(request);
     const inspected: InspectedBody = request.body !== null && isNodeRuntime()
       ? { kind: "stream", source: request.body }
       : await inspectBody(stream === undefined ? request : new globalThis.Response(stream), maxRequestLength, signal);
@@ -476,7 +477,7 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
           writer.close();
           reader.close();
         }, signal);
-        envelope = makeStreamEnvelope(started, source, signal, lease, read);
+        envelope = makeStreamEnvelope(started, request, source, signal, lease, read);
       } catch (error: unknown) {
         // Only a browser body has parts that are read. For a wrong head, a body that nothing read stays usable.
         if ("releaseLock" in source) {
@@ -643,7 +644,8 @@ function makeFiniteEnvelope({ bytes, reader }: ReturnType<Client["protect"]>): R
 
 function makeStreamEnvelope(
   { first, writer, reader: reply }: ReturnType<Client["begin"]>,
-  /** A body, or the reader of a browser body that the adapter already holds. */
+  request: globalThis.Request,
+  /** The body of `request`, or the reader of a browser body that the adapter already holds. */
   source: ReadableStream<Uint8Array> | ReadableStreamDefaultReader<Uint8Array>,
   signal: AbortSignal,
   lease: HpkeKeyLease,
@@ -652,7 +654,12 @@ function makeStreamEnvelope(
 ): RequestEnvelope {
   let reader: ReadableStreamDefaultReader<Uint8Array>;
   try {
-    reader = "getReader" in source ? source.getReader() : source;
+    if ("getReader" in source) {
+      checkUnread(request);
+      reader = source.getReader();
+    } else {
+      reader = source;
+    }
   } catch (error: unknown) {
     writer.close();
     reply.close();
@@ -731,6 +738,20 @@ function makeStreamEnvelope(
       reply.close();
     },
   };
+}
+
+/**
+ * Refuse a body that other code read. It would go out empty, or without the part that was read, and no side would see an
+ * error.
+ *
+ * Call this just before each lock of a request body, with no `await` between the two. The Request constructor makes this
+ * check too, but only at the start of the call, and a Request with no `init` does not go through it. Native Fetch takes
+ * the body at the start. This module waits for the key first, and other code can read the body in that time.
+ *
+ * Source: https://fetch.spec.whatwg.org/#dom-request
+ */
+function checkUnread(request: globalThis.Request): void {
+  if (request.bodyUsed) { throw new TypeError("the body of this Request was already read"); }
 }
 
 /**

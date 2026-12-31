@@ -32,7 +32,7 @@ As with HTTPS, message sizes, timing, and IP addresses stay visible: see
 
 | Language | Client | Server | Key tools |
 | --- | --- | --- | --- |
-| [Python](https://github.com/dualeai/hpke-http/blob/main/python/README.md) | Async HTTPX and aiohttp adapters | ASGI middleware for Starlette and FastAPI | Make, sign, and check keys |
+| [Python](https://github.com/dualeai/hpke-http/blob/main/python/README.md) | Async HTTPX2 and aiohttp adapters | ASGI middleware for Starlette and FastAPI | Make, sign, and check keys |
 | [TypeScript](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md) | Fetch function and WebSocket class for Node.js, Bun, and browsers | `Server` API for your own HTTP server | Make server key pairs |
 | [Rust](https://docs.rs/hpke-http/6/hpke_http/) | `Client` API for your own HTTP client | `Server` API for your own HTTP server | Make, sign, and check keys |
 
@@ -112,6 +112,10 @@ Observers can also learn this:
   over a connection that the proxy cannot read or change.
 - **Saved messages:** to decrypt them, a thief needs both the server private key and
   the PSK.
+- **WebSockets and long SSE replies:** the draft of chunked Oblivious HTTP, which the format
+  uses, advises against interactive use and long sessions. Read [our
+  analysis](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#deviation-d1), and check
+  that it is also true for your app.
 - **Copies of a process:** two copies of one process can use the same secret values.
   So do not run two copies of a virtual machine snapshot that holds a client or a
   server. After a fork, do not continue an open request or reply in both processes.
@@ -120,8 +124,8 @@ Observers can also learn this:
 
 | Task | Install | Guide |
 | --- | --- | --- |
-| Try client and server on one computer | `python -m pip install 'hpke-http[httpx,fastapi]~=6.0'` | [Python demo](https://github.com/dualeai/hpke-http/blob/main/python/README.md#run-a-local-round-trip) |
-| Call from Python | `python -m pip install 'hpke-http[httpx]~=6.0'`, or `[aiohttp]` | [HTTPX](https://github.com/dualeai/hpke-http/blob/main/python/README.md#send-requests-with-httpx), [aiohttp](https://github.com/dualeai/hpke-http/blob/main/python/README.md#send-requests-with-aiohttp) |
+| Try client and server on one computer | `python -m pip install 'hpke-http[httpx2,fastapi]~=6.0'` | [Python demo](https://github.com/dualeai/hpke-http/blob/main/python/README.md#run-a-local-round-trip) |
+| Call from Python | `python -m pip install 'hpke-http[httpx2]~=6.0'`, or `[aiohttp]` | [HTTPX2](https://github.com/dualeai/hpke-http/blob/main/python/README.md#send-requests-with-httpx2), [aiohttp](https://github.com/dualeai/hpke-http/blob/main/python/README.md#send-requests-with-aiohttp) |
 | Serve from Python | `python -m pip install 'hpke-http[fastapi]~=6.0'` | [ASGI app](https://github.com/dualeai/hpke-http/blob/main/python/README.md#protect-an-asgi-app) |
 | Call from Node.js, Bun, or a browser, or serve from Node.js or Bun | `npm install '@dualeai/hpke-http@^6.0.0'` | [First call](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#send-a-request-and-read-its-reply), [upload](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#upload-a-file-or-body-stream), [SSE](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#read-an-sse-reply), [low-level server](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#low-level-server) |
 | Use your own HTTP stack in Rust | `cargo add hpke-http@6.0` | [Examples](https://docs.rs/hpke-http/6/hpke_http/), [key signing](https://docs.rs/hpke-http/6/hpke_http/signing/), [HTTP fields](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#https-binding) |
@@ -251,7 +255,9 @@ These rules are for each server, in any language:
   in the app.
 - **Resources:** limit open connections, concurrent uploads, time, and temporary disk use. A
   client with no PSK can hold an outer WebSocket for 10 seconds, plus the close timeout of
-  your server. The library sets no time limit for an outer POST. In the Rust
+  your server. The library sets no time limit for an outer POST. An open POST, a live SSE
+  reply, or a WebSocket route that does not end can keep your server from stopping: set a
+  stop time limit in the server. In the Rust
   engine of the library, an open upload from a client of this library holds about 0.6 MB
   of server memory, but a client with other code can make it hold about 9 MB. An open SSE
   reply with small events holds about 1 KB. See the [upload storage of the Python
@@ -261,6 +267,23 @@ These rules are for each server, in any language:
     clear body. Set the [request body
     limit](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits)
     of the library on the server: it is 1 GiB by default.
+  - Set a time limit for each request body, longer than your longest upload. Do not count the
+    time of the reply: a live SSE reply can be long.
+  - If your server replies before the end of a request body, it must then read the rest and
+    drop it, or close the connection. If it does neither, the next call on this connection
+    can wait, and then fail. If it closes while a client still sends, this client can lose
+    your reply. So read the rest, but set a time limit for it, for example 10 seconds: a
+    client with no PSK can send without end. If the body did not end by then, close the
+    connection, or on HTTP/2 and HTTP/3 only the stream. A size limit for the rest is
+    optional: with one, HTTPX2, and browsers over HTTP/1.1, can lose the reply to a larger
+    upload.
+  - On ASGI, also with the Python middleware, only your ASGI server can do this. Some set no
+    time limit, for the rest or for the whole body: then use a proxy that reads the whole
+    request first, and limits its size.
+  - Hypercorn up to 0.19.2 can [block the
+    connection](https://github.com/pgjones/hypercorn/issues/431) after a reply before the end
+    of a request body, and over HTTP/3 all clients. The Python middleware sends such a reply
+    when it refuses an upload.
 
 ### Retry safety
 
@@ -329,9 +352,11 @@ longer uses the old PSK, remove that PSK and its ID.
 
 ### Stolen or lost secrets
 
-- **Stolen server key:** install another signed key at once, do not accept the old one, and
-  change the PSKs. Do not take a key that you made before in the same place: the thief can
-  have it too. Keep the old PSKs secret: with one, the thief can read the saved calls of its
+- **Stolen server key:** install another signed key at once, do not accept the old one,
+  and change the PSKs. Do not take a key that you made before in the same place: the thief
+  can have it too. Then restart all workers, with a short time limit for the stop. If not,
+  each open call and WebSocket goes on, and a thief who also has its PSK can read and
+  change it. Keep the old PSKs secret: with one, the thief can read the saved calls of its
   client. Clients accept the old record until its end date, but the thief also needs a PSK
   to read or answer calls. Clients that hold the old key fail until their lease ends, and
   clients that pin it fail until you give them the new one.
@@ -340,10 +365,11 @@ longer uses the old PSK, remove that PSK and its ID.
   this client accepts, but also needs a PSK to read or answer its calls.
 - **Lost key:** for a server key, install another signed key. For a root key,
   change the root before the end date of the live record.
-- **Stolen PSK:** remove the PSK and its ID from your servers, and restart all workers, at
-  once. The server checks a PSK only at the start of a call: with no restart, an open SSE
-  reply goes on, and an open WebSocket can go on for one hour. Until the restart, a thief
-  can send calls as this client, but cannot read its calls. Then add a [new PSK](#new-psk).
+- **Stolen PSK:** at once, remove the PSK and its ID from your servers. Then restart all
+  workers, with a short time limit for the stop. The server checks a PSK only at the start
+  of a call: with no restart, an open SSE reply goes on, and an open WebSocket can go on
+  for one hour. Until the restart, a thief can send calls as this client, but cannot read
+  its calls. Then add a [new PSK](#new-psk).
 
 ## Error codes
 
@@ -363,7 +389,7 @@ all error types of
 | `untrusted_key` | No root of the client signed the record. See [find the wrong record](#find-the-wrong-record). |
 | `expired_key` | The end date of the record passed: check the client clock, then sign and install a new record. A low-level client from a record also gives it when its lease ends: make a new client from a new GET. |
 | `unsupported_key_record` | The record has another record format or key type. Check that the endpoint runs the same major version. |
-| `network_error` | The POST or its reply failed or timed out, or a WebSocket failed. In TypeScript, a redirect and each refused outer WebSocket also give this code. The app may have run: read [retry safety](#retry-safety) before a new call. A WebSocket that takes too long to open raises `TimeoutError` with no code. |
+| `network_error` | The POST or its reply failed or timed out, or a WebSocket failed. Or the server refused an upload, and closed the connection before the client read the reply: see the [log of the server](#log-of-the-refusals). In TypeScript, a redirect and each refused outer WebSocket also give this code. The app may have run: read [retry safety](#retry-safety) before a new call. A WebSocket that takes too long to open raises `TimeoutError` with no code. |
 | `outer_status` | The outer status is not 200, or in Python not 101 for a WebSocket, so the reply is not encrypted. See [refusals](#refusals-of-the-server). |
 | `socket_refused` | TypeScript only: the app or the server refused the WebSocket. `response` has the whole reply. |
 | `outer_subprotocol` | Another WebSocket server replied. Check the endpoint path and the version of the server. |
@@ -379,7 +405,7 @@ all error types of
 | `replay_rejected`, `invalid_request_time` | Low-level servers: the replay or time check failed. |
 | `unsupported_method` | The app method is not one of the [supported methods](#supported-http-behavior). Write it in capitals. |
 | `invalid_configuration` | A setting, a key file, or a field of the app request is not valid, such as a path with `%2F`. Pass the text of a key file, not its path. The private key and its record or public key must belong together. Check the PSK, its ID, and the limits. |
-| `limit_exceeded` | A message, a field, or an app URL is over a limit. Set compatible limits on both sides. |
+| `limit_exceeded` | A message, a field, or an app URL is over a limit: set compatible limits on both sides. Or a request body is longer than its `Content-Length`. |
 | `state_consumed` | The object is closed or used, another call uses it, or the reader does not fit the reply. |
 | `clock_unavailable`, `entropy_unavailable`, `crypto_failure`, `native_error` | The platform or the native module failed. |
 | `initialization_failed` | TypeScript only: `initialize()` did not complete, or the native module is of another version. Check the WASM asset URL and the CSP. |
@@ -398,7 +424,8 @@ on the installed record and on the [saved body of GET](#watch-the-end-date):
 ### Refusals of the server
 
 The tables below are for the Python middleware, which also [logs its
-refusals](#log-of-the-refusals). A proxy can return its own outer status.
+refusals](#log-of-the-refusals). A proxy can return its own outer status. A client can miss
+the refusal of an upload: it then raises `network_error`.
 
 A server cannot encrypt a reply before it has decrypted the start of the request. So these
 refusals have a plain outer status and no body, and the client raises `outer_status`:
@@ -436,7 +463,7 @@ code, and the client raises `outer_closed`:
 | 4400 | As the outer status 400 |
 | 4408 | The first message did not come within 10 seconds. |
 | 4422 | As the outer status 422 |
-| 1011 | As the outer status 503, but not for a closed middleware |
+| 1011 | As the outer status 503 |
 
 The middleware refuses the outer WebSocket itself with status 400 if the URL has a query
 or the subprotocol is lost, and with 503 if the middleware is closed. Some ASGI servers

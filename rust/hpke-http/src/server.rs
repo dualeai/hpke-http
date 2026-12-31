@@ -23,6 +23,8 @@ use crate::{
 const DATE_PROBLEM: &[u8] = br#"{"type":"https://iana.org/assignments/http-problem-types#date","title":"date field in request outside of acceptable range"}"#;
 
 /// Why the server does not go on, and what it sends to the client.
+///
+/// It can come before the end of the outer body: the steps in [`crate`] say what to do with the rest.
 #[derive(Debug)]
 pub struct Refusal {
     /// The status of the plain reply, or of the reply inside `reply`.
@@ -442,7 +444,8 @@ pub struct Admitted {
     pub head: RequestHead,
     /// Reads the body.
     pub reader: RequestReader,
-    /// Protects the reply. It does not need the body, so a refusal can come before the end of an upload.
+    /// Protects the reply. It does not need the body, so a refusal can come before the end of an upload: the
+    /// steps in [`crate`] say what to do with the rest.
     pub right: ResponseRight,
 }
 

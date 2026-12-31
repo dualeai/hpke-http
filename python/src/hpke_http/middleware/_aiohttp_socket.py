@@ -7,7 +7,7 @@ import json as json_module
 from collections.abc import Callable, Coroutine, Generator, Iterable
 from contextlib import AbstractAsyncContextManager, suppress
 from types import TracebackType
-from typing import Any, Generic, Self, TypeVar
+from typing import Any, Self, TypeVar
 
 import aiohttp
 from multidict import CIMultiDict, CIMultiDictProxy
@@ -237,10 +237,11 @@ class HPKEWebSocket:
     async def close(self, *, code: int = 1000, message: bytes = b"") -> bool:
         """Send a Close after the messages that wait, and wait for the Close of the server.
 
-        ``message`` is the reason as UTF-8, with at most 123 bytes. The wait has
-        limits, so the call ends also with a server that does not answer. After
-        it, :meth:`receive` gives no message that arrived before.
-        Return ``False`` if the socket was closed before.
+        ``message`` is the reason as UTF-8, with at most 123 bytes. The call ends
+        also if the server takes no message for 80 seconds, or sends no Close for 10
+        seconds after this one. Then :attr:`close_code` is 1006, and the server may
+        not have all messages. After the call, :meth:`receive` gives no message that
+        arrived before. Return ``False`` if the socket was closed before.
 
         Raises:
             ProtocolError: ``invalid_configuration`` for a code that no side can send, or a long reason.
@@ -279,11 +280,29 @@ class HPKEWebSocket:
         await self.close()
 
 
-class AwaitableContext(Generic[_OpenedT]):
-    """A reply or a socket that ``await`` gives, and that ``async with`` also closes, as in aiohttp."""
+class AwaitableContext(Coroutine[Any, Any, _OpenedT]):
+    """A reply or a socket that ``await`` gives, and that ``async with`` also closes, as in aiohttp.
+
+    It is a coroutine too, because ``asyncio.create_task()`` and ``asyncio.TaskGroup`` take nothing else. As with each
+    coroutine, use it one time.
+    """
 
     def __init__(self, coroutine: Coroutine[Any, Any, _OpenedT]) -> None:
         self._coroutine = coroutine
+
+    def send(self, value: Any) -> Any:
+        return self._coroutine.send(value)
+
+    def throw(self, *error: Any) -> Any:
+        try:
+            return self._coroutine.throw(*error)
+        finally:
+            # A cancel comes in here, and its error holds this frame. Without this line, the body of the call stays
+            # until the garbage collector runs: see run_native.
+            del error
+
+    def close(self) -> None:
+        self._coroutine.close()
 
     def __await__(self) -> Generator[Any, None, _OpenedT]:
         return self._coroutine.__await__()

@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from aiohttp import web
 
 from hpke_http import Limits, Server, _native
 from hpke_http.middleware._client import DEFAULT_GET_TIMEOUT_S
-from hpke_http.middleware.aiohttp import DEFAULT_OPEN_TIMEOUT_S
+from hpke_http.middleware._socket import ending_secs, silence_secs
+from hpke_http.middleware.aiohttp import (
+    _CLEANUP_TIMEOUT_S,  # pyright: ignore[reportPrivateUsage]
+    DEFAULT_OPEN_TIMEOUT_S,
+)
 from hpke_http.testing import make_local_keys
 
 ROOT = Path(__file__).parents[2]
@@ -131,6 +137,8 @@ def test_each_number_in_the_text_is_that_of_the_code() -> None:
     ping, pings = _native.SOCKET_PING_SECS, {3: ("third", "three")}[_native.SOCKET_PINGS]
     record = _native.MAX_KEY_RECORD_LEN
     get, wait = int(DEFAULT_GET_TIMEOUT_S), int(DEFAULT_OPEN_TIMEOUT_S)
+    # A default of aiohttp, not of this library: the guide relies on it to end a client that sends without end.
+    rest = int(inspect.signature(web.RequestHandler).parameters["lingering_time"].default)
     assert _constant("typescript/src/fetch.ts", "getTimeoutMs") == get * 1000
     assert _constant("typescript/src/websocket.ts", "openTimeoutMs") == wait * 1000
     assert _native.SOCKET_LIFETIME_SECS == 60 * 60
@@ -154,6 +162,9 @@ def test_each_number_in_the_text_is_that_of_the_code() -> None:
             f"vec, 1..{psk_id} bytes",
             f"| {psk_id} bytes | {psk_id} bytes |",
             f"| {start} seconds **[own O9]** | The outer opening |",
+            f"| {silence_secs()} seconds **[own O9]** | The Close of the app, and then each message",
+            f"| {end} seconds **[own O9]** | A Close or a fault of the peer, a message that is too long,",
+            f"middleware starts {ending_secs()} seconds before the hour: {end} for its final chunk, {end} for that",
             f"| {end} seconds **[own O9]** | The final chunk that a side sent |",
             f"| {ping} seconds **[own O9]** | The last outer message",
             f"{ping} seconds after the {pings[0]} Ping",
@@ -166,7 +177,12 @@ def test_each_number_in_the_text_is_that_of_the_code() -> None:
         "python/README.md": (
             f"more than {ping} seconds: each side sends a ping after {ping} quiet seconds",
             f"| {get} seconds |",
+            f"waits up to {int(_CLEANUP_TIMEOUT_S)} seconds for the cleanup",
             f"| {wait} seconds, from",
+            f"aiohttp.web reads the rest for {rest} seconds after your handler returns",
+        ),
+        "python/src/hpke_http/middleware/_aiohttp_socket.py": (
+            f"takes no message for {silence_secs()} seconds, or sends no Close for {end} seconds",
         ),
         "typescript/README.md": (f"| {get} seconds", f"| {wait} seconds, from"),
     }

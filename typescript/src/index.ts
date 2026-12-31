@@ -77,7 +77,8 @@ export type ResponsePart =
 export interface Limits {
   /**
    * Body bytes of a finite reply, one SSE event that the server writes, one received message of a socket, or a
-   * request body that the library holds whole: `Client.protect` and `readToEnd`.
+   * request body that the library holds whole: `Client.protect` and `readToEnd`. In a browser, the Fetch function sends
+   * a larger request body as a stream. If the browser cannot do this, the call fails with `request_too_large`.
    */
   readonly maxBodyLength?: number;
 
@@ -185,6 +186,10 @@ export class HpkeError extends Error {
  * with status 200 and the type `RESPONSE_MEDIA_TYPE`; `status` is the status inside. For a socket, send `reply` as one
  * message, if there is one, and close the outer WebSocket with `closeCode`. `code` is for the log of the server: do not
  * send it.
+ *
+ * It can come before the end of an upload. After the reply, your HTTP server must then read the rest and drop it for a
+ * limited time, or close the connection: see "Resources" in the
+ * {@link https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties | server duties}.
  */
 export class RefusalError extends HpkeError {
   /** Status of the plain reply, or of the reply inside `reply`. */
@@ -478,7 +483,7 @@ export class Client {
    * Start an upload in parts. Send `first`, then the bytes of `writer`. `reader` reads the reply.
    *
    * `first` holds the whole head, so the server can refuse the request before the upload. Read the reply also while
-   * you send.
+   * you send. If a refusal comes first, stop the upload.
    *
    * @throws {@link HpkeError} with `expired_key`, `unsupported_method`,
    * `invalid_configuration` for an invalid field, or `limit_exceeded`.
@@ -733,6 +738,7 @@ export class Server {
    * does not open. With status 503 and no `reply` for a fault of the server:
    * `invalid_credential` for a PSK that is too short or equals its ID, or
    * `entropy_unavailable`. With a `reply` for a request that opens and is not good.
+   * @throws {@link HpkeError} with `state_consumed` if the server is closed.
    */
   public authenticate(start: RequestStart, psk: Uint8Array | undefined): Authenticated {
     return new Authenticated(this.#open(start, psk, (server, ...rest) => server.authenticate(...rest)));
@@ -821,7 +827,10 @@ export interface Admitted {
   readonly head: RequestHead & Required<Pick<RequestHead, "headers">>;
   /** Reads the body. */
   readonly reader: RequestReader;
-  /** Protects the reply. It does not need the body, so a refusal can come before the end of an upload. */
+  /**
+   * Protects the reply. It does not need the body, so a refusal can come before the end of an upload:
+   * {@link RefusalError} says what to do with the rest.
+   */
   readonly right: ResponseRight;
 }
 

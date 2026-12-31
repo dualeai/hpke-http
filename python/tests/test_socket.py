@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
+import selectors
+from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -222,14 +223,14 @@ class _Sides(NamedTuple):
 
 
 @asynccontextmanager
-async def _connected(limits: Limits | None = None) -> AsyncGenerator[_Sides]:
+async def _connected(limits: Limits | None = None, *, guard_s: float = 20) -> AsyncGenerator[_Sides]:
     """Run a client and a server. Their run() must end in the block, or this cancels it."""
     both, (client_pipe, server_pipe) = _open(limits), _pipes()
     client = SocketCore(client_pipe, *both.client)
     server = SocketCore(server_pipe, *both.server, first=both.first)
     running = [asyncio.create_task(server.run())]
     try:
-        async with asyncio.timeout(20):
+        async with asyncio.timeout(guard_s):
             assert await client_pipe.receive() == both.first
             running.append(asyncio.create_task(client.run()))
             yield _Sides(client, server, client_pipe, server_pipe, running)
@@ -250,19 +251,92 @@ class _Alone(NamedTuple):
 
 
 @asynccontextmanager
-async def _alone(*, server: bool) -> AsyncGenerator[_Alone]:
-    both, (near, far) = _open(), _pipes()
+async def _alone(*, server: bool, limits: Limits | None = None, guard_s: float = 20) -> AsyncGenerator[_Alone]:
+    both, (near, far) = _open(limits), _pipes()
     mine, other = (both.server, both.client) if server else (both.client, both.server)
     core = SocketCore(near, *mine, first=both.first if server else None)
     running = asyncio.create_task(core.run())
     try:
-        async with asyncio.timeout(20):
+        async with asyncio.timeout(guard_s):
             if server:
                 assert await far.receive() == both.first
             yield _Alone(core, far, *other, running)
     finally:
         running.cancel()
         await asyncio.wait((running,))
+
+
+class _Clock(selectors.DefaultSelector):
+    """A clock that goes to the next timer when no task can run.
+
+    It is right only for code that has no thread and no real connection: it would not wait for them.
+    """
+
+    now = 0.0
+
+    def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
+        events = super().select(0)
+        if not events:
+            assert timeout is not None, "all tasks wait, and no timer runs"
+            self.now += max(timeout, 0)
+        return events
+
+
+class _VirtualLoop(asyncio.SelectorEventLoop):
+    """A loop on this clock. It starts at 0 seconds."""
+
+    def __init__(self) -> None:
+        self._virtual = _Clock()
+        super().__init__(self._virtual)
+
+    def time(self) -> float:
+        return self._virtual.now
+
+
+def _in_virtual_time(case: Coroutine[Any, Any, None]) -> None:
+    """Run ``case`` with the real time limits of the core, up to an hour, but do not wait for them.
+
+    So a test can compare a limit with the number in PROTOCOL.md, and a slow computer does not change the result.
+    """
+    with asyncio.Runner(loop_factory=_VirtualLoop) as runner:
+        runner.run(case)
+
+
+@asynccontextmanager
+async def _unread(*, server: bool) -> AsyncGenerator[tuple[_Alone, asyncio.Task[SocketClose]]]:
+    """A core whose peer sends each second, but does not read. A Close of the core must wait behind its messages.
+
+    The second value is the app of the core. It receives until the end, which must come in the block.
+    """
+    async with _alone(server=server, limits=Limits(max_body_len=1000), guard_s=2 * 3600) as alone:
+        for _ in range(10):
+            await alone.core.send("waits")
+        await _until(alone.pipe.messages.full)
+
+        async def talk() -> None:
+            with suppress(ConnectionResetError):
+                while True:
+                    await alone.pipe.send(alone.writer.send("x")[0])
+                    await asyncio.sleep(1)
+
+        async def app() -> SocketClose:
+            while not isinstance(message := await alone.core.receive(), SocketClose):
+                assert message == "x"
+            return message
+
+        async with asyncio.TaskGroup() as group:
+            talking = group.create_task(talk())
+            yield alone, group.create_task(app())
+            talking.cancel()
+
+
+async def _is_cut(alone: _Alone, app: asyncio.Task[SocketClose]) -> None:
+    """Wait for the end of a socket whose Close could not go out, and check what each side sees."""
+    await alone.running
+    assert alone.pipe.code == 4408
+    assert await app == SocketClose(1006)
+    with pytest.raises(SocketEndedError):
+        await alone.core.send("late")
 
 
 async def _until(condition: Callable[[], bool]) -> None:
@@ -295,6 +369,8 @@ async def test_messages_and_a_normal_close(*, server_closes: bool) -> None:
         assert await first.receive() == SocketClose(3000)
         await asyncio.gather(*running)
         assert (client_pipe.code, server_pipe.code) == (1000, 1000)
+        # The core leaves no task of its own.
+        assert asyncio.all_tasks() == {asyncio.current_task()}
         for core in (client, server):
             with pytest.raises(SocketEndedError):
                 await core.send("late")
@@ -457,6 +533,160 @@ async def test_a_peer_that_does_not_close(quick: pytest.MonkeyPatch) -> None:
         assert await core.receive() == SocketClose(1006)
 
 
+@pytest.mark.parametrize("server", [True, False])
+def test_a_peer_has_80_seconds_to_take_each_message_before_the_close_of_the_app(*, server: bool) -> None:
+    async def case() -> None:
+        async with _unread(server=server) as (alone, app):
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            alone.core.close(1000)
+            await asyncio.sleep(5)
+            await alone.pipe.receive()
+            await asyncio.sleep(2)
+            alone.core.close(1000)  # A second close() gives no more time.
+            await _is_cut(alone, app)
+            assert 85 <= loop.time() - start < 85.1
+
+    _in_virtual_time(case())
+
+
+@pytest.mark.parametrize("server", [True, False])
+def test_a_message_that_is_too_long_ends_the_socket_in_10_seconds(*, server: bool) -> None:
+    async def case() -> None:
+        async with _unread(server=server) as (alone, app):
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            await alone.pipe.send(alone.writer.send(bytes(1001))[0])
+            await asyncio.sleep(5)
+            await alone.pipe.receive()  # This gives no more time.
+            await _is_cut(alone, app)
+            assert 10 <= loop.time() - start < 10.1
+
+    _in_virtual_time(case())
+
+
+def test_the_end_of_the_hour_replaces_the_80_seconds() -> None:
+    async def case() -> None:
+        async with _unread(server=True) as (alone, app):
+            await asyncio.sleep(3540)
+            alone.core.close(1000)
+            await _is_cut(alone, app)
+            assert 3580 <= asyncio.get_running_loop().time() < 3580.1
+
+    _in_virtual_time(case())
+
+
+def test_a_second_reason_to_end_gives_no_more_time() -> None:
+    async def case() -> None:
+        async with _unread(server=True) as (alone, app):
+            # The end began at 3570 seconds.
+            await asyncio.sleep(3575)
+            await alone.pipe.send(alone.writer.send(bytes(1001))[0])
+            await _is_cut(alone, app)
+            assert 3580 <= asyncio.get_running_loop().time() < 3580.1
+
+    _in_virtual_time(case())
+
+
+def test_a_socket_is_closed_in_its_hour_also_if_each_wait_is_long(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def no_end(code: int) -> None:
+        del code
+        await asyncio.Event().wait()
+
+    async def case() -> None:
+        async with _unread(server=True) as (alone, app):
+            monkeypatch.setattr(alone.pipe.peer, "close", no_end)
+            # The peer reads just before the 10 seconds of the Close end. Then it sends no Close.
+            await asyncio.sleep(3579.5)
+            got: list[object] = []
+            while SocketClose(1001) not in got:
+                message = await alone.pipe.receive()
+                assert message is not None
+                got.append(alone.reader.read(message))
+            await alone.running
+            assert await app == SocketClose(1006)
+            assert 3599 < asyncio.get_running_loop().time() < 3600
+
+    _in_virtual_time(case())
+
+
+def test_a_close_waits_for_a_peer_whose_app_is_slow() -> None:
+    async def case() -> None:
+        async with _connected(guard_s=2 * 3600) as (client, server, *_):
+
+            async def app() -> list[object]:
+                got: list[object] = []
+                while not got or not isinstance(got[-1], SocketClose):
+                    await asyncio.sleep(15)
+                    got.append(await server.receive())
+                return got
+
+            listening = asyncio.create_task(app())
+            for number in range(24):
+                await client.send(bytes([number]) * 100_000)
+            client.close(1000)
+            assert await listening == [*(bytes([number]) * 100_000 for number in range(24)), SocketClose(1000)]
+
+    _in_virtual_time(case())
+
+
+@pytest.mark.parametrize("server", [True, False])
+async def test_pings_do_not_hold_back_the_messages_and_the_close(*, server: bool) -> None:
+    async with _alone(server=server) as (core, pipe, reader, writer, _):
+        for number in range(10):
+            await core.send(str(number))
+        core.close(1000)
+        got: list[object] = []
+        # A new ping comes for each message that goes out.
+        while len(got) < 100 and SocketClose(1000) not in got:
+            await pipe.send(writer.ping(b"p"))
+            message = await pipe.receive()
+            assert message is not None
+            got.append(reader.read(message))
+        assert [event for event in got if event != SocketPong(b"p")] == [*map(str, range(10)), SocketClose(1000)]
+        assert SocketPong(b"p") in got
+
+
+@pytest.mark.parametrize("server", [True, False])
+async def test_the_last_ping_gets_its_pong_during_a_long_message(*, server: bool) -> None:
+    async with _alone(server=server) as (core, pipe, reader, writer, _):
+        await core.send(bytes(1_000_000))
+        got: list[object] = []
+        for number in range(8):
+            await pipe.send(writer.ping(str(number).encode()))
+            message = await pipe.receive()
+            assert message is not None
+            got.append(reader.read(message))
+        while bytes(1_000_000) not in got:
+            message = await pipe.receive()
+            assert message is not None
+            got.append(reader.read(message))
+        assert SocketPong(b"7") in got
+
+
+@pytest.mark.parametrize("server", [True, False])
+def test_the_pings_of_this_side_do_not_hold_back_the_messages_and_the_close(*, server: bool) -> None:
+    async def case() -> None:
+        async with _alone(server=server, guard_s=2 * 3600) as (core, pipe, reader, writer, _):
+            for number in range(12):
+                await core.send(str(number))
+            core.close(1000)
+            got: list[object] = []
+            # Each place that gets free after 25 quiet seconds could go to a new ping.
+            while len(got) < 100 and SocketClose(1000) not in got:
+                await asyncio.sleep(25)
+                message = await pipe.receive()
+                assert message is not None
+                got.append(reader.read(message))
+                # The core does not wait for a peer that reads the Close so late.
+                with suppress(ConnectionResetError):
+                    await pipe.send(writer.send("alive")[0])
+            assert [event for event in got if event != SocketPing(b"")] == [*map(str, range(12)), SocketClose(1000)]
+            assert SocketPing(b"") in got
+
+    _in_virtual_time(case())
+
+
 async def test_a_client_closes_if_the_server_leaves_the_outer_socket_open(quick: pytest.MonkeyPatch) -> None:
     del quick
     async with _alone(server=False) as (core, pipe, _, writer, running):
@@ -497,13 +727,17 @@ async def test_a_slow_app_is_no_silence_of_the_peer(quick: pytest.MonkeyPatch) -
         assert await core.receive() == message
 
 
-async def test_the_server_ends_a_socket_that_is_old(quick: pytest.MonkeyPatch) -> None:
-    quick.setattr(_native, "SOCKET_LIFETIME_SECS", 0.1)
-    async with _connected() as (client, server, client_pipe, _, running):
-        assert await client.receive() == SocketClose(1001)
-        assert await server.receive() == SocketClose(1001)
-        await asyncio.gather(*running)
-        assert client_pipe.code == 1000
+def test_the_server_ends_a_socket_that_is_old() -> None:
+    async def case() -> None:
+        async with _connected(guard_s=2 * 3600) as (client, server, client_pipe, _, running):
+            assert await client.receive() == SocketClose(1001)
+            assert await server.receive() == SocketClose(1001)
+            await asyncio.gather(*running)
+            assert client_pipe.code == 1000
+            # Not much before the hour. The pings kept the quiet socket open.
+            assert 3570 <= asyncio.get_running_loop().time() < 3570.1
+
+    _in_virtual_time(case())
 
 
 async def test_the_server_ends_a_socket_whose_key_is_near_its_limit(monkeypatch: pytest.MonkeyPatch) -> None:

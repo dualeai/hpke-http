@@ -163,9 +163,14 @@ class HPKEMiddleware:
     must have, with no scheme or path, such as ``api.example.test:8443``. Without
     it, they must have those of the outer ``Host`` field.
 
+    ``limits`` are those of this server: give your clients the same. A clear request
+    body over ``max_request_bytes`` gives 400. A whole reply of the app over
+    ``max_body_len`` gives 500, and an SSE event over it cuts the reply.
+
     The middleware closes itself after the app handled the ``lifespan.shutdown``
-    event. If your ASGI server or your app does not use lifespan events, keep this
-    object and call :meth:`close` at the shutdown.
+    event, also if the app fails there. If your ASGI server or your app does not use
+    lifespan events, or if you mount this object in another app, call :meth:`close`
+    after the last call.
 
     A protected request is checked to its last chunk and the end of the outer body
     before the app starts. A body above 256 KiB moves to a temporary file, which
@@ -181,16 +186,21 @@ class HPKEMiddleware:
     a protected socket. The app gets the normal ASGI WebSocket events and can
     refuse it with a whole reply. A client message over ``limits.max_body_len``
     ends the socket with code 1009. The middleware ends a socket with code 1001
-    before it is one hour old. The app gets code 1006 for a lost socket. When the
-    app ends, the socket ends with code 1000, or with 1011 after an error. If the
-    app gave no answer yet, the client gets a reply with status 500. The resolver
-    and the admitter get the WebSocket scope.
+    before it is one hour old. The app gets code 1006 for a lost socket, and if the
+    client does not read, so that no Close can go out. When the app ends, the
+    socket ends with code 1000, or with 1011 after an error. If the app gave no
+    answer yet, the client gets a reply with status 500. The resolver and the
+    admitter get the WebSocket scope.
 
     Each status of a refusal, with its cause, is in
     https://github.com/dualeai/hpke-http/blob/main/README.md#refusals-of-the-server.
     An encrypted refusal has the outer status 200, so the logger ``hpke_http`` gets a
     record of it, and also of a plain one. The levels, and the cases with no record,
     are in https://github.com/dualeai/hpke-http/blob/main/README.md#log-of-the-refusals.
+
+    A refusal can go out before the end of the upload. Only the ASGI server can then
+    read the rest and drop it, and some servers set no limit: see "Resources" in
+    https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties.
 
     If the ASGI server cancels the outer request, the middleware cancels the task
     of the app and waits until it ends. A task that the app starts must not use
@@ -232,7 +242,8 @@ class HPKEMiddleware:
         """Close the middleware and release its private keys.
 
         Each later key GET and protected request gets status 503, and the middleware
-        refuses each later socket.
+        refuses each later socket. It also refuses an open call whose PSK it did not
+        check yet. The other open calls, replies, and sockets go on.
         """
         self._server.close()
 
@@ -266,6 +277,24 @@ class HPKEMiddleware:
             await self._run_request(scope, receive, send)
         except (_RefusedError, RefusalError) as refusal:
             _log_refusal(refusal)
+            # TODO: Send the reply after this except block. If a send in it raises, Python attaches the refusal to that
+            # error as its context, and the ASGI server gets both. After a wrong or a short PSK, the frames of the
+            # refusal (run_native, Server.authenticate) hold the PSK that the callback gave. A tool that stores the
+            # local variables of each frame, as Sentry does by default, then stores this PSK.
+            # It is still open because it is rare: the server must fail in this one send. ASGI asks for an OSError if
+            # the client left, but uvicorn 0.58.0 returns with no error. A WebSocket does not have this fault, because
+            # HostSocket.refuse drops the error.
+            # We tried the repair: the error then has no context. Test it with a send that fails, next to
+            # test_no_frame_of_a_logged_error_holds_the_psk.
+            # Sources: https://docs.python.org/3/reference/simple_stmts.html#the-raise-statement
+            # https://asgi.readthedocs.io/en/latest/specs/www.html#disconnected-client-send-exception
+            # https://docs.sentry.io/platforms/python/configuration/options/#include_local_variables
+
+            # NOTE: This reply can go out before the end of the body, and only the ASGI server can then drop the rest.
+            # Hypercorn up to 0.19.2 can wait for a read of the app instead, which blocks the connection, and over
+            # HTTP/3 all clients. Do not add this read: on Python 3.14, 0.19.2 then closes the connection after each
+            # refusal that comes before the first receive, such as a 405.
+            # Source: https://github.com/pgjones/hypercorn/issues/431
             if refusal.reply is not None:
                 # The same outer fields as a reply of the app. A content-length would show a proxy the refusal.
                 await send({"type": "http.response.start", "status": 200, "headers": _PROTECTED_HEADERS})
@@ -384,7 +413,14 @@ class HPKEMiddleware:
         """Find the PSK, authenticate the start, and reserve its replay ID."""
         # No local variable here holds the PSK. An error of the replay callback goes to the log with its traceback, and
         # some log handlers store the local variables of each frame.
-        authenticated = await run_native(authenticate, start, await self._find_psk(start, scope))
+        if self.closed:
+            # close() ran while the start arrived. The app can have closed its PSK source too, so do not ask it.
+            raise _RefusedError(503, _CLOSED)
+        try:
+            authenticated = await run_native(authenticate, start, await self._find_psk(start, scope))
+        except StateError:
+            # close() ran during the callback, or just before the worker thread took the server.
+            raise _RefusedError(503, _CLOSED) from None
         try:
             try:
                 accepted = await _answer_of(
@@ -398,6 +434,15 @@ class HPKEMiddleware:
 
     async def _find_psk(self, start: RequestStart, scope: Scope) -> bytes | None:
         """Return the PSK of the start, or ``None`` for an unknown ID."""
+        # TODO: Refuse an answer that is not bytes with a 503. A callback can give a str by mistake, for example a PSK
+        # from an environment variable, and only the type hint of PSKResolver says no. Server.authenticate then raises
+        # a TypeError. It is no refusal, so the ASGI server gets it, also for a WebSocket: the client gets the error
+        # reply of that server, and the logger hpke_http gets no record. The frames of this error hold the answer, so a
+        # tool that stores local variables stores a PSK as clear text: see the TODO in __call__.
+        # It is still open because only a mistake of the app causes it, and each call then fails, from the first one on.
+        # We tried the repair: after the callback, check that the answer is bytes-like, as _as_bytes does. If not,
+        # delete it and raise a _RefusedError with a fixed text, with no cause and no answer in it. None counts as an
+        # unknown ID today and gives a 422.
         try:
             return await _answer_of(self._psk_resolver(start.psk_id, scope))
         except LookupError:

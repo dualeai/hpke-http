@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import ssl
+import warnings
+import weakref
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,8 +14,9 @@ import aiohttp
 import pytest
 from aiohttp import WSMsgType, web
 from starlette.applications import Starlette
+from starlette.requests import Request
 from starlette.responses import JSONResponse
-from starlette.routing import WebSocketRoute
+from starlette.routing import Route, WebSocketRoute
 from starlette.types import ASGIApp
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -26,6 +29,7 @@ from hpke_http.middleware.aiohttp import (
 )
 from hpke_http.middleware.fastapi import HPKEMiddleware
 from hpke_http.testing import make_local_keys
+from tests.freed import is_freed, without_the_collector
 from tests.test_live_sse import live_host
 
 PSK = b"a 32-byte minimum test credential!"
@@ -227,6 +231,67 @@ async def test_an_app_that_does_not_answer(tmp_path: Path) -> None:
         with pytest.raises(TimeoutError):
             await client.ws_connect(LIVE, open_timeout_s=0.5)
         await ended.wait()
+
+
+async def test_a_call_can_be_the_coroutine_of_a_task(tmp_path: Path) -> None:
+    """aiohttp permits this for its own requests and sockets."""
+
+    async def item(_request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True})
+
+    app = Starlette(routes=[WebSocketRoute("/live", _echo), Route("/items", item)])
+    async with _client(app, tmp_path) as (client, _):
+        async with asyncio.TaskGroup() as group:
+            asked = group.create_task(client.get(f"{ORIGIN}/items"))
+            opened = group.create_task(client.ws_connect(LIVE))
+        assert await asked.result().json() == {"ok": True}
+        async with opened.result() as socket:
+            await socket.send_str("x")
+            assert await socket.receive_str() == "x"
+
+
+async def test_a_call_that_ends_before_its_start_gives_no_warning() -> None:
+    """Python warns about each coroutine that nobody awaited, also about one inside the call."""
+    async with (
+        HPKEEndpoint("https://service.example.test/protected", pinned_key=KEYS.server_public_key) as endpoint,
+        HPKEClientSession(endpoint, PSK, PSK_ID, target_origin=ORIGIN) as client,
+    ):
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            for call in (client.get(f"{ORIGIN}/items"), client.ws_connect(LIVE)):
+                task = asyncio.create_task(call)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            client.get(f"{ORIGIN}/items").close()
+            client.ws_connect(LIVE).close()
+        assert not seen
+
+
+async def test_a_cancelled_task_of_a_call_frees_the_body_at_once(tmp_path: Path) -> None:
+    class Form(dict[str, str]):
+        """A plain dict cannot have a weak reference."""
+
+    asked = asyncio.Event()
+
+    async def never(_request: Request) -> JSONResponse:
+        asked.set()
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    app = Starlette(routes=[Route("/items", never, methods=["POST"])])
+    async with _client(app, tmp_path) as (client, _):
+        form = Form(name="value")
+        seen = weakref.ref(form)
+        with without_the_collector():
+            task = asyncio.create_task(client.post(f"{ORIGIN}/items", data=form))
+            del form
+            await asked.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            del task
+            assert await is_freed(seen)
 
 
 @pytest.mark.parametrize("closes", ["client", "endpoint"])

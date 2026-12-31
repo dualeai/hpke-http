@@ -59,7 +59,7 @@ install-deps-python-ci:
 	uv sync --project $(PYTHON_DIR) --frozen --all-extras
 
 install-benchmark-python:
-	uv sync --project $(PYTHON_DIR) --frozen --extra dev --extra httpx --extra fastapi
+	uv sync --project $(PYTHON_DIR) --frozen --extra dev --extra httpx2 --extra fastapi
 
 install-deps-typescript:
 	npm ci --prefix $(TYPESCRIPT_DIR) --ignore-scripts
@@ -167,12 +167,12 @@ smoke-python-wheel:
 	uv venv --clear $(PYTHON_SMOKE_DIR) --python "$(PYTHON_VERSION)"
 	@set -- $(PYTHON_WHEEL_INPUT); test "$$#" -eq 1 && \
 		uv pip install --python $(PYTHON_SMOKE_DIR)/bin/python \
-		"$$1[fastapi,aiohttp,httpx]"
+		"$$1[fastapi,aiohttp,httpx2]"
 	$(PYTHON_SMOKE_DIR)/bin/python $(PYTHON_DIR)/tests/artifact_smoke.py $(if $(EXPECTED_VERSION),"$(EXPECTED_VERSION)")
 
 smoke-python-platform-wheel:
 	$(PLATFORM_PYTHON) -c "import pathlib; wheels = list(pathlib.Path('$(PLATFORM_WHEEL_DIR)').glob('*.whl')); assert len(wheels) == 1, f'expected one wheel, got {len(wheels)}'"
-	$(PLATFORM_PYTHON) -m pip install --disable-pip-version-check "$(wildcard $(PLATFORM_WHEEL_DIR)/*.whl)[fastapi,aiohttp,httpx]"
+	$(PLATFORM_PYTHON) -m pip install --disable-pip-version-check "$(wildcard $(PLATFORM_WHEEL_DIR)/*.whl)[fastapi,aiohttp,httpx2]"
 	$(PLATFORM_PYTHON) $(PYTHON_DIR)/tests/artifact_smoke.py $(if $(EXPECTED_VERSION),"$(EXPECTED_VERSION)")
 
 smoke-python-sdist:
@@ -183,7 +183,7 @@ smoke-python-sdist:
 		"maturin==$(patsubst v%,%,$(MATURIN_VERSION))"
 	@set -- $(ARTIFACT_DIR)/python/*.tar.gz; test "$$#" -eq 1 && \
 		uv pip install --python .artifact-smoke/python-sdist/bin/python \
-		--no-build-isolation --no-cache "$$1[fastapi,aiohttp,httpx]"
+		--no-build-isolation --no-cache "$$1[fastapi,aiohttp,httpx2]"
 	.artifact-smoke/python-sdist/bin/python \
 		$(PYTHON_DIR)/tests/artifact_smoke.py $(if $(EXPECTED_VERSION),"$(EXPECTED_VERSION)")
 

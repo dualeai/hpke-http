@@ -49,7 +49,7 @@ version 6 cannot talk to it.
 
 - Import from one of these two paths: the package has no root export.
 - Use `import`, not `require()`: the package is an ES module only.
-- In `tsconfig.json`, add `DOM` to `lib`, or set `skipLibCheck`.
+- To compile code that imports `/browser`, add `DOM` to `lib` in `tsconfig.json`.
 - Call `initialize()` before you make keys, endpoints, clients, or servers.
 
 Browsers use the WebAssembly (WASM) file in the package: for custom assets, see
@@ -287,8 +287,9 @@ sends no credentials and no referrer. You get an app redirect as its 3xx `Respon
 - An abort or `hpkeFetch.close()` stops a call at each step: the key wait, the upload, the
   POST, and the live reply. If you cancel the body of a live reply, the reply stops.
   `endpoint.close()` stops only the calls and WebSockets that still need the key.
-- The server can refuse an upload before its end. Then you get the reply, and the
-  upload stops. A browser can wait for the end of the upload first.
+- The server can refuse an upload before its end. Then the upload stops, and you get the
+  reply. If the server closes the connection before you get it, the call fails with
+  `network_error`. A browser can send the whole upload before it gives you the reply.
 
 ### Keys and transport
 
@@ -327,6 +328,11 @@ For an older browser, use an `AbortController` with `setTimeout`.
 
 Call `close()` on each object that has it when you finish, also on the Fetch function and
 the WebSocket class. A second call has no effect. Do not rely on garbage collection.
+
+If a call ends during its upload, your body stream gets a cancel. A stream from an async
+generator then runs its `finally` block only after its current `await` ends. If that can
+take long, make a `ReadableStream` with a `cancel()` method. If the key GET fails, the call
+neither reads nor cancels your stream.
 
 `close()` clears only the copies of secrets that the library holds: clear your own secret
 `Uint8Array` values after use. JavaScript cannot erase text, such as a private key file:
@@ -482,7 +488,8 @@ async function handlePost(body: Uint8Array): Promise<void> {
 }
 ```
 
-- **Server:** call `server.close()` when the service stops.
+- **Server:** call `server.close()` after the last call. After it, `authenticate` throws
+  `state_consumed`.
 - **GET:** return the bytes of `server.keyRecord` as `application/octet-stream`, with
   `Cache-Control: no-store`. The record stays readable after `server.close()`.
 - **PSK:** give `authenticate` `undefined` for an ID that you do not know. The client then
@@ -519,9 +526,14 @@ const server = new Server(bPrivateKey, bKeyRecord, {}, [[aPrivateKey, aKeyRecord
 4. After the end of the HTTP body, loop over `reader.finish()`. Only then call the app
    with `head` and the stored body.
 
-If you reply before the end of the HTTP body, read the rest and drop it. If not, the next
-call on this connection can wait, and then fail. If you close the connection instead, the
-client can lose your reply.
+If you reply before the end of the HTTP body, send the reply first. Then read the rest and
+drop it, [for a limited
+time](https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties).
+In Node.js, you cannot read the rest after a `break`, a `return`, or an error leaves the loop
+`for await (const part of request)`. So from the first part on, loop over
+`request.iterator({ destroyOnReturn: false })` instead. On Bun, do not read the rest:
+`Bun.serve` drops it after you return the reply, and closes the connection after its
+`idleTimeout`.
 
 ### Write a reply
 
@@ -592,7 +604,7 @@ A failed call rejects with one of these:
 | --- | --- |
 | `HpkeError` | An error of the package. Its `code` is one of the [error codes](https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes), and the type `HpkeErrorCode` lists them. `statusCode` is set for `discovery_status`, `outer_status`, and `socket_refused`, and `closeCode` for `outer_closed`. |
 | `RefusalError` | A kind of `HpkeError`, for low-level servers: `status` and `reply` are what you send. For a WebSocket, `closeCode` is the code of the outer WebSocket. |
-| `TypeError`, `RangeError` | An argument has the wrong type, or a time limit is out of range. Native Fetch can also refuse the input with a `TypeError`. |
+| `TypeError`, `RangeError` | An argument has the wrong type, or a time limit is out of range. Native Fetch can also refuse the input with a `TypeError`. A `Request` whose body was already read gives one too: to call again, make a `clone()` before the first call. |
 | The reason of your `signal` | Often `AbortError` or `TimeoutError`. See [timeouts](#timeouts). |
 | `DOMException` named `TimeoutError` | The key GET reached `getTimeoutMs`, or a WebSocket reached `openTimeoutMs` |
 | Each other error | An error of your body stream comes out unchanged |

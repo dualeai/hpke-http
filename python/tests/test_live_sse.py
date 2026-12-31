@@ -19,9 +19,9 @@ from hpke_http.middleware.aiohttp import HPKEClientSession
 from hpke_http.middleware.aiohttp import HPKEEndpoint as AiohttpEndpoint
 from hpke_http.middleware.aiohttp import HPKEStreamResponse as AiohttpStreamResponse
 from hpke_http.middleware.fastapi import HPKEMiddleware
-from hpke_http.middleware.httpx import HPKEAsyncClient
-from hpke_http.middleware.httpx import HPKEEndpoint as HttpxEndpoint
-from hpke_http.middleware.httpx import HPKEStreamResponse as HttpxStreamResponse
+from hpke_http.middleware.httpx2 import HPKEAsyncClient
+from hpke_http.middleware.httpx2 import HPKEEndpoint as Httpx2Endpoint
+from hpke_http.middleware.httpx2 import HPKEStreamResponse as Httpx2StreamResponse
 from hpke_http.testing import LocalKeys, make_local_keys
 
 PSK = b"a 32-byte minimum test credential!"
@@ -100,14 +100,14 @@ async def test_both_clients_discover_over_https_and_reject_untrusted_tls(tmp_pat
 
     keys = make_local_keys()
     async with live_host(_middleware(app, keys), tmp_path) as (endpoint, client_tls):
-        async with HttpxEndpoint(endpoint, trusted_roots=[keys.root_public_key], verify=client_tls) as source:
+        async with Httpx2Endpoint(endpoint, trusted_roots=[keys.root_public_key], verify=client_tls) as source:
             async with HPKEAsyncClient(source, PSK, PSK_ID, target_origin="https://api.example.test") as client:
                 assert (await client.get("https://api.example.test/items")).content == b"discovered"
         connector = aiohttp.TCPConnector(ssl=client_tls)
         async with AiohttpEndpoint(endpoint, trusted_roots=[keys.root_public_key], connector=connector) as source:
             async with HPKEClientSession(source, PSK, PSK_ID, target_origin="https://api.example.test") as client:
                 assert await (await client.get("https://api.example.test/items")).read() == b"discovered"
-        async with HttpxEndpoint(endpoint, trusted_roots=[keys.root_public_key]) as source:
+        async with Httpx2Endpoint(endpoint, trusted_roots=[keys.root_public_key]) as source:
             async with HPKEAsyncClient(source, PSK, PSK_ID, target_origin="https://api.example.test") as client:
                 with pytest.raises(TransportError) as captured:
                     await client.get("https://api.example.test/items")
@@ -128,9 +128,9 @@ async def _live_client(
     pin = keys.server_public_key
     origin = "https://api.example.test"
     async with live_host(_middleware(app, keys), path) as (endpoint, tls):
-        if library == "httpx":
+        if library == "httpx2":
             async with (
-                HttpxEndpoint(endpoint, pinned_key=pin, verify=tls) as source,
+                Httpx2Endpoint(endpoint, pinned_key=pin, verify=tls) as source,
                 HPKEAsyncClient(source, PSK, PSK_ID, target_origin=origin) as client,
             ):
                 yield client
@@ -143,12 +143,12 @@ async def _live_client(
                 yield client
 
 
-def _status(response: HttpxStreamResponse | AiohttpStreamResponse) -> int:
+def _status(response: Httpx2StreamResponse | AiohttpStreamResponse) -> int:
     return response.status if isinstance(response, AiohttpStreamResponse) else response.status_code
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("library", ["httpx", "aiohttp"])
+@pytest.mark.parametrize("library", ["httpx2", "aiohttp"])
 async def test_each_checked_event_arrives_before_app_finishes(library: str, tmp_path: Path) -> None:
     release_second = asyncio.Event()
     release_end = asyncio.Event()
@@ -189,7 +189,7 @@ async def test_each_checked_event_arrives_before_app_finishes(library: str, tmp_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("library", ["httpx", "aiohttp"])
+@pytest.mark.parametrize("library", ["httpx2", "aiohttp"])
 async def test_live_context_exit_stops_the_server_call(library: str, tmp_path: Path) -> None:
     app_stopped = asyncio.Event()
 
@@ -210,7 +210,7 @@ async def test_live_context_exit_stops_the_server_call(library: str, tmp_path: P
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("library", ["httpx", "aiohttp"])
+@pytest.mark.parametrize("library", ["httpx2", "aiohttp"])
 async def test_finite_status_is_checked_at_stream_entry(library: str, tmp_path: Path) -> None:
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
         await send({"type": "http.response.start", "status": 422, "headers": [(b"content-type", b"text/plain")]})
