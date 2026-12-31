@@ -1297,6 +1297,38 @@ test("Browser Fetch refuses a large body when the browser cannot send a stream",
   }
 });
 
+test("Fetch names the network error when the transport stops an upload that waits for its source", async () => {
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  const lost = new TypeError("connection lost");
+  let asked;
+  const sourceAsked = new Promise((resolve) => { asked = resolve; });
+  const source = new ReadableStream({ pull: () => { asked(); } }, { highWaterMark: 0 });
+  const hpkeFetch = createHpkeFetch({
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (_input, init) => {
+        const reader = init.body.getReader();
+        await reader.read();
+        // The source gives no part, so this read waits in the adapter.
+        void reader.read();
+        await sourceAsked;
+        await reader.cancel();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        throw lost;
+      },
+    }),
+    psk: PSK,
+    pskId: PSK_ID,
+  });
+  try {
+    await assert.rejects(
+      hpkeFetch("https://api.example.test/items", { method: "POST", body: source, duplex: "half" }),
+      (error) => error instanceof HpkeError && error.code === "network_error" && error.cause === lost,
+    );
+  } finally { hpkeFetch.close(); }
+});
+
 test("Browser Fetch keeps the lock of a large body until the upload has read it", {
   skip: ON_BUN && "Bun does not read duplex, but this browser does",
 }, async () => {

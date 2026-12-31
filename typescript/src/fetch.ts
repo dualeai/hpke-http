@@ -698,8 +698,8 @@ function makeStreamEnvelope(
             continue;
           }
           const next = await reader.read();
-          signal.throwIfAborted();
-          if (stopped) { throw stateError(); }
+          // The cause of the stop is the error of the call, not this read.
+          if (stopped) { return; }
           if (next.done) {
             controller.enqueue(writer.finish());
             controller.close();
