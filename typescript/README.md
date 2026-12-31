@@ -489,8 +489,8 @@ async function handlePost(body: Uint8Array): Promise<void> {
 - **Replay ID:** keep it until `retainUntil`, a Unix time in seconds, plus the largest
   clock difference between your workers and the store. If the store fails, send
   `authenticated.refuse(503)`.
-- **Body size:** if `head` has no `content-length`, give your app the size of the clear body.
-  The engine drops the field of a compressed body, and some clients send none.
+- **Body size:** if `head` has no `content-length` and the clear body is not empty, give your
+  app its size. The engine drops the field of a compressed body, and some clients send none.
 - **Refusal:** if `reply` is `undefined`, send a plain reply with `status` and no body.
   If not, send `reply` as a protected reply.
 - **Log:** write the `status` and the `code` of each `RefusalError` to your log, and also

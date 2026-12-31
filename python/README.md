@@ -548,9 +548,10 @@ more memory. Your app gets the upload in messages of up to 256 KiB. If the body 
 empty, your app gets its clear size in `Content-Length`, also if the client sent none.
 
 The limits of your app for forms, files, and replies still apply, but your app runs only
-after the whole upload arrived. To stop a large upload early, set `max_request_bytes` on the
-server: the client then gets a 400, or raises `limit_exceeded` itself if it has the same
-limit.
+after the whole upload arrived. To refuse a large upload before its end, set
+`max_request_bytes` on the server. The middleware then stores no more, and the client gets
+a 400, or raises `limit_exceeded` itself if it has the same limit. Over HTTP/1.1, HTTPX
+sends the whole upload before it reads the 400.
 
 ## Low-level API
 
@@ -646,8 +647,8 @@ async def handle_post(body):
   gets the same refusal as for a wrong PSK.
 - **Replay ID:** keep it until `retain_until` plus the largest clock difference between
   your workers and the store. If the store fails, send `authenticated.refuse(503)`.
-- **Body size:** if `head` has no `content-length`, give your app the size of the clear body.
-  The engine drops the field of a compressed body, and some clients send none.
+- **Body size:** if `head` has no `content-length` and the clear body is not empty, give your
+  app its size. The engine drops the field of a compressed body, and some clients send none.
 - **Refusal:** if `reply` is `None`, send a plain reply with `status` and no body. If
   not, send `reply` as a protected reply.
 - **Log:** write the `status` and the `code` of each `RefusalError` to your log, and also

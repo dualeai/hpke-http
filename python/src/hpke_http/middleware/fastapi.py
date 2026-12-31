@@ -412,8 +412,9 @@ class HPKEMiddleware:
                 await _store_request(admitted.reader, receive, rest, more=more, spool=spool)
                 size = spool.tell()
                 # The engine gives no content-length for a compressed body, and some clients send none. Without this
-                # field, a limit that reads it does nothing, and Django forms and Flask take the body as empty. Only the
-                # end of the body gives the size. If the field is there, the engine compared it with the body.
+                # field, a limit that reads it does nothing, and Flask and Django multipart forms take the body as
+                # empty. Only the end of the body gives the size. If the field is there, the engine compared it with the
+                # body.
                 headers: list[tuple[bytes, bytes]] = inner_scope["headers"]
                 if size and all(name != b"content-length" for name, _ in headers):
                     headers.append((b"content-length", str(size).encode()))

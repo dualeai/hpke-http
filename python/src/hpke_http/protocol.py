@@ -18,7 +18,7 @@ A server does these steps:
    policy.
 5. ``admitted.reader`` reads the body. Give the request to the app only after
    the loop over ``reader.finish()`` ends. If the head has no
-   ``content-length``, add the size of the clear body.
+   ``content-length`` and the clear body is not empty, add its size.
 6. ``admitted.right`` protects one reply.
 
 Steps 1 to 3 can raise :class:`RefusalError`. It has what you send to the

@@ -209,9 +209,9 @@ async def test_one_asgi_event_carries_many_upload_chunks() -> None:
 @pytest.mark.parametrize(
     ("method", "size", "sent", "got"),
     [
-        (Method.GET, 0, None, []),
+        (Method.POST, 0, None, []),
         (Method.POST, 0, "0", ["0"]),
-        (Method.DELETE, 1, None, ["1"]),
+        (Method.GET, 1, None, ["1"]),
         # The engine keeps the field of an upload under 64 bytes, and drops it from a larger one.
         (Method.POST, 63, "63", ["63"]),
         (Method.POST, 64, "64", ["64"]),
