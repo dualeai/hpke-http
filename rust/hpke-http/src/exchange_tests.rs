@@ -570,6 +570,25 @@ fn an_upload_has_the_size_that_it_names() {
 }
 
 #[test]
+fn a_server_applies_its_own_target_limit() {
+    let (client, _) = pair(Limits::default());
+    let request = head(Method::Get, &[]);
+    let (wire, _) = client.protect_at(&request, b"", NOW).unwrap();
+    let length = request.authority.len() + request.path.len();
+    for (max_target_len, expected) in [
+        (length, None),
+        (length - 1, Some((400, Error::LimitExceeded))),
+    ] {
+        let (_, server) = pair(Limits {
+            max_target_len,
+            ..Limits::default()
+        });
+        let refusal = authenticate(&server, &wire, 7, NOW, [0; 32]).err();
+        assert_eq!(refusal.map(|it| (it.status, it.error)), expected);
+    }
+}
+
+#[test]
 fn a_host_can_read_the_whole_body() {
     let limits = |max_body_len| Limits {
         max_body_len,
