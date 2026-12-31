@@ -469,7 +469,8 @@ A reader obeys these rules:
 - It accepts each window up to 8 MiB (2^23 bytes), the 8 MB of RFC 9659, section 3, and refuses a
   larger one. In a single-segment frame, the window is the content size. Read the window in the
   frame header: a zstd library can decode a whole frame before it checks its own window limit.
-- It gives the app the decoded content, without `content-encoding` and `content-length`.
+- It gives the app the decoded content, without `content-encoding` and `content-length`. After
+  the whole content, it can add a `content-length` with the decoded size (RFC 9110, section 8.6).
 
 The library writers compress at level 3:
 

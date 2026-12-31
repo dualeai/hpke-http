@@ -150,6 +150,8 @@ class HPKEMiddleware:
     A protected request is checked to its last chunk and the end of the outer body
     before the app starts. A body above 256 KiB moves to a temporary file, which
     holds clear bytes, and then reaches the app through normal ASGI request events.
+    If the clear body is not empty, the app gets its size in ``content-length``, also
+    if the client sent none.
 
     A WebSocket on ``transport_path`` with the subprotocol ``hpke-http-6`` carries
     a protected socket. The app gets the normal ASGI WebSocket events and can
@@ -381,8 +383,15 @@ class HPKEMiddleware:
         try:
             with tempfile.SpooledTemporaryFile(max_size=_SPOOL_MEMORY_LEN, mode="w+b") as spool:
                 await _store_request(admitted.reader, receive, rest, more=more, spool=spool)
+                size = spool.tell()
+                # The engine gives no content-length for a compressed body, and some clients send none. Without this
+                # field, a limit that reads it does nothing, and Django forms and Flask take the body as empty. Only the
+                # end of the body gives the size. If the field is there, the engine compared it with the body.
+                headers: list[tuple[bytes, bytes]] = inner_scope["headers"]
+                if size and all(name != b"content-length" for name, _ in headers):
+                    headers.append((b"content-length", str(size).encode()))
                 # Only a file on disk needs a worker thread.
-                in_memory = spool.tell() <= _SPOOL_MEMORY_LEN
+                in_memory = size <= _SPOOL_MEMORY_LEN
                 if in_memory:
                     spool.seek(0)
                 else:

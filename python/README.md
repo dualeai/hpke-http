@@ -520,8 +520,13 @@ whole: a finite reply, an SSE event, a received WebSocket message, or the reques
 The middleware keeps a checked upload in memory up to 256 KiB. A larger upload goes
 to a temporary file, which holds clear bytes. While an upload arrives, the middleware
 also holds up to 256 KiB of its encrypted bytes. A large ASGI body chunk can still use
-more memory. Your app gets the upload in messages of up to 256 KiB. The limits of your
-app for forms, files, and replies still apply.
+more memory. Your app gets the upload in messages of up to 256 KiB. If the body is not
+empty, your app gets its clear size in `Content-Length`, also if the client sent none.
+
+The limits of your app for forms, files, and replies still apply, but your app runs only
+after the whole upload arrived. To stop a large upload early, set `max_request_bytes` on the
+server: the client then gets a 400, or raises `limit_exceeded` itself if it has the same
+limit.
 
 ## Low-level API
 
