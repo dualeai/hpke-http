@@ -372,11 +372,10 @@ export interface HpkeFetch {
    * - An abort: the reason of your `signal`.
    * - A body stream that fails: its own error.
    */
-  // TODO: A project without the DOM lib gets a type error from RequestInfo in fetch.d.ts. Only the DOM and
-  // WebWorker libs declare RequestInfo, and tsconfig.json adds DOM, so the build shows no error. Write
-  // `string | URL | Request`, the input type of fetch in @types/node.
+  // Not `RequestInfo`: only the DOM and WebWorker libs declare it. In a project without them it becomes `any`, or an error
+  // in fetch.d.ts. This build cannot see that, because tsconfig.json adds DOM: test/types/consumer.ts checks it.
   // Source: https://github.com/microsoft/TypeScript-DOM-lib-generator/blob/main/baselines/dom.generated.d.ts
-  (input: RequestInfo | URL, init?: RequestInit): Promise<globalThis.Response>;
+  (input: string | URL | Request, init?: RequestInit): Promise<globalThis.Response>;
 
   /**
    * Stop new calls and clear the copy of the PSK. Each call that waits for
@@ -412,7 +411,7 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
   const { transport, endpoint } = core.endpoint;
 
   const hpkeFetch = async (
-    input: RequestInfo | URL,
+    input: string | URL | Request,
     init?: RequestInit,
   ): Promise<globalThis.Response> => {
     if (stop.signal.aborted) {

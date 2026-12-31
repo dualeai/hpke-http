@@ -38,7 +38,8 @@ export interface HpkeWebSocketOptions {
   /** Subprotocols, the best one first. */
   readonly protocols?: string | readonly string[];
   /** Fields for the app, such as `authorization`. The client encrypts them. */
-  readonly headers?: HeadersInit;
+  // Not `HeadersInit`: only the DOM and WebWorker libs declare it, as with `RequestInfo` in fetch.ts.
+  readonly headers?: ConstructorParameters<typeof Headers>[0];
 }
 
 /**

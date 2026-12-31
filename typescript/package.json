@@ -50,7 +50,8 @@
     "build": "npm run clean && npm run build:wasm && npm run build:addon && npm run build:ts",
     "test:node": "node --test test/*.test.mjs test/browser-esm.mjs",
     "test:browser": "node scripts/test-browser.mjs",
-    "test": "npm run test:node && npm run test:browser",
+    "test:types": "tsc -p test/types",
+    "test": "npm run test:types && npm run test:node && npm run test:browser",
     "benchmark": "vitest bench --run",
     "prepack": "npm run build"
   },

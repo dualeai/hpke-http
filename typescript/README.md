@@ -49,7 +49,7 @@ version 6 cannot talk to it.
 
 - Import from one of these two paths: the package has no root export.
 - Use `import`, not `require()`: the package is an ES module only.
-- In `tsconfig.json`, add `DOM` to `lib`, or set `skipLibCheck`.
+- To compile code that imports `/browser`, add `DOM` to `lib` in `tsconfig.json`.
 - Call `initialize()` before you make keys, endpoints, clients, or servers.
 
 Browsers use the WebAssembly (WASM) file in the package: for custom assets, see

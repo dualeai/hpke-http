@@ -3,15 +3,17 @@ import { HpkeError, installNative } from "./index.js";
 export * from "./api.js";
 
 /** Explicit browser WASM input accepted by `initialize`. */
-// TODO: A project without the DOM lib gets type errors from this type in browser.d.ts. It is InitInput of the
-// wasm-bindgen glue: only the DOM and WebWorker libs declare RequestInfo, BufferSource, and WebAssembly. Write
-// `string | Request` and `ArrayBuffer | ArrayBufferView`; WebAssembly.Module still needs one of these libs.
+// This is InitInput of the wasm-bindgen glue, without the names RequestInfo and BufferSource: only the DOM and WebWorker
+// libs declare them. WebAssembly.Module has no other name: with only the types of Node.js, it is still an error.
+// test/types/consumer.ts checks this. If wasm-bindgen adds an input, add it here too.
 // Source: https://github.com/microsoft/TypeScript-DOM-lib-generator/blob/main/baselines/dom.generated.d.ts
 export type BrowserWasmInput =
-  | RequestInfo
+  | string
   | URL
+  | Request
   | Response
-  | BufferSource
+  | ArrayBuffer
+  | ArrayBufferView
   | WebAssembly.Module;
 
 let initialization: Promise<void> | undefined;
