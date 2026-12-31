@@ -251,7 +251,9 @@ These rules are for each server, in any language:
   in the app.
 - **Resources:** limit open connections, concurrent uploads, time, and temporary disk use. A
   client with no PSK can hold an outer WebSocket for 10 seconds, plus the close timeout of
-  your server. The library sets no time limit for an outer POST. In the Rust
+  your server. The library sets no time limit for an outer POST. An open POST, a live SSE
+  reply, or a WebSocket route that does not end can keep your server from stopping: set a
+  stop time limit in the server. In the Rust
   engine of the library, an open upload from a client of this library holds about 0.6 MB
   of server memory, but a client with other code can make it hold about 9 MB. An open SSE
   reply with small events holds about 1 KB. See the [upload storage of the Python

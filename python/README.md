@@ -294,8 +294,9 @@ uvicorn service:protected_app --ws-max-size 67485 --ws-per-message-deflate false
 - When your route returns, the socket ends with code 1000. When it raises an error, the
   code is 1011, or the client gets a 500 if you did not call `accept()` yet. The ASGI server
   logs the error.
-- If the connection is lost, or the client breaks the protocol, your route gets code 1006,
-  and the middleware writes no log. It does not cancel the route.
+- If the connection is lost, the ASGI server stops, or the client breaks the protocol, your
+  route gets code 1006, and the middleware writes no log. It does not cancel the route. But
+  some ASGI servers end the route at their stop with no event.
 - The middleware ends a socket with code 1001 before it is one hour old, so that no key
   is in use for longer. Your client must then open a new one.
 - `max_body_len` limits each message of the client. A longer one ends the socket with
