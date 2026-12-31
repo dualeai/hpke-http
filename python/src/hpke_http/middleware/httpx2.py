@@ -20,6 +20,7 @@ from hpke_http.middleware._client import (
     reject_options,
 )
 from hpke_http.middleware._exchange import CheckedStream
+from hpke_http.middleware._native_async import finish
 from hpke_http.protocol import DEFAULT_LIMITS, Limits, StateError
 from hpke_http.transport import TransportError
 
@@ -100,13 +101,19 @@ class HPKEEndpoint(EndpointCore):
         return await _send(self._http, "GET", self._url, headers, None, httpx2.Timeout(None).as_dict())
 
     async def _close_http(self) -> None:
-        await self._http.aclose()
+        # NOTE: Keep this finish(), also after an update of httpx2, until the report below is repaired. The client and
+        # its pool forget the connections before they close them. If a cancel stops this close, the others stay open,
+        # their live replies go on, and a second close does nothing.
+        # Source: https://github.com/pydantic/httpx2/discussions/1459
+        await finish(self._http.aclose())
 
     async def aclose(self) -> None:
         """Stop new calls and close the outer pool.
 
         A call that has not sent its POST raises ``StateError``. A call that waits for its
         reply, and an open live reply, raise ``TransportError`` with ``network_error``.
+        If you cancel this close, it still closes each connection, and then raises the
+        cancel. So a time limit cannot stop the close of your own ``transport``.
         """
         await self._shutdown()
 

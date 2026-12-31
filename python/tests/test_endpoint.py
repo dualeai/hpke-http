@@ -80,6 +80,15 @@ async def _post(client: Any, url: str, body: AsyncIterator[bytes]) -> int:
     return (await client.post(url, data=body)).status
 
 
+async def _cancel_after(turns: int, task: asyncio.Task[Any]) -> None:
+    """Cancel the task after some turns of the loop, and wait for its end."""
+    for _ in range(turns):
+        await asyncio.sleep(0)
+    task.cancel()
+    done, _pending = await asyncio.wait((task,), timeout=5)
+    assert done, "the task did not end"
+
+
 def _pool_is_closed(endpoint: Any) -> bool:
     http = endpoint._http  # noqa: SLF001
     return http.is_closed if isinstance(http, httpx2.AsyncClient) else http.closed
@@ -124,6 +133,28 @@ class _Service:
         opened = await self.open(request)
         body = opened.right.protect(200, (), b"ok")
         return web.Response(headers={"content-type": RESPONSE_MEDIA_TYPE}, body=body)
+
+    async def send_live(self, request: web.Request) -> web.StreamResponse:
+        """Send one event, and then nothing."""
+        opened = await self.open(request)
+        writer, start = opened.right.begin(200, (Header("content-type", "text/event-stream"),))
+        reply = web.StreamResponse(headers={"content-type": RESPONSE_MEDIA_TYPE})
+        await reply.prepare(request)
+        await reply.write(start + writer.seal_event(b"data: 1\n\n"))
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    def open_connections(self) -> int:
+        """Count the connections that sent a request and are open."""
+        return len({request.transport for request in self.requests} - {None})
+
+    async def sees_no_connection(self) -> bool:
+        """Wait at most 5 seconds until the client closed each connection."""
+        for _ in range(500):
+            if not self.open_connections():
+                return True
+            await asyncio.sleep(0.01)
+        return False
 
 
 class _Clock:
@@ -784,8 +815,14 @@ async def test_an_endpoint_close_ends_the_calls_that_wait_for_the_key(library: s
 
 @pytest.mark.asyncio
 @each_library
-async def test_an_endpoint_close_that_is_cancelled_still_closes_the_pool(library: str) -> None:
+async def test_a_cancelled_close_during_a_key_get_leaves_no_connection_open(
+    library: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     async with _service() as service, _connected(library, service, **ROOTS) as (endpoint, client):
+        clock = _Clock(monkeypatch)
+        await asyncio.gather(*(_get(client, service.origin + "/items") for _ in range(3)))
+        assert service.open_connections() > 1  # The key GET uses one, and the others are idle.
+        clock.passed = 61
         entered = asyncio.Event()
 
         async def hold(_request: web.Request) -> web.Response:
@@ -803,7 +840,37 @@ async def test_an_endpoint_close_that_is_cancelled_still_closes_the_pool(library
             await closing
         with pytest.raises(StateError):
             await call
-        assert _pool_is_closed(endpoint)
+        assert await service.sees_no_connection()
+
+
+@pytest.mark.asyncio
+@each_library
+@pytest.mark.parametrize("turns", range(1, 6))
+@pytest.mark.parametrize("owner", ["client", "endpoint"])
+async def test_a_cancelled_close_leaves_no_connection_open(library: str, owner: str, turns: int) -> None:
+    # Count the connections at the server. A flag of the HTTP library is no proof: HTTPX2 sets it before it closes them.
+    # With one connection, the cancel can come too late to do harm.
+    async with _service() as service, _connected(library, service, **PINNED) as (endpoint, client):
+        service.on_post = service.send_live
+        started = asyncio.Semaphore(0)
+
+        async def read() -> None:
+            async with client.stream("GET", service.origin + "/items") as reply:
+                async for _event in reply.iter_sse():
+                    started.release()
+
+        readers = [asyncio.create_task(read()) for _ in range(3)]
+        for _ in readers:
+            await asyncio.wait_for(started.acquire(), 5)
+        assert service.open_connections() == 3
+        closing = asyncio.create_task(_close(client if owner == "client" else endpoint))
+        await _cancel_after(turns, closing)
+        if owner == "client":
+            await _close(client)  # A cancel can stop the close of a client. The next one ends the work.
+        done, late = await asyncio.wait(readers, timeout=5)
+        assert not late, "a live reply goes on"
+        assert all(isinstance(reader.exception(), (StateError, TransportError)) for reader in done)
+        assert await service.sees_no_connection()
 
 
 @pytest.mark.asyncio

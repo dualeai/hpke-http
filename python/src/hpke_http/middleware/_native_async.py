@@ -1,10 +1,10 @@
-"""Run bounded native work without blocking an async transport's event loop."""
+"""Run native work without blocking the event loop, and wait for work that a cancel must not cut."""
 
 from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Coroutine
 from contextlib import AbstractContextManager, nullcontext
 from contextvars import copy_context
 from functools import partial
@@ -101,17 +101,44 @@ async def cancel_and_wait(*tasks: asyncio.Future[Any]) -> asyncio.CancelledError
     """
     for task in tasks:
         task.cancel()
-    cancel: asyncio.CancelledError | None = None
-    while not all(task.done() for task in tasks):
-        try:
-            await _wait_all(tasks, cancelled=cancel is not None)
-        except asyncio.CancelledError as error:
-            cancel = cancel or error
+    cancel = await _wait_through_cancels(tasks)
     for task in tasks:
         if not task.cancelled():
             # The call reports its own error. Mark this one as read, so that asyncio does not log it.
             task.exception()
     return cancel
+
+
+async def finish(operation: Coroutine[Any, Any, None]) -> None:
+    """Run ``operation`` to its end, also when this task gets cancels. Then raise the first cancel.
+
+    Use it for a close that cannot run again after a cancel stops it. The operation runs in a task of its own that gets
+    no cancel, so no time limit of the caller can end it. With a cancel, an error of the operation is dropped.
+    """
+    task = asyncio.create_task(operation)
+    cancel = await _wait_through_cancels((task,))
+    try:
+        if cancel is None:
+            return task.result()
+        if not task.cancelled():
+            task.exception()  # Read it, so that asyncio does not log it.
+        raise cancel
+    finally:
+        del task, cancel  # As in run_native: the error holds this frame.
+
+
+async def _wait_through_cancels(tasks: Collection[asyncio.Future[Any]]) -> asyncio.CancelledError | None:
+    """Wait until all end. Return the first cancel of this task during the wait, or None."""
+    cancel: asyncio.CancelledError | None = None
+    try:
+        while not all(task.done() for task in tasks):
+            try:
+                await _wait_all(tasks, cancelled=cancel is not None)
+            except asyncio.CancelledError as error:
+                cancel = cancel or error
+        return cancel
+    finally:
+        del cancel  # As in run_native: the error holds this frame.
 
 
 async def _wait_all(futures: Collection[asyncio.Future[Any]], *, cancelled: bool) -> None:

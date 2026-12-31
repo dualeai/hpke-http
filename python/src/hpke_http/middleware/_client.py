@@ -100,7 +100,7 @@ class EndpointCore(ABC):
 
     @abstractmethod
     async def _close_http(self) -> None:
-        """Close the outer connections."""
+        """Close the outer connections. A cancel must not leave one open: a later close can do nothing."""
 
     async def _fetch_key(self) -> ServerKey:
         try:
@@ -132,8 +132,7 @@ class EndpointCore(ABC):
 
     async def _shutdown(self) -> None:
         self._key.check_loop()
-        # A cancel can stop a close, so a second close runs each step again. HTTPX2 then does nothing, because it marks
-        # its client as closed before it closes the connections.
+        # A cancel can stop a close, so a second close runs each step again.
         try:
             await self._key.aclose()
         finally:
