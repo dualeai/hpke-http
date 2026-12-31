@@ -44,7 +44,7 @@ version 6 cannot talk to it.
 | Runtime | Import from |
 | --- | --- |
 | Node.js 24 and 26 on Linux (glibc or musl) and macOS, x64 and arm64 | `@dualeai/hpke-http/node` |
-| Browser with WebAssembly, Fetch, Web Crypto, Web Streams, and WebSocket | `@dualeai/hpke-http/browser` |
+| Browsers: Chrome 100, Edge 100, Firefox 97, Safari 15.4, or later | `@dualeai/hpke-http/browser` |
 
 - Import from one of these two paths: the package has no root export.
 - Use `import`, not `require()`: the package is an ES module only.

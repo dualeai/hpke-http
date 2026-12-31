@@ -216,6 +216,39 @@ function waitForCaller<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> 
   });
 }
 
+/** One signal for a whole call. */
+interface JoinedSignal {
+  readonly signal: AbortSignal;
+  /** Take the listeners off the sources. The signal then follows them no more. */
+  release(): void;
+}
+
+/**
+ * Give one signal that aborts with the first of `sources`. Release it at the end of the call, because a source can
+ * live longer.
+ *
+ * `AbortSignal.any` needs no release, but Chrome before 116, Firefox before 124, and Safari before 17.4 do not have it.
+ * `throwIfAborted` is the newest function that this module needs: it sets the browser versions in README.md.
+ * Source: https://github.com/mdn/browser-compat-data/blob/main/api/AbortSignal.json
+ */
+function joinSignals(sources: readonly AbortSignal[]): JoinedSignal {
+  const joined = new AbortController();
+  const release = (): void => {
+    for (const source of sources) { source.removeEventListener("abort", follow); }
+  };
+  const follow = (): void => {
+    const ended = sources.find((source) => source.aborted);
+    if (ended !== undefined) {
+      release();
+      joined.abort(ended.reason);
+    }
+  };
+  for (const source of sources) { source.addEventListener("abort", follow); }
+  // A source that aborted before gives no event.
+  follow();
+  return { signal: joined.signal, release };
+}
+
 /** The configuration of `createHpkeFetch`, and a part of that of `createHpkeWebSocket`. */
 export interface HpkeClientConfiguration {
   /** The endpoint, its outer transports, and its server key. Clients can share it. */
@@ -381,21 +414,36 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
       throw stateError();
     }
 
-    // TODO: A Request with a used body goes out with an empty body, but fetch() throws a TypeError for it.
-    // This shortcut skips the Request constructor and its check for a used body, and a used body with no
-    // lock reads as empty below. Throw a TypeError when request.bodyUsed is true.
-    // Source: https://fetch.spec.whatwg.org/#dom-request
-    const maxRequestLength = maximumBodyLength(core.limits);
     // Firefox before 162 takes no stream in a Request: it makes the text "[object ReadableStream]" of it. So its
     // Request gets an empty body for the checks, and this call reads the stream.
     // Source: https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests
     const stream = init?.body instanceof ReadableStream && !("body" in globalThis.Request.prototype)
       ? init.body
       : undefined;
+    // TODO: A Request with a used body goes out with an empty body, but fetch() throws a TypeError for it.
+    // This shortcut skips the Request constructor and its check for a used body, and a used body with no
+    // lock reads as empty below. Throw a TypeError when request.bodyUsed is true.
+    // Source: https://fetch.spec.whatwg.org/#dom-request
     const request = input instanceof globalThis.Request && init === undefined
       ? input
       : new globalThis.Request(input, stream === undefined ? init : { ...init, body: new Uint8Array() });
-    const signal = AbortSignal.any([request.signal, stop.signal]);
+    const joined = joinSignals([request.signal, stop.signal]);
+    try {
+      return await send(request, stream, joined);
+    } catch (error: unknown) {
+      joined.release();
+      throw error;
+    }
+  };
+
+  /** Send one call. The end of the reply releases `joined`, and the caller does it after an error. */
+  const send = async (
+    request: globalThis.Request,
+    stream: ReadableStream<Uint8Array> | undefined,
+    joined: JoinedSignal,
+  ): Promise<globalThis.Response> => {
+    const { signal } = joined;
+    const maxRequestLength = maximumBodyLength(core.limits);
     const target = core.target(request.url);
     const method = parseMethod(request.method);
     const headers = copyEndToEndHeaders(request.headers);
@@ -446,7 +494,7 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
       if (outerResponse.body === null) {
         throw new HpkeError("malformed_envelope", "the reply has no body");
       }
-      const pump = new ReplyPump(outerResponse.body, envelope, signal);
+      const pump = new ReplyPump(outerResponse.body, envelope, joined);
       try {
         const first = await pump.next();
         if (first === undefined || first.kind === "sse") {
@@ -816,21 +864,25 @@ function validateOuterResponse(response: globalThis.Response): void {
   }
 }
 
-/** Reads the outer reply and gives its checked parts. It owns the envelope: the upload ends with the reply. */
+/** Reads the outer reply and gives its checked parts. It owns the envelope and the signal: both end with the reply. */
 class ReplyPump {
   readonly #reader: ReadableStreamDefaultReader<Uint8Array>;
   readonly #envelope: RequestEnvelope;
   readonly #signal: AbortSignal;
+  readonly #release: () => void;
   #parts: Generator<ResponsePart, void, undefined> | undefined;
   #ended = false;
   #closed = false;
   /** Gets the reason when `close` has one, so that a live body can fail with it. */
   public onAbort: ((reason: unknown) => void) | undefined;
 
-  public constructor(body: ReadableStream<Uint8Array>, envelope: RequestEnvelope, signal: AbortSignal) {
+  public constructor(
+    body: ReadableStream<Uint8Array>, envelope: RequestEnvelope, { signal, release }: JoinedSignal,
+  ) {
     this.#reader = body.getReader();
     this.#envelope = envelope;
     this.#signal = signal;
+    this.#release = release;
     signal.addEventListener("abort", this.#abort, { once: true });
     if (signal.aborted) { this.#abort(); }
   }
@@ -863,6 +915,7 @@ class ReplyPump {
     if (this.#closed) { return; }
     this.#closed = true;
     this.#signal.removeEventListener("abort", this.#abort);
+    this.#release();
     if (reason !== undefined) { this.onAbort?.(reason); }
     requestCancel(this.#reader, reason);
     this.#reader.releaseLock();
