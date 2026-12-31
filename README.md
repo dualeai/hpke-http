@@ -389,8 +389,8 @@ on the installed record and on the [saved body of GET](#watch-the-end-date):
 
 ### Refusals of the server
 
-The tables below are for the Python middleware. A proxy can return its own outer status.
-The middleware writes no log for a refusal: log errors in your callbacks.
+The tables below are for the Python middleware, which also [logs its
+refusals](#log-of-the-refusals). A proxy can return its own outer status.
 
 A server cannot encrypt a reply before it has decrypted the start of the request. So these
 refusals have a plain outer status and no body, and the client raises `outer_status`:
@@ -428,6 +428,27 @@ start, it closes the outer WebSocket with a code, and the client raises `outer_c
 The middleware refuses the outer WebSocket itself with status 400 if the URL has a query
 or the subprotocol is lost, and with 503 if the middleware is closed. Some ASGI servers
 send 403 in place of both.
+
+#### Log of the refusals
+
+The Python logger `hpke_http` gets a record for each refusal of the middleware, with its
+reason. The text of the record has no URL and no ID:
+
+| Level | Refusal |
+| --- | --- |
+| `ERROR` | 500 and 503. If an error of your app, your callback, or the storage is the cause, the record has it. This error can hold clear data, a URL, or an ID. |
+| `WARNING` | Each other encrypted refusal. A proxy can cause many of them: it can send an old request again. |
+| `INFO` | Each other refusal that is not encrypted, also the close codes 4400, 4408, and 4422. A client with no PSK can cause many of them. |
+
+Python shows only `WARNING` and `ERROR` by default. To see `INFO` too, call
+`logging.basicConfig()` and `logging.getLogger("hpke_http").setLevel(logging.INFO)`.
+
+This logger gets no record in these cases:
+
+- The error goes to your ASGI server, which logs it. Examples: a WebSocket route raises an
+  error, your app or callback raises `CancelledError`, or an HTTP route of Starlette or
+  FastAPI fails, because they send their own 500 and then raise the error again.
+- The client left, or it sent a WebSocket message before the answer of your route.
 
 ## Technical details
 

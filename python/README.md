@@ -192,9 +192,13 @@ You supply two functions. Both can be async:
   store, even across restarts. If the store fails, raise an error. Each result other than
   `True` also refuses the request.
 
-If `resolve_psk` raises another error, or `admit_replay` raises any error, the client
-gets a 503: see
+If `resolve_psk` raises another error, or `admit_replay` raises any error, the middleware
+refuses the call with 503, and the logger `hpke_http` gets the error. A proxy sees only a
+failed `resolve_psk`, as this 503 or as the close code 1011 of a WebSocket: see
 [refusals](https://github.com/dualeai/hpke-http/blob/main/README.md#refusals-of-the-server).
+
+A `KeyError` and an `IndexError` are kinds of `LookupError`. So if a fault in your
+`resolve_psk` raises one, the client gets a 422, and the log does not have your error.
 
 ### Routing and server setup
 

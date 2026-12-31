@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import suppress
 
 from starlette.types import Message, Receive, Send
@@ -16,6 +17,8 @@ from hpke_http.protocol import (
     _as_bytes,  # pyright: ignore[reportPrivateUsage]
 )
 from hpke_http.transport import decode_headers, filter_response_headers
+
+_LOGGER = logging.getLogger(__name__)
 
 # Close codes of RFC 6455, section 7.4.1.
 _NORMAL = 1000
@@ -173,6 +176,9 @@ class AppSocket:
     def finish(self, *, failed: bool) -> None:
         """End the socket, because the app ended."""
         if not self._answer.done():
+            if not failed:
+                # The app raised no error that the host could log, so nothing else shows this refusal.
+                _LOGGER.error("refused a call with status 500: the app gave no answer to a WebSocket")
             self._answer.set_result(self._admitted.refuse(500))
         elif (core := self._core()) is not None:
             core.close(_APP_FAILED if failed else _NORMAL)

@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import logging
 import os
 import tempfile
 import time
-from collections.abc import Generator
+import traceback
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -16,6 +18,9 @@ from typing import Any, Literal, NoReturn, cast
 
 import anyio
 import pytest
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from hpke_http import (
@@ -23,6 +28,7 @@ from hpke_http import (
     Client,
     Header,
     Method,
+    ProtocolError,
     RequestHead,
     Response,
     ResponseHead,
@@ -39,6 +45,7 @@ from hpke_http.middleware.fastapi import HPKEMiddleware, PSKResolver, ReplayAdmi
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE
 from tests.exchange import read_reply
+from tests.refusal_log import logged_refusals
 from tests.worker_gate import WorkerGate
 
 KEY_ID = 7
@@ -1132,6 +1139,99 @@ async def test_asgi_middleware_turns_boundary_failures_into_protected_replies(
         assert application_called is (failure != "duplicate_host")
 
 
+def _check_log(
+    caplog: pytest.LogCaptureFixture, status: int, level: str, cause: type[BaseException] | None, reason: str
+) -> None:
+    """Check the one record. ``reason`` is a part of its text that tells this refusal from the others."""
+    [found] = logged_refusals(caplog.records)
+    assert (found.status, found.level) == (status, level)
+    assert found.cause is None if cause is None else found.cause is not None and issubclass(found.cause, cause)
+    assert reason in found.reason
+    assert not any(clear in found.reason for clear in (PSK_ID.decode(), "api.example.test", "/items"))
+
+
+def _source_fails(*_: object) -> NoReturn:
+    raise ConnectionError("the source is down")
+
+
+def _gives(answer: object) -> Callable[..., Any]:
+    def callback(*_: object) -> object:
+        return answer
+
+    return callback
+
+
+async def _no_app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+    pytest.fail("the app must not run")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "status", "level", "cause", "reason"),
+    [
+        ({"admit": _gives(None)}, 409, "WARNING", None, "replay_rejected"),
+        ({"admit": _source_fails}, 503, "ERROR", ConnectionError, "replay callback"),
+        ({"expected_authority": "other.example.test"}, 421, "WARNING", None, "host or port"),
+        ({"cut": 1}, 400, "WARNING", None, "authentication_failed"),
+        ({"tempdir": "/no/such/folder"}, 503, "ERROR", FileNotFoundError, "stored"),
+    ],
+    ids=["replay", "store", "authority", "body", "storage"],
+)
+async def test_a_proxy_sees_status_200_and_the_log_has_the_refusal(
+    options: dict[str, Any],
+    status: int,
+    level: str,
+    cause: type[BaseException] | None,
+    reason: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, "hpke_http")
+    monkeypatch.setattr(tempfile, "tempdir", options.pop("tempdir", None))
+    cut = options.pop("cut", 0)
+    with _exchange(_no_app, _POST, os.urandom(300 * 1024), **options) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire[: len(wire) - cut])
+        assert messages[0]["status"] == 200
+        assert read_reply(reader, messages[1]["body"]) == Response(status)
+    _check_log(caplog, status, level, cause, reason)
+
+
+def _reply_of(status: int, name: bytes, value: bytes) -> ASGIApp:
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": status, "headers": [(name, value)]})
+        await send({"type": "http.response.body", "body": b"x", "more_body": False})
+
+    return app
+
+
+async def _broken_app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+    raise LookupError("a fault of the app")
+
+
+async def _silent_app(_scope: Scope, _receive: Receive, _send: Send) -> None:
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("app", "cause"),
+    [
+        (_broken_app, LookupError),
+        (_silent_app, RuntimeError),
+        (_reply_of(404, b"content-type", b"text/event-stream"), ProtocolError),
+    ],
+    ids=["the app raises", "the app does not reply", "the engine refuses the reply"],
+)
+async def test_the_log_has_the_cause_of_a_500(
+    app: ASGIApp, cause: type[Exception], caplog: pytest.LogCaptureFixture
+) -> None:
+    with _exchange(app) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
+        assert messages[0]["status"] == 200
+        assert read_reply(reader, messages[1]["body"]) == Response(500)
+    _check_log(caplog, 500, "ERROR", cause, "app")
+
+
 @pytest.mark.asyncio
 async def test_the_outer_fields_do_not_show_a_refusal() -> None:
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
@@ -1144,6 +1244,113 @@ async def test_the_outer_fields_do_not_show_a_refusal() -> None:
     assert accepted[0] == refused[0]
     assert len(accepted[1].pop("body")) == len(refused[1].pop("body"))
     assert accepted[1:] == refused[1:]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "changes", "status", "level", "cause", "reason"),
+    [
+        ({"resolve": _source_fails}, {}, 503, "ERROR", ConnectionError, "PSK callback"),
+        ({"resolve": _gives(b"short")}, {}, 503, "ERROR", None, "invalid_credential"),
+        ({"resolve": _gives(bytes(48))}, {}, 422, "INFO", None, "authentication_failed"),
+        ({}, {"query_string": b"a=1"}, 400, "INFO", None, "query"),
+        ({}, {"method": "PUT"}, 405, "INFO", None, "method"),
+        ({}, {"headers": [(b"content-type", b"a/b")] * 2}, 400, "INFO", None, "header fields"),
+        ({}, {"headers": [(b"content-type", b"a/b")]}, 415, "INFO", None, "content type"),
+    ],
+    ids=["source", "short PSK", "wrong PSK", "query", "method", "fields", "type"],
+)
+async def test_a_proxy_and_the_log_have_a_plain_refusal(
+    options: dict[str, Any],
+    changes: dict[str, object],
+    status: int,
+    level: str,
+    cause: type[BaseException] | None,
+    reason: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, "hpke_http")
+    with _exchange(_no_app, **options) as (middleware, wire, _reader):
+        messages = await _invoke(middleware, wire, changes=changes)
+    assert (messages[0]["status"], messages[1]["body"]) == (status, b"")
+    _check_log(caplog, status, level, cause, reason)
+
+
+@pytest.mark.asyncio
+async def test_the_log_has_the_refusal_of_a_closed_middleware(caplog: pytest.LogCaptureFixture) -> None:
+    with _exchange(_no_app) as (middleware, wire, _reader):
+        middleware.close()
+        messages = await _invoke(middleware, wire)
+    assert messages[0]["status"] == 503
+    _check_log(caplog, 503, "ERROR", None, "closed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("app", "options"), [(_no_app, {"admit": _source_fails}), (_broken_app, {})])
+async def test_no_frame_of_a_logged_error_holds_the_psk(
+    app: ASGIApp, options: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Some log handlers store the local variables of each frame."""
+    with _exchange(app, **options) as (middleware, wire, _reader):
+        await _invoke(middleware, wire)
+    [record] = [record for record in caplog.records if record.name.startswith("hpke_http.")]
+    assert record.exc_info is not None
+    kind, error, trace = record.exc_info
+    assert kind is not None
+    assert error is not None
+    text = "".join(traceback.TracebackException(kind, error, trace, capture_locals=True).format())
+    assert "scope = " in text
+    assert repr(PSK) not in text
+
+
+@pytest.mark.asyncio
+async def test_the_log_has_an_error_of_the_host_during_the_upload(caplog: pytest.LogCaptureFixture) -> None:
+    with _exchange(_no_app, _POST, os.urandom(300 * 1024)) as (middleware, wire, reader):
+        parts: Iterator[Message] = iter([{"type": "http.request", "body": wire[:200_000], "more_body": True}])
+
+        async def receive() -> Message:
+            for part in parts:
+                return part
+            raise TimeoutError("a slow upload")
+
+        messages = await _invoke(middleware, wire, receive=receive)
+        assert read_reply(reader, messages[1]["body"]) == Response(503)
+    _check_log(caplog, 503, "ERROR", TimeoutError, "received")
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_leaves_gives_no_log(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, "hpke_http")
+    with _exchange(_no_app, _POST, os.urandom(300 * 1024)) as (middleware, wire, _reader):
+        parts: Iterator[Message] = iter(
+            [{"type": "http.request", "body": wire[:200_000], "more_body": True}, {"type": "http.disconnect"}]
+        )
+
+        async def receive() -> Message:
+            return next(parts)
+
+        await _invoke(middleware, wire, receive=receive)
+    assert logged_refusals(caplog.records) == []
+
+
+@pytest.mark.asyncio
+async def test_the_error_of_a_starlette_route_goes_to_the_host(caplog: pytest.LogCaptureFixture) -> None:
+    """Starlette sends its own 500 and then raises the error again. So the middleware refuses nothing."""
+
+    def broken(_request: Request) -> NoReturn:
+        raise LookupError("a fault of the route")
+
+    messages: list[Message] = []
+
+    async def outer_send(message: Message) -> None:
+        messages.append(message)
+
+    with _exchange(Starlette(routes=[Route("/{path:path}", broken)])) as (middleware, wire, reader):
+        with pytest.raises(RuntimeError) as raised:
+            await _invoke(middleware, wire, send=outer_send)
+        assert isinstance(raised.value.__cause__, LookupError)
+        assert read_reply(reader, messages[1]["body"]).status == 500
+    assert logged_refusals(caplog.records) == []
 
 
 @pytest.mark.asyncio
@@ -1269,6 +1476,7 @@ async def _invoke(
     disconnect_after_body: bool = False,
     send: Send | None = None,
     receive: Receive | None = None,
+    changes: dict[str, object] | None = None,
 ) -> list[Message]:
     messages: list[Message] = []
     scope = cast(
@@ -1291,6 +1499,7 @@ async def _invoke(
             ],
             "server": ("api.example.test", 443),
             "client": ("127.0.0.1", 50000),
+            **(changes or {}),
         },
     )
     received: asyncio.Queue[Message] = asyncio.Queue()

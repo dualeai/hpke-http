@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 
@@ -28,6 +29,7 @@ from hpke_http import (
 from hpke_http.middleware._socket import SocketCore
 from hpke_http.middleware.fastapi import HPKEMiddleware
 from hpke_http.testing import make_local_keys
+from tests.refusal_log import logged_refusals
 
 PSK = b"a 32-byte minimum test credential!"
 PSK_ID = b"tenant-42"
@@ -202,6 +204,11 @@ async def test_the_scope_of_the_app_comes_from_the_protected_head() -> None:
 # The app does not open the socket, or it fails
 
 
+def _log(caplog: pytest.LogCaptureFixture) -> list[tuple[int | None, str]]:
+    """Return the status and the level of each logged refusal."""
+    return [(found.status, found.level) for found in logged_refusals(caplog.records)]
+
+
 async def _refused(app: ASGIApp) -> tuple[Response, _Host]:
     host = _Host(_middleware(app))
     async with asyncio.timeout(20):
@@ -239,7 +246,7 @@ async def test_an_app_refuses_with_a_reply() -> None:
     await host.call
 
 
-async def test_an_app_that_gives_no_answer_or_fails_gives_500() -> None:
+async def test_an_app_that_gives_no_answer_or_fails_gives_500(caplog: pytest.LogCaptureFixture) -> None:
     async def silent(_scope: Scope, _receive: Receive, _send: Send) -> None:
         pass
 
@@ -253,6 +260,8 @@ async def test_an_app_that_gives_no_answer_or_fails_gives_500() -> None:
     assert answer == Response(500)
     with pytest.raises(RuntimeError, match="app fault"):
         await host.call
+    # Only the refusal of the silent app: the host logs the error of the other one.
+    assert _log(caplog) == [(500, "ERROR")]
 
 
 async def test_a_bad_answer_of_the_app_is_its_error() -> None:
@@ -295,7 +304,10 @@ async def test_an_app_that_fails_after_the_accept_gives_1011() -> None:
         ({}, True, 503),
     ],
 )
-async def test_a_plain_refusal(*, scope: dict[str, object], closed: bool, status: int) -> None:
+async def test_a_plain_refusal(
+    *, scope: dict[str, object], closed: bool, status: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, "hpke_http")
     middleware = _middleware(ECHO)
     if closed:
         middleware.close()
@@ -308,6 +320,7 @@ async def test_a_plain_refusal(*, scope: dict[str, object], closed: bool, status
     host = _Host(middleware, **scope)
     await host.call
     assert host.from_app.get_nowait() == {"type": "websocket.close"}
+    assert _log(caplog) == [(status, "ERROR" if closed else "INFO")] * 2
 
 
 async def test_another_path_goes_to_the_app() -> None:
@@ -341,7 +354,10 @@ async def test_a_bad_first_message(first: Message, code: int) -> None:
     await host.call
 
 
-async def test_a_client_that_sends_no_first_message(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_client_that_sends_no_first_message(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, "hpke_http")
     monkeypatch.setattr(_native, "SOCKET_OPEN_SECS", 0.05)
     host = _Host(_middleware(_no_app))
     await host.accepted()
@@ -354,6 +370,8 @@ async def test_a_client_that_sends_no_first_message(monkeypatch: pytest.MonkeyPa
     await host.close(1001)
     await host.call
     assert host.from_app.empty()
+    # The second client left, and that is no refusal. The close code 4408 has no status.
+    assert _log(caplog) == [(None, "INFO")]
 
 
 def _fail(*_: object) -> bytes:
@@ -369,32 +387,41 @@ def _seen_before(*_: object) -> bool:
 
 
 @pytest.mark.parametrize(
-    ("options", "code"), [({"psk_resolver": _unknown}, 4422), ({"psk_resolver": _fail}, 1011)], ids=["unknown", "fault"]
+    ("options", "code", "status", "level"),
+    [({"psk_resolver": _unknown}, 4422, 422, "INFO"), ({"psk_resolver": _fail}, 1011, 503, "ERROR")],
+    ids=["unknown", "fault"],
 )
-async def test_a_refusal_with_no_reply(options: dict[str, object], code: int) -> None:
+async def test_a_refusal_with_no_reply(
+    options: dict[str, object], code: int, status: int, level: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, "hpke_http")
     host = _Host(_middleware(_no_app, **options))
     await host.accepted()
     await host.send(_connect()[1])
     assert await host.receive() is None
     assert host.code == code
     await host.call
+    assert _log(caplog) == [(status, level)]
 
 
 @pytest.mark.parametrize(
-    ("options", "status"),
+    ("options", "status", "level"),
     [
-        ({"replay_admitter": _seen_before}, 409),
-        ({"replay_admitter": _fail}, 503),
-        ({"expected_authority": "other.example.test"}, 421),
+        ({"replay_admitter": _seen_before}, 409, "WARNING"),
+        ({"replay_admitter": _fail}, 503, "ERROR"),
+        ({"expected_authority": "other.example.test"}, 421, "WARNING"),
     ],
     ids=["replay", "store", "authority"],
 )
-async def test_a_refusal_with_a_reply(options: dict[str, object], status: int) -> None:
+async def test_a_refusal_with_a_reply(
+    options: dict[str, object], status: int, level: str, caplog: pytest.LogCaptureFixture
+) -> None:
     host = _Host(_middleware(_no_app, **options))
     assert await _answer(host) == Response(status)
     assert await host.receive() is None
     assert host.code == 1000
     await host.call
+    assert _log(caplog) == [(status, level)]
 
 
 async def test_the_callbacks_get_the_socket_scope() -> None:
@@ -435,7 +462,7 @@ async def _waiting_app(started: asyncio.Event, ends: list[Message]) -> ASGIApp:
 
 
 @pytest.mark.parametrize("leaves", [True, False])
-async def test_a_client_that_does_not_wait_for_the_answer(*, leaves: bool) -> None:
+async def test_a_client_that_does_not_wait_for_the_answer(*, leaves: bool, caplog: pytest.LogCaptureFixture) -> None:
     started, ends = asyncio.Event(), list[Message]()
     host = _Host(_middleware(await _waiting_app(started, ends)))
     await host.accepted()
@@ -449,6 +476,7 @@ async def test_a_client_that_does_not_wait_for_the_answer(*, leaves: bool) -> No
         assert host.code == 4400
     await host.call
     assert [(end["type"], end["code"]) for end in ends] == [("websocket.disconnect", 1006)]
+    assert _log(caplog) == []
 
 
 async def test_a_lost_socket_is_1006_for_the_app() -> None:
