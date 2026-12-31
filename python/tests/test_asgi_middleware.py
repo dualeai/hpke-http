@@ -1741,45 +1741,38 @@ async def test_explicit_authority_checks_the_authenticated_target(
 
 
 @pytest.mark.asyncio
-async def test_asgi_lifespan_closes_native_server() -> None:
-    received = iter(
-        (
-            {"type": "lifespan.startup"},
-            {"type": "lifespan.shutdown"},
-        )
-    )
-    sent: list[Message] = []
+@pytest.mark.parametrize("app_fails", [False, True])
+async def test_the_middleware_closes_after_the_app_handled_the_shutdown(*, app_fails: bool) -> None:
+    during: list[Message] = []
+    sent: list[str] = []
 
-    async def app(_scope: Scope, receive: Receive, send: Send) -> None:
-        assert (await receive())["type"] == "lifespan.startup"
-        await send({"type": "lifespan.startup.complete"})
-        assert (await receive())["type"] == "lifespan.shutdown"
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            await _reply_of(200, b"x-logical", b"yes")(scope, receive, send)
+            return
+        while (await receive())["type"] != "lifespan.shutdown":
+            await send({"type": "lifespan.startup.complete"})
+        # Calls can be open until the app ends them here, so the middleware must still work.
+        during.extend(await _invoke(middleware, wire))
+        if app_fails:
+            raise ConnectionError("the cleanup of the app failed")
         await send({"type": "lifespan.shutdown.complete"})
 
-    async def receive() -> Message:
-        return next(received)
-
     async def send(message: Message) -> None:
-        sent.append(message)
+        sent.append(message["type"])
 
-    key_pair = make_local_keys(KEY_ID)
-    middleware = HPKEMiddleware(
-        app,
-        key_pair.server_private_key,
-        key_pair.key_record,
-        _resolve_psk,
-        _ReplayStore().admit,
-        transport_path="/protected",
-    )
-    scope = cast(Scope, {"type": "lifespan", "asgi": {"version": "3.0", "spec_version": "2.0"}})
+    with _exchange(app) as (middleware, wire, reader):
+        events: Iterator[Message] = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
 
-    await middleware(scope, receive, send)
+        async def receive() -> Message:
+            return next(events)
 
-    assert middleware.closed
-    assert [message["type"] for message in sent] == [
-        "lifespan.startup.complete",
-        "lifespan.shutdown.complete",
-    ]
+        with pytest.raises(ConnectionError) if app_fails else contextlib.nullcontext():
+            await middleware({"type": "lifespan"}, receive, send)
+        after = await _invoke(middleware, wire)
+    assert read_reply(reader, during[1]["body"]).body == b"x"
+    assert after[0]["status"] == 503
+    assert sent == ["lifespan.startup.complete", "lifespan.shutdown.complete"][: 1 if app_fails else 2]
 
 
 @pytest.mark.asyncio

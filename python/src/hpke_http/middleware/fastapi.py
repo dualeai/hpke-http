@@ -164,8 +164,9 @@ class HPKEMiddleware:
     it, they must have those of the outer ``Host`` field.
 
     The middleware closes itself after the app handled the ``lifespan.shutdown``
-    event. If your ASGI server or your app does not use lifespan events, or if you
-    mount this object in another app, call :meth:`close` after the last call.
+    event, also if the app fails there. If your ASGI server or your app does not use
+    lifespan events, or if you mount this object in another app, call :meth:`close`
+    after the last call.
 
     A protected request is checked to its last chunk and the end of the outer body
     before the app starts. A body above 256 KiB moves to a temporary file, which
