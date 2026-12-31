@@ -658,6 +658,8 @@ async def handle_post(body):
     await send_reply(right.protect(status, headers, reply))
 ```
 
+- **Server:** call `server.close()` after the last call. After it, `authenticate()` and
+  `key_record` raise `StateError`.
 - **PSK:** give `authenticate()` `None` for an ID that you do not know. The client then
   gets the same refusal as for a wrong PSK.
 - **Replay ID:** keep it until `retain_until` plus the largest clock difference between

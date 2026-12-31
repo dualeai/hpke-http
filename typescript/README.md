@@ -482,7 +482,8 @@ async function handlePost(body: Uint8Array): Promise<void> {
 }
 ```
 
-- **Server:** call `server.close()` when the service stops.
+- **Server:** call `server.close()` after the last call. After it, `authenticate` throws
+  `state_consumed`.
 - **GET:** return the bytes of `server.keyRecord` as `application/octet-stream`, with
   `Cache-Control: no-store`. The record stays readable after `server.close()`.
 - **PSK:** give `authenticate` `undefined` for an ID that you do not know. The client then

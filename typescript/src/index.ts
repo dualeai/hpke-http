@@ -733,6 +733,7 @@ export class Server {
    * does not open. With status 503 and no `reply` for a fault of the server:
    * `invalid_credential` for a PSK that is too short or equals its ID, or
    * `entropy_unavailable`. With a `reply` for a request that opens and is not good.
+   * @throws {@link HpkeError} with `state_consumed` if the server is closed.
    */
   public authenticate(start: RequestStart, psk: Uint8Array | undefined): Authenticated {
     return new Authenticated(this.#open(start, psk, (server, ...rest) => server.authenticate(...rest)));

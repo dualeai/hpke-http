@@ -538,6 +538,7 @@ class Server:
                 equals its ID, ``clock_unavailable``, or
                 ``entropy_unavailable``. With a ``reply`` for a request that
                 opens and is not good.
+            StateError: If the server is closed.
         """
         key = None if psk is None else _as_bytes(psk)
         native = start._inner  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
@@ -554,7 +555,11 @@ class Server:
 
     @property
     def key_record(self) -> bytes | None:
-        """Return the raw bytes for the body of a key GET, or ``None`` if ``public_key`` is a public key file."""
+        """Return the raw bytes for the body of a key GET, or ``None`` if ``public_key`` is a public key file.
+
+        Raises:
+            StateError: If the server is closed.
+        """
         return self._open().key_record
 
     @property
