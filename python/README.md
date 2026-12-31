@@ -223,8 +223,16 @@ Rules for your app:
 
 Add the route to `app`, not to `protected_app`. Return status 200 and
 `Content-Type: text/event-stream`. End each event with a blank line: the middleware drops
-an incomplete last event. Do not cancel a `send`, for example with a timeout: the reply
-can then be cut, and the client gets an error.
+an incomplete last event.
+
+Do not cancel a `send`, for example with a timeout or when you stop a ping task: its events
+can be lost. After a cancelled or failed `send`, each later one raises `OSError`. Let this
+error end your route: the client gets an error only when the route ends. The middleware cannot
+see a cancel that comes before the `send` starts.
+
+Put no `BaseHTTPMiddleware` around an SSE route, and no `@app.middleware("http")` of FastAPI,
+which uses it. It hides a cancelled `send` and an error of your route from `HPKEMiddleware`,
+so the client can miss events and still get a valid end.
 
 ```python
 from starlette.responses import StreamingResponse

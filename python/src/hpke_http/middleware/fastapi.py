@@ -160,6 +160,10 @@ class HPKEMiddleware:
     If the clear body is not empty, the app gets its size in ``content-length``, also
     if the client sent none.
 
+    If the app cancels a ``send``, or a ``send`` raises an error, its message can be
+    lost, so the reply cannot continue: each later ``send`` raises ``OSError``. When
+    the app ends, the client gets an error, or a 500 if no part of the reply is out.
+
     A WebSocket on ``transport_path`` with the subprotocol ``hpke-http-6`` carries
     a protected socket. The app gets the normal ASGI WebSocket events and can
     refuse it with a whole reply. A client message over ``limits.max_body_len``
@@ -515,28 +519,26 @@ class _ResponseSink:
         self._turn = Turn()
         self._lock = asyncio.Lock()
         self._closed = False
-        self._broken = False
-        # False from the start of a seal until its bytes reached the host. Only then can a cancel lose a chunk.
-        self._resumable = False
+        self._sends_started = 0
+        self._sends_done = 0
         self.complete = False
         self.outer_start_attempted = False
         self.end_attempted = False
 
     async def send(self, message: Message) -> None:
+        # Each send gets a number, and runs only if each one before it ended well. After a cancel or an error, the
+        # message, or a part of it, may not go out. If the reply went on, the client could miss an event, or get two
+        # that are joined, and still get a valid end.
+        # NOTE: a flag that the cancelled task sets is too late. The send in front of it can end in the same turn of the
+        # loop, and its task can then take the lock again before the cancelled task runs.
+        number = self._sends_started
+        self._sends_started += 1
         async with self._lock:
             self._check_open()
-            if self._broken:
+            if self._sends_done != number:
                 raise _ResponseClosedError("protected response is closed")
-            self._resumable = False
-            try:
-                await self._send(message)
-            except asyncio.CancelledError:
-                # A cancel can stop a send after the writer sealed a chunk, and that chunk never goes out.
-                # A later chunk would not open at the client, so this reply cannot continue. It has no last chunk.
-                # A cancel in the host send also ends it: the host can stop before or after it writes the bytes.
-                if not self._resumable:
-                    self._broken = True
-                raise
+            await self._send(message)
+            self._sends_done += 1
 
     def _check_open(self) -> None:
         # The app task ends before the close. A task that the app started can still call send.
@@ -593,20 +595,15 @@ class _ResponseSink:
     ) -> None:
         offset = 0
         while offset < len(chunk):
-            # Nothing of this message went to the host yet, and the next seal has not started. After the first event, a
-            # cancel would lose the rest of the message, or join its held part to the next message.
-            self._resumable = offset == 0
             left = len(chunk) - offset
             if self._sse_held + left <= INLINE_LEN:
                 await self._turn.used(left)
                 offset, sealed = self._seal_events(splitter, writer, chunk, offset, INLINE_LEN)
             else:
-                # A job that has not started when a cancel comes never runs, so the reply can go on.
                 offset, sealed = await run_native(self._seal_events, splitter, writer, chunk, offset, _JOB_LEN)
             if sealed:
                 await self._send_outer(sealed, more_body=True)
         if not more_body:
-            self._resumable = False
             # An event that is not complete goes away, as in each event stream.
             await self._send_outer(writer.finish(), more_body=False)
             self.complete = True
@@ -617,8 +614,7 @@ class _ResponseSink:
     ) -> tuple[int, bytes]:
         """Seal the next events of ``chunk``, up to a cost of about ``limit``. Return the new offset and the bytes."""
         # This runs in the task or in a worker thread. run_native waits for a worker that started, so the task reads
-        # the fields only after the worker wrote them.
-        self._resumable = False
+        # the field only after the worker wrote it.
         sealed: list[bytes] = []
         cost = 0
         while offset < len(chunk) and cost < limit:
