@@ -437,7 +437,8 @@ impl<A> fmt::Debug for Authenticated<A> {
 /// A request that the replay store accepted. Compare the authority and the path with your policy now.
 #[derive(Debug)]
 pub struct Admitted {
-    /// The head, with the `date` of the client in front of the fields of the app.
+    /// The head, with the `date` of the client in front of the fields of the app. It often has no
+    /// `content-length`, for example when the client compressed the body: count the clear bytes.
     pub head: RequestHead,
     /// Reads the body.
     pub reader: RequestReader,

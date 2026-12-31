@@ -44,7 +44,8 @@
 //!    [`Authenticated::admit`]. If the store fails, call [`Authenticated::refuse`] with 503. No clear
 //!    byte leaves the engine before that.
 //! 4. Compare [`RequestHead::authority`] and [`RequestHead::path`] with your policy.
-//! 5. [`RequestReader`] reads the body. Give the request to the app only after its end.
+//! 5. [`RequestReader`] reads the body. Give the request to the app only after its end. If the head has no
+//!    `content-length`, add the size of the clear body.
 //! 6. [`ResponseRight`] protects one reply: a whole one, or SSE event by event.
 //!
 //! Steps 1 to 3 can end with a [`Refusal`]. It has what you send: a plain status, or a protected reply.

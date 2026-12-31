@@ -622,6 +622,8 @@ async def handle_post(body):
   gets the same refusal as for a wrong PSK.
 - **Replay ID:** keep it until `retain_until` plus the largest clock difference between
   your workers and the store. If the store fails, send `authenticated.refuse(503)`.
+- **Body size:** if `head` has no `content-length`, give your app the size of the clear body.
+  The engine drops the field of a compressed body, and some clients send none.
 - **Refusal:** if `reply` is `None`, send a plain reply with `status` and no body. If
   not, send `reply` as a protected reply.
 - **Protected reply:** send status 200, the content type `hpke_http.RESPONSE_MEDIA_TYPE`,

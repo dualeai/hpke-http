@@ -940,7 +940,8 @@ export function copyEndToEndHeaders(headers: Headers): readonly Header[] {
   if (coding !== null && coding.split(",").some((name) => name.trim().toLowerCase() !== "identity")) {
     throw new HpkeError("inner_content_encoding", "the app request supports only the identity content coding");
   }
-  // The engine writes content-encoding itself.
+  // The engine writes content-encoding itself. It would refuse a call with a wrong content-length, which a caller can
+  // set in Node.js.
   const excluded = new Set(["accept-encoding", "content-encoding", "content-length", ...requireFacts().connectionFields]);
   for (const option of headers.get("connection")?.split(",") ?? []) {
     const name = option.trim().toLowerCase();
