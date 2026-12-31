@@ -26,7 +26,7 @@ As with HTTPS, message sizes, timing, and IP addresses stay visible: see
   signed, or a key that you ship in the client (a **pinned key**).
 - A proxy cannot give one call the reply of another, and your replay store refuses a
   copy of an earlier request.
-- Your app runs only after the whole request passes its checks.
+- Your app gets a protected request only after the whole request passes its checks.
 - Send JSON, forms, files, and byte streams. Read complete replies, or live
   server-sent events (SSE) as they arrive, each part checked. Open WebSockets.
 
@@ -227,9 +227,10 @@ These rules are for each server, in any language:
   passes its checks and the HTTP body ends. Check the app's host, port, and path
   before the call. The Python middleware does all of this except the path check:
   the routes of your app decide on the path.
-- **Clear calls:** decide which routes accept calls without HPKE. Enforce HTTPS and
-  the permissions of each route. The Python middleware gives your app no mark of
-  HPKE, so refuse clear calls before the middleware.
+- **Clear calls and WebSockets:** decide which routes accept them without HPKE. Enforce
+  HTTPS and the permissions of each route. The Python middleware gives your app no mark of
+  HPKE, so refuse the others [before the
+  middleware](https://github.com/dualeai/hpke-http/blob/main/python/README.md#protect-an-asgi-app).
 - **Shared keys:** if two endpoints share keys or PSKs, add your own routing rules.
   The encryption does not cover the endpoint URL, so a request for one endpoint can
   pass the checks of the other.
@@ -245,7 +246,9 @@ These rules are for each server, in any language:
     [refusal](#refusals-of-the-server). So count these errors on the server or in the client.
 - **App checks:** a proxy cannot check the encrypted path, headers, or body: check them
   in the app.
-- **Resources:** limit concurrent uploads, time, and temporary disk use. In the Rust
+- **Resources:** limit open connections, concurrent uploads, time, and temporary disk use. A
+  client with no PSK can hold an outer WebSocket for 10 seconds, plus the close timeout of
+  your server. The library sets no time limit for an outer POST. In the Rust
   engine of the library, an open upload from a client of this library holds about 0.6 MB
   of server memory, but a client with other code can make it hold about 9 MB. An open SSE
   reply with small events holds about 1 KB. See the [upload storage of the Python

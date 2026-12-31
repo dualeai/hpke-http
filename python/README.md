@@ -13,7 +13,7 @@ remembers each request, so that the server refuses a copy.
 
 - Call with async HTTPX or aiohttp: send JSON, forms, files, or byte streams, and read
   complete replies or live server-sent events (SSE).
-- Protect a FastAPI or Starlette app with `HPKEMiddleware`. Your app gets a request
+- Protect a FastAPI or Starlette app with `HPKEMiddleware`. Your app gets a protected request
   only after the whole request passes its checks. The browser and Node.js clients of the
   [TypeScript package](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md)
   can call it too.
@@ -176,7 +176,10 @@ the middleware does not check the signature or the end date of the record.
 
 Calls and WebSockets on paths other than `transport_path` reach your app **without**
 HPKE. Your app cannot tell them from protected ones: it gets no PSK ID and no mark of
-HPKE. So if your routes must use HPKE, refuse those calls before `protected_app`.
+HPKE. So if your routes must use HPKE, refuse both before `protected_app`. Do this in an ASGI
+middleware that looks at the scope types `http` and `websocket`: `BaseHTTPMiddleware` does not
+see WebSockets.
+
 The PSK authenticates the client; your app still decides which actions to allow.
 
 ### Callbacks
@@ -287,7 +290,10 @@ uvicorn service:protected_app --ws-max-size 67485 --ws-per-message-deflate false
 - The two callbacks run once for each socket, with its outer WebSocket scope.
 - A proxy must pass WebSockets on `transport_path`. Set its idle timeout to more than 20
   seconds: each side sends a ping after 20 quiet seconds.
-- CORS does not cover WebSockets. Only a client with a PSK can open one.
+- CORS does not cover WebSockets. Only a client with a PSK can open a protected one. Anybody
+  can open a clear one on another path, also a page of any web site in the browser of your
+  user. [Before `protected_app`](#protect-an-asgi-app), refuse it, or check the user and the
+  `Origin`.
 
 ### Browser CORS
 

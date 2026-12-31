@@ -136,11 +136,12 @@ class HPKEMiddleware:
     has no entry for it, and keep it until the given Unix second plus the largest
     clock difference between the workers and the store. It returns ``True`` only
     for this first reservation. An error gives 503, and each other result gives
-    409. The app gets nothing of a request before this callback accepts it.
+    409. The app gets nothing of a protected request before this callback accepts it.
 
     ``transport_path`` must match the full ASGI ``scope["path"]``, including any
     mount prefix. It serves the signed key record through GET and accepts a
-    protected request through POST. Other paths go to the app.
+    protected request through POST. Calls and WebSockets on other paths go to the
+    app without HPKE.
 
     ``accepted_keys`` holds other pairs of a private key and its key record or
     public key. To change the key, follow the steps in
