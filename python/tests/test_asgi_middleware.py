@@ -322,11 +322,11 @@ _BIG_SSE = (b"data: " + b"y" * (16 * 1024 - 8) + b"\n\n") * 32
 
 
 # Each site holds another worker call.
-@pytest.mark.parametrize("site", ["sse", "finite", "begin", "spool"])
+@pytest.mark.parametrize("site", ["sse", "finite", "spool"])
 @with_each_canceller
 @pytest.mark.asyncio
 async def test_cancelled_call_waits_for_the_app_task_before_any_close(
-    site: Literal["sse", "finite", "begin", "spool"], canceller: Canceller, monkeypatch: pytest.MonkeyPatch
+    site: Literal["sse", "finite", "spool"], canceller: Canceller, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The host cancels the middleware call while the app task waits for a worker thread. No close may run while
     # the worker holds the object, and the app task must not outlive the call.
@@ -334,7 +334,6 @@ async def test_cancelled_call_waits_for_the_app_task_before_any_close(
     held: dict[str, tuple[Any, str]] = {
         "sse": (ResponseWriter, "seal_event"),
         "finite": (ResponseRight, "protect"),
-        "begin": (ResponseRight, "begin"),
         "spool": (tempfile.SpooledTemporaryFile, "read"),
     }
     owner, name = held[site]
@@ -357,10 +356,9 @@ async def test_cancelled_call_waits_for_the_app_task_before_any_close(
         if site == "spool":
             while (await receive()).get("more_body", False):
                 pass
-        sse = site in {"sse", "begin"}
-        headers = [(b"content-type", b"text/event-stream")] if sse else []
+        headers = [(b"content-type", b"text/event-stream")] if site == "sse" else []
         await send({"type": "http.response.start", "status": 200, "headers": headers})
-        if not sse:
+        if site != "sse":
             await send({"type": "http.response.body", "body": os.urandom(256 * 1024), "more_body": False})
             return
         while True:
@@ -429,7 +427,7 @@ async def test_a_cancel_after_the_reply_lets_the_app_clean_up(canceller: Cancell
     assert work.cleaned_up
 
 
-@pytest.mark.parametrize("site", ["begin", "outer_send"])
+@pytest.mark.parametrize("site", ["protect", "outer_send"])
 @pytest.mark.asyncio
 async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
     site: str, monkeypatch: pytest.MonkeyPatch
@@ -437,8 +435,8 @@ async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
     # A task that the app starts can outlive the app and the call. Its worker call, or its outer send, ends after
     # the call ended. The next outer send must raise OSError, and nothing may go out after the end.
     gate = WorkerGate()
-    if site == "begin":
-        monkeypatch.setattr(ResponseRight, "begin", gate.hold_after(ResponseRight.begin))
+    if site == "protect":
+        monkeypatch.setattr(ResponseRight, "protect", gate.hold_after(ResponseRight.protect))
     monkeypatch.setattr(ResponseWriter, "close", gate.watch("ResponseWriter.close", ResponseWriter.close))
     outer_held = asyncio.Event()
     outer_release = asyncio.Event()
@@ -456,7 +454,10 @@ async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
             await outer_release.wait()
 
     async def child(send: Send) -> None:
-        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+        headers = [(b"content-type", b"text/event-stream")] if site == "outer_send" else []
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        # Over 16 KiB, so that a worker thread seals it.
+        await send({"type": "http.response.body", "body": bytes(20_000), "more_body": False})
 
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
         children.append(asyncio.ensure_future(child(send)))
@@ -478,11 +479,11 @@ async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
     assert isinstance(outcome, OSError), repr(outcome)
     assert str(outcome) == "protected response is closed"
     assert late == []
-    if site == "begin":
+    if site == "protect":
         # The task used the reply right up, so the call could send a plain status only.
         assert [message.get("status") for message in outer] == [500, None]
-        writer, _ = cast("tuple[ResponseWriter, bytes]", gate.results[0])
-        assert writer in gate.closed
+    else:
+        assert [type(item) for item in gate.closed] == [ResponseWriter]
 
 
 @pytest.mark.asyncio
@@ -565,19 +566,26 @@ class _CountedJobs(ThreadPoolExecutor):
         return super().submit(fn, *args, **kwargs)
 
 
+@pytest.mark.parametrize("mode", ["finite", "sse"])
 @pytest.mark.asyncio
-async def test_a_small_call_needs_one_worker_job() -> None:
+async def test_a_small_call_needs_one_worker_job(mode: Literal["finite", "sse"]) -> None:
     # A move to a worker thread takes more time than the work on a small body. Only the key exchange goes there.
+    body = b"data: " + b"y" * 1000 + b"\n\n"
+
     async def app(_scope: Scope, receive: Receive, send: Send) -> None:
         assert (await receive())["body"] == b"x" * 1000
-        await send({"type": "http.response.start", "status": 200, "headers": []})
-        await send({"type": "http.response.body", "body": b"y" * 1000, "more_body": False})
+        headers = [(b"content-type", b"text/event-stream")] if mode == "sse" else []
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": body, "more_body": False})
 
     executor = _CountedJobs(max_workers=1)
     asyncio.get_running_loop().set_default_executor(executor)
     with _exchange(app, _POST, b"x" * 1000) as (middleware, wire, reader):
         messages = await _invoke(middleware, wire)
-        assert read_reply(reader, messages[1]["body"]).body == b"y" * 1000
+        if mode == "sse":
+            assert _events(reader, messages) == [body]
+        else:
+            assert read_reply(reader, messages[1]["body"]).body == body
     assert executor.jobs == 1
 
 

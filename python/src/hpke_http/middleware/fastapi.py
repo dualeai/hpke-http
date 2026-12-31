@@ -666,10 +666,8 @@ class _ResponseSink:
                 await self._send_outer(self._right.protect(self._status, filtered, b""), more_body=False)
                 return
             filtered = tuple(field for field in filtered if field.name != "content-length")
-            writer, first = await run_native(self._right.begin, self._status, filtered)
-            # The call ended during the worker call. Nobody else gets this writer, so close it. Then _send_outer raises.
-            if self._closed:
-                writer.close()
+            # This seals only the head, so it needs no worker thread.
+            writer, first = self._right.begin(self._status, filtered)
             self._sse = SseSplitter(self._maximum), writer
             await self._send_outer(first, more_body=True)
 
