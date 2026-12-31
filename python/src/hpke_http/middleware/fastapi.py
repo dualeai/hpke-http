@@ -425,6 +425,15 @@ class HPKEMiddleware:
 
     async def _find_psk(self, start: RequestStart, scope: Scope) -> bytes | None:
         """Return the PSK of the start, or ``None`` for an unknown ID."""
+        # TODO: Refuse an answer that is not bytes with a 503. A callback can give a str by mistake, for example a PSK
+        # from an environment variable, and only the type hint of PSKResolver says no. Server.authenticate then raises
+        # a TypeError. It is no refusal, so the ASGI server gets it, also for a WebSocket: the client gets the error
+        # reply of that server, and the logger hpke_http gets no record. The frames of this error hold the answer, so a
+        # tool that stores local variables stores a PSK as clear text: see the TODO in __call__.
+        # It is still open because only a mistake of the app causes it, and each call then fails, from the first one on.
+        # We tried the repair: after the callback, check that the answer is bytes-like, as _as_bytes does. If not,
+        # delete it and raise a _RefusedError with a fixed text, with no cause and no answer in it. None counts as an
+        # unknown ID today and gives a 422.
         try:
             return await _answer_of(self._psk_resolver(start.psk_id, scope))
         except LookupError:
