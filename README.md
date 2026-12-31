@@ -440,7 +440,7 @@ code, and the client raises `outer_closed`:
 | 4400 | As the outer status 400 |
 | 4408 | The first message did not come within 10 seconds. |
 | 4422 | As the outer status 422 |
-| 1011 | As the outer status 503, but not for a closed middleware |
+| 1011 | As the outer status 503 |
 
 The middleware refuses the outer WebSocket itself with status 400 if the URL has a query
 or the subprotocol is lost, and with 503 if the middleware is closed. Some ASGI servers

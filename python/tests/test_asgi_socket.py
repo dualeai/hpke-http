@@ -117,7 +117,7 @@ async def _answer(host: _Host) -> OpenSocket | Response:
 
 @asynccontextmanager
 async def _open(app: ASGIApp, **options: object) -> AsyncGenerator[tuple[SocketCore, _Host, OpenSocket]]:
-    host = _Host(_middleware(app, **options))
+    host = _Host(app if isinstance(app, HPKEMiddleware) else _middleware(app, **options))
     async with asyncio.timeout(20):
         answer = await _answer(host)
         assert isinstance(answer, OpenSocket)
@@ -433,6 +433,26 @@ async def test_a_refusal_with_no_reply(
     assert host.code == code
     await host.call
     assert _log(caplog) == [(status, level)]
+
+
+async def test_a_close_before_the_first_message(caplog: pytest.LogCaptureFixture) -> None:
+    middleware = _middleware(_no_app)
+    host = _Host(middleware)
+    await host.accepted()
+    middleware.close()
+    await host.send(_connect()[1])
+    async with asyncio.timeout(20):
+        await host.call
+    assert host.from_app.get_nowait() == {"type": "websocket.close", "code": 1011}
+    assert _log(caplog) == [(503, "ERROR")]
+
+
+async def test_an_open_socket_goes_on_after_a_close() -> None:
+    middleware = _middleware(ECHO)
+    async with _open(middleware) as (client, _, _):
+        middleware.close()
+        await client.send("still here")
+        assert await client.receive() == "still here"
 
 
 @pytest.mark.parametrize(

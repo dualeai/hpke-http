@@ -1445,6 +1445,67 @@ async def test_the_log_has_the_refusal_of_a_closed_middleware(caplog: pytest.Log
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("moment", ["start", "callback"])
+async def test_a_close_refuses_an_open_call_whose_psk_has_no_check_yet(
+    moment: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def resolve(_psk_id: bytes, _scope: Scope) -> bytes:
+        # After the close, the app can have closed its PSK source too.
+        assert not middleware.closed
+        middleware.close()
+        return PSK
+
+    with _exchange(_no_app, resolve=resolve) as (middleware, wire, _reader):
+        parts = iter([wire[:20], wire[20:]])
+
+        async def receive() -> Message:
+            part = next(parts)
+            more = len(part) == 20
+            if moment == "start" and not more:
+                middleware.close()
+            return {"type": "http.request", "body": part, "more_body": more}
+
+        messages = await _invoke(middleware, wire, receive=receive)
+    assert (messages[0]["status"], messages[1]["body"]) == (503, b"")
+    _check_log(caplog, 503, "ERROR", None, "closed")
+
+
+@pytest.mark.asyncio
+async def test_a_call_with_a_checked_psk_goes_on_after_a_close() -> None:
+    async def admit(_replay_id: bytes, _deadline: int, _scope: Scope) -> bool:
+        middleware.close()
+        return True
+
+    async def app(_scope: Scope, receive: Receive, send: Send) -> None:
+        size = 0
+        while (part := await receive())["more_body"]:
+            size += len(part["body"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": str(size).encode(), "more_body": False})
+
+    # Over 256 KiB, so that a worker thread and a file take a part too.
+    with _exchange(app, _POST, os.urandom(300 * 1024), admit=admit) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
+    assert read_reply(reader, messages[1]["body"]) == Response(200, body=str(300 * 1024).encode())
+
+
+@pytest.mark.asyncio
+async def test_an_open_sse_reply_goes_on_after_a_close() -> None:
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        headers = [(b"content-type", b"text/event-stream")]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": b"data: 1\n\n", "more_body": True})
+        middleware.close()
+        await send({"type": "http.response.body", "body": b"data: 2\n\n", "more_body": False})
+
+    with _exchange(app) as (middleware, wire, reader):
+        messages = await _invoke(middleware, wire)
+    parts = [part for message in messages[1:] for part in reader.feed(message["body"])]
+    assert parts[1:] == [b"data: 1\n\n", b"data: 2\n\n"]
+    assert list(reader.finish()) == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("app", "options"), [(_no_app, {"admit": _source_fails}), (_broken_app, {})])
 async def test_no_frame_of_a_logged_error_holds_the_psk(
     app: ASGIApp, options: dict[str, Any], caplog: pytest.LogCaptureFixture

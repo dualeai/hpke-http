@@ -164,8 +164,8 @@ class HPKEMiddleware:
     it, they must have those of the outer ``Host`` field.
 
     The middleware closes itself after the app handled the ``lifespan.shutdown``
-    event. If your ASGI server or your app does not use lifespan events, keep this
-    object and call :meth:`close` at the shutdown.
+    event. If your ASGI server or your app does not use lifespan events, or if you
+    mount this object in another app, call :meth:`close` after the last call.
 
     A protected request is checked to its last chunk and the end of the outer body
     before the app starts. A body above 256 KiB moves to a temporary file, which
@@ -232,7 +232,8 @@ class HPKEMiddleware:
         """Close the middleware and release its private keys.
 
         Each later key GET and protected request gets status 503, and the middleware
-        refuses each later socket.
+        refuses each later socket. It also refuses an open call whose PSK it did not
+        check yet. The other open calls, replies, and sockets go on.
         """
         self._server.close()
 
@@ -389,7 +390,14 @@ class HPKEMiddleware:
         """Find the PSK, authenticate the start, and reserve its replay ID."""
         # No local variable here holds the PSK. An error of the replay callback goes to the log with its traceback, and
         # some log handlers store the local variables of each frame.
-        authenticated = await run_native(authenticate, start, await self._find_psk(start, scope))
+        if self.closed:
+            # close() ran while the start arrived. The app can have closed its PSK source too, so do not ask it.
+            raise _RefusedError(503, _CLOSED)
+        try:
+            authenticated = await run_native(authenticate, start, await self._find_psk(start, scope))
+        except StateError:
+            # close() ran during the callback, or just before the worker thread took the server.
+            raise _RefusedError(503, _CLOSED) from None
         try:
             try:
                 accepted = await _answer_of(
