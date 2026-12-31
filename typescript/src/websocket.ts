@@ -247,7 +247,7 @@ class ProtectedWebSocket extends EventTarget implements Omit<WebSocket, "addEven
     this.#outer = outer;
     outer.binaryType = "arraybuffer";
     let cause: unknown;
-    // Only Node.js gives a cause. A close event comes after each error event.
+    // A browser gives no cause. A close event comes after each error event.
     outer.onerror = (event) => { cause = "error" in event ? event.error : undefined; };
     outer.onclose = (event) => { this.#inOrder(() => { this.#outerClosed(event.code, cause); }); };
     outer.onmessage = (event) => { this.#inOrder(() => { this.#receive(event.data); }); };

@@ -1,7 +1,7 @@
 # hpke-http for TypeScript
 
-**Post-quantum encryption for Fetch calls in Node.js and browsers: a proxy that decrypts
-HTTPS still cannot read them.**
+**Post-quantum encryption for Fetch calls in Node.js, Bun, and browsers: a proxy that
+decrypts HTTPS still cannot read them.**
 
 A CDN or reverse proxy can route your calls, but cannot read the app method, path,
 query, headers, body, or reply. Each side refuses a changed message. A post-quantum
@@ -44,6 +44,7 @@ version 6 cannot talk to it.
 | Runtime | Import from |
 | --- | --- |
 | Node.js 24 and 26 on Linux (glibc or musl) and macOS, x64 and arm64 | `@dualeai/hpke-http/node` |
+| Bun 1.5 on Linux (glibc) and macOS, x64 and arm64, with version 6.0.2 or later of this package | `@dualeai/hpke-http/node` |
 | Browsers: Chrome 100, Edge 100, Firefox 97, Safari 15.4, or later | `@dualeai/hpke-http/browser` |
 
 - Import from one of these two paths: the package has no root export.
@@ -52,8 +53,8 @@ version 6 cannot talk to it.
 - Call `initialize()` before you make keys, endpoints, clients, or servers.
 
 Browsers use the WebAssembly (WASM) file in the package: for custom assets, see
-[browser WASM setup](#browser-wasm-setup). In Node.js, npm also installs a native
-add-on for your system, such as `@dualeai/hpke-http-linux-x64-gnu`. For Node.js:
+[browser WASM setup](#browser-wasm-setup). For Node.js and Bun, your package manager also
+installs a native add-on for your system, such as `@dualeai/hpke-http-linux-x64-gnu`:
 
 - Do not install with `--omit=optional`, or the add-on is missing.
 - A server bundler must keep `@dualeai/hpke-http` as an external package.
@@ -90,7 +91,7 @@ never in the public bundle. Deliver the page over a connection that the proxy ca
 change: a proxy that delivers it can change the code and the root key.
 
 This example uses the browser entry point. If the page and the endpoint have
-different origins, set up [CORS](#browser-cors) first. In Node.js, change
+different origins, set up [CORS](#browser-cors) first. In Node.js and Bun, change
 the import to `@dualeai/hpke-http/node`.
 
 ```ts
@@ -140,7 +141,7 @@ Use `Blob`, `FormData`, or a body stream. `maxBodyLength` and `maxRequestBytes` 
 | --- | --- | --- |
 | Browser | Up to `maxBodyLength` | From memory. Works over HTTP/1.1. |
 | Browser | Larger, up to `maxRequestBytes` | As a stream. Needs Fetch stream support, as in Chrome 105 or Firefox 162: without it, the call fails with `request_too_large`. Needs HTTP/2 or HTTP/3 too: [Chrome refuses request streams over HTTP/1.1](https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests). |
-| Node.js | Up to `maxRequestBytes` | As a stream |
+| Node.js, Bun | Up to `maxRequestBytes` | As a stream |
 
 For a `ReadableStream` body, pass `duplex: "half"`. If your DOM `RequestInit` type
 does not declare that field, extend it:
@@ -315,7 +316,7 @@ For your own transport, `await endpoint.getKey(signal)` returns an `HpkeKeyLease
 | Limit of | Set it with | Default | Error |
 | --- | --- | --- | --- |
 | Key GET | `getTimeoutMs` of `HpkeEndpoint` | 10 seconds | `DOMException` named `TimeoutError` |
-| Whole Fetch call, with each later read of an SSE reply | `signal`, as in the [pinned key example](#pinned-keys) | Only the limits of the platform: Node.js ends a call after 5 minutes with no reply data, also in an SSE reply. | The reason of your `signal`, or `network_error` for a limit of the platform |
+| Whole Fetch call, with each later read of an SSE reply | `signal`, as in the [pinned key example](#pinned-keys) | Only the limits of the platform: Node.js and Bun end a call after 5 minutes with no reply data, also in an SSE reply. | The reason of your `signal`, or `network_error` for a limit of the platform |
 | Opening of a WebSocket | `openTimeoutMs` of `createHpkeWebSocket` | 30 seconds, from the end of the key GET to the answer of the app | `error` event with a `DOMException` named `TimeoutError` |
 
 `AbortSignal.timeout()` is newer than some browsers that this package supports: it needs
