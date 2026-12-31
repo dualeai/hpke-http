@@ -469,7 +469,8 @@ A reader obeys these rules:
 - It accepts each window up to 8 MiB (2^23 bytes), the 8 MB of RFC 9659, section 3, and refuses a
   larger one. In a single-segment frame, the window is the content size. Read the window in the
   frame header: a zstd library can decode a whole frame before it checks its own window limit.
-- It gives the app the decoded content, without `content-encoding` and `content-length`.
+- It gives the app the decoded content, without `content-encoding` and `content-length`. After
+  the whole content, it can add a `content-length` with the decoded size (RFC 9110, section 8.6).
 
 The library writers compress at level 3:
 
@@ -619,7 +620,8 @@ exchange with RFC 6455 frames **[own O6]**. For this long use, see [deviation D1
 The client opens a WebSocket (RFC 6455, RFC 8441 on HTTP/2, or RFC 9220 on HTTP/3) on the endpoint
 with the subprotocol `hpke-http-6`. The server refuses an opening that does not offer this
 subprotocol. If the server does not select it, the client sends nothing, and closes the outer
-WebSocket with 1000. Each outer message is binary and holds exactly one chunk with
+WebSocket with 1000. A browser adds `Origin` to the opening, and can add its cookies for the endpoint
+host: this format uses neither. Each outer message is binary and holds exactly one chunk with
 its varint prefix. Joined in order, the messages of each direction give the exact bytes of the
 protected request and response above, with the socket labels.
 

@@ -44,11 +44,13 @@
 //!    [`Authenticated::admit`]. If the store fails, call [`Authenticated::refuse`] with 503. No clear
 //!    byte leaves the engine before that.
 //! 4. Compare [`RequestHead::authority`] and [`RequestHead::path`] with your policy.
-//! 5. [`RequestReader`] reads the body. Give the request to the app only after its end.
+//! 5. [`RequestReader`] reads the body. Give the request to the app only after its end. If the head has no
+//!    `content-length` and the clear body is not empty, add its size.
 //! 6. [`ResponseRight`] protects one reply: a whole one, or SSE event by event.
 //!
 //! Steps 1 to 3 can end with a [`Refusal`]. It has what you send: a plain status, or a protected reply.
-//! To refuse the request in a later step, protect a reply with a status and nothing more.
+//! To refuse the request in a later step, protect a reply with a status and nothing more. A proxy sees
+//! status 200 for each protected refusal, so write its status and [`Refusal::error`] to your log.
 //!
 //! In a browser build the standard clock does not work. Use the methods whose names end in `_at`, such
 //! as [`Client::protect_at`], and give the time.

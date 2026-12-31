@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import tempfile
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
@@ -57,6 +58,8 @@ ReplayAdmitter = Callable[[bytes, int, Scope], bool | Awaitable[bool]]
 
 _AdmittedT_co = TypeVar("_AdmittedT_co", covariant=True)
 
+_LOGGER = logging.getLogger(__name__)
+
 
 class _Authentic(Protocol[_AdmittedT_co]):
     """A good start of a request or of a socket."""
@@ -71,6 +74,9 @@ class _Authentic(Protocol[_AdmittedT_co]):
 
 
 _METHOD_NOT_ALLOWED_STATUS = 405
+_SERVER_FAULT_STATUS = 500
+_CLOSED = "the middleware is closed"
+_OTHER_AUTHORITY = "the app URL has another host or port"
 _NO_STORE = (b"cache-control", b"no-store")
 _KEY_HEADERS = [(b"content-type", KEY_MEDIA_TYPE.encode()), _NO_STORE]
 # Incremental asks a proxy to pass each part on at once. Source: https://www.rfc-editor.org/rfc/rfc10036.html
@@ -122,18 +128,20 @@ class HPKEMiddleware:
     live record with ``python -m hpke_http.keys show``.
 
     ``psk_resolver`` receives a public ID that no check proved yet. It raises
-    ``LookupError`` for an unknown ID. Another exception says that the source
-    of the PSKs is not available, and gives 503.
+    ``LookupError`` for an unknown ID, which gives 422 and no error in the log. A
+    ``KeyError`` or an ``IndexError`` is one too. Another exception says that the
+    source of the PSKs is not available, and gives 503.
 
     ``replay_admitter`` must reserve a replay ID in one atomic step if the store
     has no entry for it, and keep it until the given Unix second plus the largest
     clock difference between the workers and the store. It returns ``True`` only
     for this first reservation. An error gives 503, and each other result gives
-    409. The app gets nothing of a request before this callback accepts it.
+    409. The app gets nothing of a protected request before this callback accepts it.
 
     ``transport_path`` must match the full ASGI ``scope["path"]``, including any
     mount prefix. It serves the signed key record through GET and accepts a
-    protected request through POST. Other paths go to the app.
+    protected request through POST. Calls and WebSockets on other paths go to the
+    app without HPKE.
 
     ``accepted_keys`` holds other pairs of a private key and its key record or
     public key. To change the key, follow the steps in
@@ -150,17 +158,27 @@ class HPKEMiddleware:
     A protected request is checked to its last chunk and the end of the outer body
     before the app starts. A body above 256 KiB moves to a temporary file, which
     holds clear bytes, and then reaches the app through normal ASGI request events.
+    If the clear body is not empty, the app gets its size in ``content-length``, also
+    if the client sent none.
+
+    If the app cancels a ``send``, or a ``send`` raises an error, its message can be
+    lost, so the reply cannot continue: each later ``send`` raises ``OSError``. When
+    the app ends, the client gets an error, or a 500 if no part of the reply is out.
 
     A WebSocket on ``transport_path`` with the subprotocol ``hpke-http-6`` carries
     a protected socket. The app gets the normal ASGI WebSocket events and can
     refuse it with a whole reply. A client message over ``limits.max_body_len``
     ends the socket with code 1009. The middleware ends a socket with code 1001
     before it is one hour old. The app gets code 1006 for a lost socket. When the
-    app ends, the socket ends with code 1000, or with 1011 after an error. The
-    resolver and the admitter get the WebSocket scope.
+    app ends, the socket ends with code 1000, or with 1011 after an error. If the
+    app gave no answer yet, the client gets a reply with status 500. The resolver
+    and the admitter get the WebSocket scope.
 
     Each status of a refusal, with its cause, is in
     https://github.com/dualeai/hpke-http/blob/main/README.md#refusals-of-the-server.
+    An encrypted refusal has the outer status 200, so the logger ``hpke_http`` gets a
+    record of it, and also of a plain one. The levels, and the cases with no record,
+    are in https://github.com/dualeai/hpke-http/blob/main/README.md#log-of-the-refusals.
 
     If the ASGI server cancels the outer request, the middleware cancels the task
     of the app and waits until it ends. A task that the app starts must not use
@@ -223,20 +241,23 @@ class HPKEMiddleware:
             return
         try:
             if scope.get("query_string"):
-                raise _RefusedError(400)
+                raise _RefusedError(400, "the endpoint URL has a query")
             method = scope.get("method")
             if method not in ("GET", "POST"):
-                raise _RefusedError(_METHOD_NOT_ALLOWED_STATUS)
+                raise _RefusedError(_METHOD_NOT_ALLOWED_STATUS, "the method is not GET or POST")
             if self.closed:
-                raise _RefusedError(503)
+                raise _RefusedError(503, _CLOSED)
             if method == "GET":
                 await _send_reply(send, 200, _KEY_HEADERS, self._key_record)
                 return
             _check_outer_headers(scope)
             await self._run_request(scope, receive, send)
         except (_RefusedError, RefusalError) as refusal:
+            _log_refusal(refusal)
             if refusal.reply is not None:
-                await _send_reply(send, 200, _PROTECTED_HEADERS, refusal.reply)
+                # The same outer fields as a reply of the app. A content-length would show a proxy the refusal.
+                await send({"type": "http.response.start", "status": 200, "headers": _PROTECTED_HEADERS})
+                await send({"type": "http.response.body", "body": refusal.reply, "more_body": False})
             else:
                 allow = [(b"allow", b"GET, POST")] if refusal.status == _METHOD_NOT_ALLOWED_STATUS else []
                 await _send_reply(send, refusal.status, [_NO_STORE, *allow], b"")
@@ -279,9 +300,11 @@ class HPKEMiddleware:
             return
         asked = _native.SOCKET_PROTOCOL in scope.get("subprotocols", ())
         if self.closed or not asked or scope.get("query_string"):
-            status = 503 if self.closed else 400
+            reason = _CLOSED if self.closed else "the WebSocket has a query or not our subprotocol"
+            refusal = _RefusedError(503 if self.closed else 400, reason)
+            _log_refusal(refusal)
             if "websocket.http.response" in (scope.get("extensions") or {}):
-                await _send_reply(send, status, [_NO_STORE], b"", kind="websocket.http.response")
+                await _send_reply(send, refusal.status, [_NO_STORE], b"", kind="websocket.http.response")
             else:
                 # The host replies with 403.
                 await send({"type": "websocket.close"})
@@ -300,6 +323,7 @@ class HPKEMiddleware:
             async with asyncio.timeout(_native.SOCKET_OPEN_SECS):
                 first = await outer.receive()
         except TimeoutError:
+            _LOGGER.info("closed a WebSocket: its first message did not come in time")
             await outer.refuse(None, OUTER_TIMEOUT)
             return None
         if first is None:
@@ -307,11 +331,11 @@ class HPKEMiddleware:
         try:
             start = RequestStart.from_message(first)
             admitted = await self._admit(start, scope, self._server.authenticate_socket)
+            if not self._allows(scope, admitted.head.authority):
+                raise _RefusedError(421, _OTHER_AUTHORITY, admitted.refuse(421))
         except (_RefusedError, RefusalError) as refusal:
+            _log_refusal(refusal)
             await outer.refuse(refusal.reply, refusal.close_code)
-            return None
-        if not self._allows(scope, admitted.head.authority):
-            await outer.refuse(admitted.refuse(421), OUTER_OK)
             return None
         return admitted
 
@@ -324,6 +348,9 @@ class HPKEMiddleware:
             # The app gets the end of the socket as an event, and can then do its own work. So nothing cancels it here.
             await asyncio.wait((app,))
             inner.finish(failed=app.cancelled() or app.exception() is not None)
+            # Not only "await link": that passes each cancel of this call on. The finally cancels the task once.
+            if not link.done():
+                await asyncio.wait((link,))
             await link
             # The host logs an error of the app.
             await app
@@ -343,25 +370,29 @@ class HPKEMiddleware:
         authenticate: Callable[[RequestStart, bytes | None], _Authentic[_AdmittedT_co]],
     ) -> _AdmittedT_co:
         """Find the PSK, authenticate the start, and reserve its replay ID."""
-        psk: bytes | None
-        try:
-            found = self._psk_resolver(start.psk_id, scope)
-            psk = await found if inspect.isawaitable(found) else found
-        except LookupError:
-            # The engine refuses it as a start that does not open: the reply does not say which check failed.
-            psk = None
-        except Exception as error:
-            raise _RefusedError(503) from error
-        authenticated = await run_native(authenticate, start, psk)
+        # No local variable here holds the PSK. An error of the replay callback goes to the log with its traceback, and
+        # some log handlers store the local variables of each frame.
+        authenticated = await run_native(authenticate, start, await self._find_psk(start, scope))
         try:
             try:
                 answer = self._replay_admitter(authenticated.replay_id, authenticated.retain_until, scope)
                 accepted = await answer if inspect.isawaitable(answer) else answer
             except Exception as error:
-                raise _RefusedError(503, authenticated.refuse(503)) from error
+                raise _RefusedError(503, "the replay callback failed", authenticated.refuse(503)) from error
             return authenticated.admit(accepted=accepted is True)
         finally:
             authenticated.close()
+
+    async def _find_psk(self, start: RequestStart, scope: Scope) -> bytes | None:
+        """Return the PSK of the start, or ``None`` for an unknown ID."""
+        try:
+            found = self._psk_resolver(start.psk_id, scope)
+            return await found if inspect.isawaitable(found) else found
+        except LookupError:
+            # The engine refuses a start with no PSK as one that does not open: the reply does not say what failed.
+            return None
+        except Exception as error:
+            raise _RefusedError(503, "the PSK callback failed") from error
 
     def _allows(self, scope: Scope, authority: str) -> bool:
         try:
@@ -376,17 +407,27 @@ class HPKEMiddleware:
         self, admitted: Admitted, rest: bytes, scope: Scope, receive: Receive, send: Send, *, more: bool
     ) -> None:
         if not self._allows(scope, admitted.head.authority):
-            raise _RefusedError(421)
+            raise _RefusedError(421, _OTHER_AUTHORITY)
         inner_scope = _inner_scope(scope, admitted.head)
+        stored = False
         try:
             with tempfile.SpooledTemporaryFile(max_size=_SPOOL_MEMORY_LEN, mode="w+b") as spool:
                 await _store_request(admitted.reader, receive, rest, more=more, spool=spool)
+                size = spool.tell()
+                # The engine gives no content-length for a compressed body, and some clients send none. Without this
+                # field, a limit that reads it does nothing, and Flask and Django multipart forms take the body as
+                # empty. Only the end of the body gives the size. If the field is there, the engine compared it with the
+                # body.
+                headers: list[tuple[bytes, bytes]] = inner_scope["headers"]
+                if size and all(name != b"content-length" for name, _ in headers):
+                    headers.append((b"content-length", str(size).encode()))
                 # Only a file on disk needs a worker thread.
-                in_memory = spool.tell() <= _SPOOL_MEMORY_LEN
+                in_memory = size <= _SPOOL_MEMORY_LEN
                 if in_memory:
                     spool.seek(0)
                 else:
                     await run_native(spool.seek, 0)
+                stored = True
                 await self._run_application(
                     inner_scope, admitted.right, receive, send, spooled_body=spool, in_memory=in_memory
                 )
@@ -394,9 +435,13 @@ class HPKEMiddleware:
                     # The close deletes the file, and in the event loop all other calls would wait for it.
                     await run_native(spool.close)
         except ProtocolError as error:
-            raise _RefusedError(400) from error
+            raise _RefusedError(400, error.code) from error
         except OSError as error:
-            raise _RefusedError(503) from error
+            if stored:
+                # The client can have its reply already, so do not send a second one. The host gets the error.
+                raise
+            # The temporary file failed, or the receive of the host raised this.
+            raise _RefusedError(503, "the request body could not be received or stored") from error
 
     async def _run_application(
         self,
@@ -449,15 +494,23 @@ async def _await_application(
                 raise cancel
             # The peer left, for example at the end of an SSE read. This is no fault, and nobody reads a reply.
             return
+        # The app can still work after its reply, for example in a background task of Starlette. Not only "await app":
+        # that passes each cancel of this call on to the app. _run_application cancels it once.
+        # NOTE: asyncio.wait suspends also if the app ended, and a cancel in that time would hide the error of the app.
+        if not app.done():
+            await asyncio.wait((app,))
         await app
         # A cancelled last send can still have reached the host, so the app that handles the cancel ends the call.
         if not sink.end_attempted:
             raise _ResponseCaptureError("application did not send a final body part")
     except Exception as error:
+        if sink.end_attempted:
+            # Not the error itself: the caller takes a ProtocolError as a bad request, and would send a second reply.
+            raise RuntimeError("the app failed at or after the end of its reply") from error
         if sink.outer_start_attempted:
             await sink.abort()
             raise RuntimeError("protected response ended before its last chunk") from error
-        raise _RefusedError(500) from error
+        raise _RefusedError(500, "the app gave no valid reply") from error
 
 
 class _ResponseSink:
@@ -476,28 +529,26 @@ class _ResponseSink:
         self._turn = Turn()
         self._lock = asyncio.Lock()
         self._closed = False
-        self._broken = False
-        # False from the start of a seal until its bytes reached the host. Only then can a cancel lose a chunk.
-        self._resumable = False
+        self._sends_started = 0
+        self._sends_done = 0
         self.complete = False
         self.outer_start_attempted = False
         self.end_attempted = False
 
     async def send(self, message: Message) -> None:
+        # Each send gets a number, and runs only if each one before it ended well. After a cancel or an error, the
+        # message, or a part of it, may not go out. If the reply went on, the client could miss an event, or get two
+        # that are joined, and still get a valid end.
+        # NOTE: a flag that the cancelled task sets is too late. The send in front of it can end in the same turn of the
+        # loop, and its task can then take the lock again before the cancelled task runs.
+        number = self._sends_started
+        self._sends_started += 1
         async with self._lock:
             self._check_open()
-            if self._broken:
+            if self._sends_done != number:
                 raise _ResponseClosedError("protected response is closed")
-            self._resumable = False
-            try:
-                await self._send(message)
-            except asyncio.CancelledError:
-                # A cancel can stop a send after the writer sealed a chunk, and that chunk never goes out.
-                # A later chunk would not open at the client, so this reply cannot continue. It has no last chunk.
-                # A cancel in the host send also ends it: the host can stop before or after it writes the bytes.
-                if not self._resumable:
-                    self._broken = True
-                raise
+            await self._send(message)
+            self._sends_done += 1
 
     def _check_open(self) -> None:
         # The app task ends before the close. A task that the app started can still call send.
@@ -554,20 +605,15 @@ class _ResponseSink:
     ) -> None:
         offset = 0
         while offset < len(chunk):
-            # Nothing of this message went to the host yet, and the next seal has not started. After the first event, a
-            # cancel would lose the rest of the message, or join its held part to the next message.
-            self._resumable = offset == 0
             left = len(chunk) - offset
             if self._sse_held + left <= INLINE_LEN:
                 await self._turn.used(left)
                 offset, sealed = self._seal_events(splitter, writer, chunk, offset, INLINE_LEN)
             else:
-                # A job that has not started when a cancel comes never runs, so the reply can go on.
                 offset, sealed = await run_native(self._seal_events, splitter, writer, chunk, offset, _JOB_LEN)
             if sealed:
                 await self._send_outer(sealed, more_body=True)
         if not more_body:
-            self._resumable = False
             # An event that is not complete goes away, as in each event stream.
             await self._send_outer(writer.finish(), more_body=False)
             self.complete = True
@@ -578,8 +624,7 @@ class _ResponseSink:
     ) -> tuple[int, bytes]:
         """Seal the next events of ``chunk``, up to a cost of about ``limit``. Return the new offset and the bytes."""
         # This runs in the task or in a worker thread. run_native waits for a worker that started, so the task reads
-        # the fields only after the worker wrote them.
-        self._resumable = False
+        # the field only after the worker wrote it.
         sealed: list[bytes] = []
         cost = 0
         while offset < len(chunk) and cost < limit:
@@ -668,8 +713,8 @@ async def _store_request(
 async def _receive_body(receive: Receive) -> tuple[bytes, bool]:
     message = await receive()
     if message["type"] != "http.request":
-        # The client left. Nobody reads this refusal.
-        raise _RefusedError(400)
+        # The client left. Nobody reads this refusal, and the log does not get it.
+        raise _RefusedError(400, None)
     return bytes(message.get("body", b"")), bool(message.get("more_body", False))
 
 
@@ -682,17 +727,33 @@ class _ResponseClosedError(OSError):
 
 
 class _RefusedError(RuntimeError):
-    """The middleware refuses the request: with a plain status, or with a protected reply."""
+    """The middleware refuses the request: with a plain status, or with a protected reply.
 
-    def __init__(self, status: int, reply: bytes | None = None) -> None:
+    ``reason`` is for the log. ``None``: the client left, so there is nothing to log.
+    """
+
+    def __init__(self, status: int, reason: str | None, reply: bytes | None = None) -> None:
         super().__init__(f"request refused with status {status}")
         self.status = status
+        self.reason = reason
         self.reply = reply
 
     @property
     def close_code(self) -> int:
         """The code that closes an outer socket. With no reply, a fault of the server is the reason."""
         return OUTER_FAILED if self.reply is None else OUTER_OK
+
+
+def _log_refusal(refusal: _RefusedError | RefusalError) -> None:
+    """Log a refusal. The text has no ID, URL, or field of the app, but the cause of a server fault can have one."""
+    reason = refusal.code if isinstance(refusal, RefusalError) else refusal.reason
+    if reason is None:
+        return
+    fault = refusal.status >= _SERVER_FAULT_STATUS
+    # Anybody can cause a plain refusal with no PSK, and so fill the log. Python does not show INFO by default.
+    level = logging.ERROR if fault else logging.INFO if refusal.reply is None else logging.WARNING
+    cause = refusal.__cause__ if fault else None
+    _LOGGER.log(level, "refused a call with status %d: %s", refusal.status, reason, exc_info=cause)
 
 
 def _scope_headers(scope: Scope) -> list[tuple[str, str]]:
@@ -705,9 +766,9 @@ def _check_outer_headers(scope: Scope) -> None:
         content_type = _single_header(headers, "content-type")
         content_encoding = _single_header(headers, "content-encoding")
     except (UnicodeError, ValueError) as error:
-        raise _RefusedError(400) from error
+        raise _RefusedError(400, "the outer header fields are not valid") from error
     if media_type(content_type) != REQUEST_MEDIA_TYPE or (content_encoding or "identity").lower() != "identity":
-        raise _RefusedError(415)
+        raise _RefusedError(415, "another content type, or a content coding")
 
 
 def _single_header(fields: Iterable[tuple[str, str]], name: str) -> str | None:

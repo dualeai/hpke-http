@@ -13,11 +13,21 @@ from typing import Any, cast
 
 import httpx
 import pytest
-from starlette.datastructures import UploadFile
+from starlette.datastructures import Headers, UploadFile
 from starlette.requests import Request as StarletteRequest
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from hpke_http import Client, Limits, Method, RequestHead, RequestReader, Response, ResponseReader, ServerKey
+from hpke_http import (
+    Client,
+    Header,
+    Limits,
+    Method,
+    RequestHead,
+    RequestReader,
+    Response,
+    ResponseReader,
+    ServerKey,
+)
 from hpke_http.middleware.fastapi import HPKEMiddleware
 from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.testing import LocalKeys, make_local_keys
@@ -196,6 +206,43 @@ async def test_one_asgi_event_carries_many_upload_chunks() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "size", "sent", "got"),
+    [
+        (Method.POST, 0, None, []),
+        (Method.POST, 0, "0", ["0"]),
+        (Method.GET, 1, None, ["1"]),
+        # The engine keeps the field of an upload under 64 bytes, and drops it from a larger one.
+        (Method.POST, 63, "63", ["63"]),
+        (Method.POST, 64, "64", ["64"]),
+        (Method.POST, 700_000, None, ["700000"]),
+    ],
+)
+async def test_the_app_gets_the_size_of_the_clear_body(
+    method: Method, size: int, sent: str | None, got: list[str]
+) -> None:
+    keys = make_local_keys()
+    # zstd cannot make random bytes shorter, so the middleware stores the largest body in more than one step.
+    clear = os.urandom(size)
+    seen: list[str] = []
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        seen.extend(Headers(scope=scope).getlist("content-length"))
+        assert await StarletteRequest(scope, receive).body() == clear
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    fields = () if sent is None else (Header("content-length", sent),)
+    with Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID) as client:
+        writer, reader, first = client.begin(RequestHead(method, "api.example.test", "/upload", fields))
+    wire = first + writer.push(clear) + writer.finish()
+    parts = [_part(wire[at : at + 64 * 1024], more_body=True) for at in range(0, len(wire), 64 * 1024)]
+    events = await _host_reply(app, keys, [*parts, _part(b"")])
+    assert read_reply(reader, events[1]["body"]) == Response(204)
+    assert seen == got
+
+
+@pytest.mark.asyncio
 async def test_small_upload_parts_go_to_the_reader_together(monkeypatch: pytest.MonkeyPatch, spools: list[Any]) -> None:
     keys = make_local_keys()
     clear = os.urandom(600 * 1024)
@@ -320,7 +367,7 @@ async def test_file_backed_httpx_upload_over_64_mib_over_tls(tmp_path: Path, mon
         output.write(last)
         expected_hash.update(last)
     keys = make_local_keys()
-    seen: list[tuple[str, int, bytes]] = []
+    seen: list[tuple[str, str, int, bytes]] = []
     checked_bytes = 0
     largest_write = 0
     rolled_to_disk = False
@@ -356,7 +403,7 @@ async def test_file_backed_httpx_upload_over_64_mib_over_tls(tmp_path: Path, mon
             while part := await upload.read(64 * 1024):
                 total += len(part)
                 digest.update(part)
-            seen.append((cast(str, form["note"]), total, digest.digest()))
+            seen.append((request.headers["content-length"], cast(str, form["note"]), total, digest.digest()))
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
@@ -376,11 +423,13 @@ async def test_file_backed_httpx_upload_over_64_mib_over_tls(tmp_path: Path, mon
             HPKEAsyncClient(source, PSK, PSK_ID, target_origin="https://api.example.test") as client,
         ):
             with path.open("rb") as upload:
+                # The same request without HPKE. It has another boundary, of the same length.
+                plain = httpx.Request("POST", source.endpoint, data={"note": "one"}, files={"upload": upload})
                 response = await asyncio.wait_for(
                     client.post("https://api.example.test/upload", data={"note": "one"}, files={"upload": upload}), 90
                 )
             assert response.content == b"ok"
-            assert seen == [("one", file_size, expected_hash.digest())]
+            assert seen == [(plain.headers["content-length"], "one", file_size, expected_hash.digest())]
             assert checked_bytes > file_size
             assert 0 < largest_write <= 128 * 1024
             assert rolled_to_disk

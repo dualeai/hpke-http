@@ -17,7 +17,8 @@ A server does these steps:
 4. Compare ``admitted.head.authority`` and ``admitted.head.path`` with your
    policy.
 5. ``admitted.reader`` reads the body. Give the request to the app only after
-   the loop over ``reader.finish()`` ends.
+   the loop over ``reader.finish()`` ends. If the head has no
+   ``content-length`` and the clear body is not empty, add its size.
 6. ``admitted.right`` protects one reply.
 
 Steps 1 to 3 can raise :class:`RefusalError`. It has what you send to the
@@ -747,7 +748,11 @@ class ResponseRight:
 
 
 class Admitted(NamedTuple):
-    """A request that the replay store accepted. Compare the authority and the path of ``head`` with your policy now."""
+    """A request that the replay store accepted. Compare the authority and the path of ``head`` with your policy now.
+
+    ``head`` often has no ``content-length``, for example when the client
+    compressed the body: count the clear bytes.
+    """
 
     head: RequestHead
     reader: RequestReader

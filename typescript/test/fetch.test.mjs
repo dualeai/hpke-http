@@ -1910,3 +1910,93 @@ test("an abort during an upload rejects with its reason and stops the source", {
     endpoint.close();
   }
 });
+
+/**
+ * Make a Fetch function with a server in memory. `reply` gets the right to reply, and gives the outer body.
+ * `outer.signal` is the signal that the transport got with the last call.
+ */
+function fetchInMemory(reply) {
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
+  const outer = {};
+  const endpoint = new HpkeEndpoint("https://api.example.test/protected", {
+    pinnedKey: keys.publicKey,
+    fetch: async (_input, init) => {
+      outer.signal = init.signal;
+      const { right } = openRequest(server, new Uint8Array(await new Response(init.body).arrayBuffer()), PSK);
+      return new Response(reply(right), { headers: { "content-type": RESPONSE_MEDIA_TYPE } });
+    },
+  });
+  const hpkeFetch = createHpkeFetch({ endpoint, psk: PSK, pskId: PSK_ID });
+  const close = () => { hpkeFetch.close(); endpoint.close(); server.close(); };
+  return { hpkeFetch, outer, close };
+}
+
+/** Give an SSE reply with one event. With `end`, the reply then ends. Without it, no more bytes come. */
+function liveReply(right, { end }) {
+  const { first, writer } = right.begin(200, [{ name: "content-type", value: "text/event-stream" }]);
+  const parts = [first, writer.sealEvent(new TextEncoder().encode("data: 1\n\n"))];
+  return new ReadableStream({
+    start(stream) {
+      for (const part of end ? [...parts, writer.finish()] : parts) { stream.enqueue(part); }
+      if (end) { stream.close(); }
+    },
+  });
+}
+
+test("Fetch works in a browser without AbortSignal.any", { timeout: 5000 }, async () => {
+  await initialize();
+  // Chrome before 116, Firefox before 124, and Safari before 17.4 do not have it.
+  const descriptor = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+  delete AbortSignal.any;
+  try {
+    const finite = fetchInMemory((right) => right.protect(200, [], new Uint8Array([7])));
+    const reply = await finite.hpkeFetch("https://api.example.test/items", { method: "POST", body: "small" });
+    assert.deepEqual(new Uint8Array(await reply.arrayBuffer()), new Uint8Array([7]));
+    const reason = new Error("caller stopped the call");
+    await assert.rejects(finite.hpkeFetch("https://api.example.test/items", { signal: AbortSignal.abort(reason) }),
+      (error) => error === reason);
+    finite.close();
+
+    // The caller and close() each stop a live reply, with their own reason.
+    for (const byCaller of [true, false]) {
+      const { hpkeFetch, close } = fetchInMemory((right) => liveReply(right, { end: false }));
+      const controller = new AbortController();
+      const live = await hpkeFetch("https://api.example.test/live", { signal: controller.signal });
+      const reader = live.body.getReader();
+      assert.equal(new TextDecoder().decode((await reader.read()).value), "data: 1\n\n");
+      const next = reader.read();
+      if (byCaller) { controller.abort(reason); } else { hpkeFetch.close(); }
+      await assert.rejects(next, (error) => (byCaller ? error === reason : error.code === "state_consumed"));
+      close();
+    }
+  } finally {
+    Object.defineProperty(AbortSignal, "any", descriptor);
+  }
+});
+
+test("a call that ended no longer follows the signal of the caller or close()", { timeout: 5000 }, async () => {
+  // A client can live for days. A call that still follows its signals after its end stays in memory for that time.
+  // The signal that the transport got shows this from outside.
+  await initialize();
+  const cases = {
+    "finite reply": { reply: (right) => right.protect(200), end: (response) => response.arrayBuffer() },
+    "live reply to its end": { reply: (right) => liveReply(right, { end: true }), end: (response) => response.text() },
+    "live reply that the app cancels": {
+      reply: (right) => liveReply(right, { end: false }), end: (response) => response.body.cancel(),
+    },
+    "transport error": { reply: () => { throw new TypeError("no network"); }, code: "network_error" },
+    "wrong reply": { reply: () => new Uint8Array([1]), code: "malformed_envelope" },
+  };
+  for (const [name, { reply, end, code }] of Object.entries(cases)) {
+    for (const byCaller of [true, false]) {
+      const { hpkeFetch, outer, close } = fetchInMemory(reply);
+      const controller = new AbortController();
+      const call = hpkeFetch("https://api.example.test/items", { signal: controller.signal });
+      if (code === undefined) { await end(await call); } else { await assert.rejects(call, { code }); }
+      if (byCaller) { controller.abort(); } else { hpkeFetch.close(); }
+      assert.equal(outer.signal.aborted, false, name);
+      close();
+    }
+  }
+});

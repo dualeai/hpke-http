@@ -97,7 +97,8 @@ export class HpkeErrorEvent extends Event {
  * - `send` takes text, `ArrayBuffer`, and views, but no `Blob`.
  * - `bufferedAmount` counts the encrypted bytes.
  * - The constructor and `close` throw an `HpkeError` for a wrong URL, subprotocol, code, or reason.
- * - The class adds no `Origin` and no cookies to the request that the app gets: give an `origin` in `headers`.
+ * - The class adds no `Origin` and no cookies to the request that the app gets: give an `origin` in `headers`. In a
+ *   browser, the outer WebSocket can still carry both, and a proxy can read them.
  * - If the app chooses none of the subprotocols, the socket still opens, with an empty `protocol`.
  *
  * The class answers and sends pings itself. It does not connect again. A server ends a socket with the code 1001

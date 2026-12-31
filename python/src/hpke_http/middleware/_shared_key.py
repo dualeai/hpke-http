@@ -6,10 +6,16 @@ import asyncio
 import math
 import time
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import Any
 
+from hpke_http.middleware._native_async import cancel_and_wait
 from hpke_http.protocol import ServerKey, StateError
 from hpke_http.transport import TransportError
+
+# The key GET that this code runs in. A task that the GET starts has it too, which asyncio.current_task() does not show.
+_get_around: ContextVar[asyncio.Task[Any] | None] = ContextVar("hpke_http_key_get", default=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,16 +96,19 @@ class SharedKey:
             self._task = task
         # A cancel of this caller ends its wait only. Only aclose() cancels the GET.
         await asyncio.wait((task,))
-        if task.cancelled():
+        # A GET can ignore its cancel, and then give a key or an error of its own. After a close, neither counts.
+        if self._closed or task.cancelled():
             raise StateError("endpoint is closed")
         return task.result()
 
     async def _load(self) -> KeyLease:
+        _get_around.set(asyncio.current_task())
         started_monotonic = time.monotonic()
         started_wall = time.time()
         try:
             try:
-                server_key = await asyncio.wait_for(self._fetch(), self._get_timeout_s)
+                async with asyncio.timeout(self._get_timeout_s):
+                    server_key = await self._fetch()
             except TimeoutError as error:
                 raise TimeoutError("key GET timed out") from error
             key = KeyLease(server_key, started_monotonic, started_wall)
@@ -112,17 +121,29 @@ class SharedKey:
                 self._task = None
 
     async def aclose(self) -> None:
-        """Stop new callers and the source-owned GET task."""
+        """Stop new callers, cancel the GET, and wait until the GET ends.
+
+        A cancel of this close does not end the wait. A GET that does not end gets a second cancel at its time limit,
+        if the limit comes in a later loop turn than the close. A close inside the GET neither waits for it nor
+        cancels it.
+        """
         self.check_loop()
         if self._closed:
             return
         self._closed = True
         self._key = None
         task = self._task
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            self._task = None
+        if task is None:
+            return
+        if _get_around.get() is task:
+            # A custom HTTP transport closes the endpoint inside the GET. A wait for the GET would not end. A cancel
+            # would stop the close of the HTTP client, which comes next, and leave connections open.
+            return
+        # A cancel of this close must not cancel the GET again: that would stop its cleanup.
+        cancel = await cancel_and_wait(task)
+        self._task = None
+        if cancel is not None:
+            raise cancel
 
 
 __all__ = ["KeyLease", "SharedKey"]

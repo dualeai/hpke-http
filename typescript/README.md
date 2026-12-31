@@ -44,7 +44,7 @@ version 6 cannot talk to it.
 | Runtime | Import from |
 | --- | --- |
 | Node.js 24 and 26 on Linux (glibc or musl) and macOS, x64 and arm64 | `@dualeai/hpke-http/node` |
-| Browser with WebAssembly, Fetch, Web Crypto, Web Streams, and WebSocket | `@dualeai/hpke-http/browser` |
+| Browsers: Chrome 100, Edge 100, Firefox 97, Safari 15.4, or later | `@dualeai/hpke-http/browser` |
 
 - Import from one of these two paths: the package has no root export.
 - Use `import`, not `require()`: the package is an ES module only.
@@ -139,7 +139,7 @@ Use `Blob`, `FormData`, or a body stream. `maxBodyLength` and `maxRequestBytes` 
 | Runtime | Body | How it goes out |
 | --- | --- | --- |
 | Browser | Up to `maxBodyLength` | From memory. Works over HTTP/1.1. |
-| Browser | Larger, up to `maxRequestBytes` | As a stream. Needs Fetch stream support and HTTP/2 or HTTP/3: [Chrome refuses request streams over HTTP/1.1](https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests). |
+| Browser | Larger, up to `maxRequestBytes` | As a stream. Needs Fetch stream support, as in Chrome 105 or Firefox 162: without it, the call fails with `request_too_large`. Needs HTTP/2 or HTTP/3 too: [Chrome refuses request streams over HTTP/1.1](https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests). |
 | Node.js | Up to `maxRequestBytes` | As a stream |
 
 For a `ReadableStream` body, pass `duplex: "half"`. If your DOM `RequestInit` type
@@ -185,6 +185,8 @@ try {
   after the last blank line for the next part.
 - A later read can fail after earlier parts reached your app. Only a read to the
   end proves that the reply is complete.
+- Read the body to its end, or cancel it, as here. A reply that you drop stays in memory
+  until an abort of its `signal` or `hpkeFetch.close()`.
 - To continue after the stream ends or fails, send a new request: the package does
   not reconnect. The `EventSource` of the browser cannot send a protected call.
 
@@ -215,7 +217,9 @@ the platform:
 
 - The second argument can have `headers` next to `protocols`.
 - The class adds no `Origin` and no cookies to the request that your app gets. If your app
-  checks `Origin`, give `headers: { origin: location.origin }`.
+  checks `Origin`, give `headers: { origin: location.origin }`. In a browser, the outer
+  WebSocket can still carry both, and a proxy can read them: see [what observers can
+  see](https://github.com/dualeai/hpke-http/blob/main/README.md#what-observers-can-see).
 - If the app chooses none of your subprotocols, the socket still opens, with an empty
   `protocol`.
 - The `error` event says what failed. If the app refuses the socket, `error.code` is
@@ -313,6 +317,10 @@ For your own transport, `await endpoint.getKey(signal)` returns an `HpkeKeyLease
 | Key GET | `getTimeoutMs` of `HpkeEndpoint` | 10 seconds | `DOMException` named `TimeoutError` |
 | Whole Fetch call, with each later read of an SSE reply | `signal`, as in the [pinned key example](#pinned-keys) | Only the limits of the platform: Node.js ends a call after 5 minutes with no reply data, also in an SSE reply. | The reason of your `signal`, or `network_error` for a limit of the platform |
 | Opening of a WebSocket | `openTimeoutMs` of `createHpkeWebSocket` | 30 seconds, from the end of the key GET to the answer of the app | `error` event with a `DOMException` named `TimeoutError` |
+
+`AbortSignal.timeout()` is newer than some browsers that this package supports: it needs
+Chrome 103, Firefox 100, or Safari 16, and before Chrome 124 its error is an `AbortError`.
+For an older browser, use an `AbortController` with `setTimeout`.
 
 ### Cleanup and retries
 
@@ -481,8 +489,13 @@ async function handlePost(body: Uint8Array): Promise<void> {
 - **Replay ID:** keep it until `retainUntil`, a Unix time in seconds, plus the largest
   clock difference between your workers and the store. If the store fails, send
   `authenticated.refuse(503)`.
+- **Body size:** if `head` has no `content-length` and the clear body is not empty, give your
+  app its size. The engine drops the field of a compressed body, and some clients send none.
 - **Refusal:** if `reply` is `undefined`, send a plain reply with `status` and no body.
   If not, send `reply` as a protected reply.
+- **Log:** write the `status` and the `code` of each `RefusalError` to your log, and also
+  your own 400, 421, and 503. A proxy sees status 200 for each protected refusal, and only
+  the close code for a WebSocket. Do not send the `code`.
 - **Protected reply:** send status 200, the content type `RESPONSE_MEDIA_TYPE`,
   `Cache-Control: no-store, no-transform`, and `Incremental: ?1`.
 - **Browsers:** set up [CORS](#browser-cors).

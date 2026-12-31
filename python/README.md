@@ -13,7 +13,7 @@ remembers each request, so that the server refuses a copy.
 
 - Call with async HTTPX or aiohttp: send JSON, forms, files, or byte streams, and read
   complete replies or live server-sent events (SSE).
-- Protect a FastAPI or Starlette app with `HPKEMiddleware`. Your app gets a request
+- Protect a FastAPI or Starlette app with `HPKEMiddleware`. Your app gets a protected request
   only after the whole request passes its checks. The browser and Node.js clients of the
   [TypeScript package](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md)
   can call it too.
@@ -176,7 +176,10 @@ the middleware does not check the signature or the end date of the record.
 
 Calls and WebSockets on paths other than `transport_path` reach your app **without**
 HPKE. Your app cannot tell them from protected ones: it gets no PSK ID and no mark of
-HPKE. So if your routes must use HPKE, refuse those calls before `protected_app`.
+HPKE. So if your routes must use HPKE, refuse both before `protected_app`. Do this in an ASGI
+middleware that looks at the scope types `http` and `websocket`: `BaseHTTPMiddleware` does not
+see WebSockets.
+
 The PSK authenticates the client; your app still decides which actions to allow.
 
 ### Callbacks
@@ -192,9 +195,13 @@ You supply two functions. Both can be async:
   store, even across restarts. If the store fails, raise an error. Each result other than
   `True` also refuses the request.
 
-If `resolve_psk` raises another error, or `admit_replay` raises any error, the client
-gets a 503: see
+If `resolve_psk` raises another error, or `admit_replay` raises any error, the middleware
+refuses the call with 503, and the logger `hpke_http` gets the error. A proxy sees only a
+failed `resolve_psk`, as this 503 or as the close code 1011 of a WebSocket: see
 [refusals](https://github.com/dualeai/hpke-http/blob/main/README.md#refusals-of-the-server).
+
+A `KeyError` and an `IndexError` are kinds of `LookupError`. So if a fault in your
+`resolve_psk` raises one, the client gets a 422, and the log does not have your error.
 
 ### Routing and server setup
 
@@ -212,6 +219,11 @@ Rules for your app:
 - Compression: use no HTTP compression in the app or around the middleware. The
   middleware answers 500 to an app reply with a `Content-Encoding`, and the clients
   refuse an outer reply with one.
+- Sessions and authentication: put their middleware in `app`, not around `protected_app`.
+  There, it reads the outer request, which a proxy can change, and your app gets its result,
+  such as `scope["session"]`, for a protected call too. The clients [keep no
+  cookies](https://github.com/dualeai/hpke-http/blob/main/README.md#supported-http-behavior):
+  use a bearer token in place of a session cookie.
 - Shutdown: if your server or your app does not use lifespan events, call
   `protected_app.close()`.
 
@@ -219,8 +231,16 @@ Rules for your app:
 
 Add the route to `app`, not to `protected_app`. Return status 200 and
 `Content-Type: text/event-stream`. End each event with a blank line: the middleware drops
-an incomplete last event. Do not cancel a `send`, for example with a timeout: the reply
-can then be cut, and the client gets an error.
+an incomplete last event.
+
+Do not cancel a `send`, for example with a timeout or when you stop a ping task: its events
+can be lost. After a cancelled or failed `send`, each later one raises `OSError`. Let this
+error end your route: the client gets an error only when the route ends. The middleware cannot
+see a cancel that comes before the `send` starts.
+
+Put no `BaseHTTPMiddleware` around an SSE route, and no `@app.middleware("http")` of FastAPI,
+which uses it. It hides a cancelled `send` and an error of your route from `HPKEMiddleware`,
+so the client can miss events and still get a valid end.
 
 ```python
 from starlette.responses import StreamingResponse
@@ -264,7 +284,8 @@ uvicorn service:protected_app --ws-max-size 67485 --ws-per-message-deflate false
 - Refuse a socket before `accept()`: `close()` gives the client a 403, and
   `send_denial_response()` gives it your whole reply.
 - When your route returns, the socket ends with code 1000. When it raises an error, the
-  code is 1011, and the ASGI server logs the error.
+  code is 1011, or the client gets a 500 if you did not call `accept()` yet. The ASGI server
+  logs the error.
 - If the connection is lost, or the client breaks the protocol, your route gets code 1006,
   and the middleware writes no log. It does not cancel the route.
 - The middleware ends a socket with code 1001 before it is one hour old, so that no key
@@ -274,7 +295,10 @@ uvicorn service:protected_app --ws-max-size 67485 --ws-per-message-deflate false
 - The two callbacks run once for each socket, with its outer WebSocket scope.
 - A proxy must pass WebSockets on `transport_path`. Set its idle timeout to more than 20
   seconds: each side sends a ping after 20 quiet seconds.
-- CORS does not cover WebSockets. Only a client with a PSK can open one.
+- CORS does not cover WebSockets. Only a client with a PSK can open a protected one. Anybody
+  can open a clear one on another path, also a page of any web site in the browser of your
+  user. [Before `protected_app`](#protect-an-asgi-app), refuse it, or check the user and the
+  `Origin`.
 
 ### Browser CORS
 
@@ -520,8 +544,14 @@ whole: a finite reply, an SSE event, a received WebSocket message, or the reques
 The middleware keeps a checked upload in memory up to 256 KiB. A larger upload goes
 to a temporary file, which holds clear bytes. While an upload arrives, the middleware
 also holds up to 256 KiB of its encrypted bytes. A large ASGI body chunk can still use
-more memory. Your app gets the upload in messages of up to 256 KiB. The limits of your
-app for forms, files, and replies still apply.
+more memory. Your app gets the upload in messages of up to 256 KiB. If the body is not
+empty, your app gets its clear size in `Content-Length`, also if the client sent none.
+
+The limits of your app for forms, files, and replies still apply, but your app runs only
+after the whole upload arrived. To refuse a large upload before its end, set
+`max_request_bytes` on the server. The middleware then stores no more, and the client gets
+a 400, or raises `limit_exceeded` itself if it has the same limit. Over HTTP/1.1, HTTPX
+sends the whole upload before it reads the 400.
 
 ## Low-level API
 
@@ -617,8 +647,13 @@ async def handle_post(body):
   gets the same refusal as for a wrong PSK.
 - **Replay ID:** keep it until `retain_until` plus the largest clock difference between
   your workers and the store. If the store fails, send `authenticated.refuse(503)`.
+- **Body size:** if `head` has no `content-length` and the clear body is not empty, give your
+  app its size. The engine drops the field of a compressed body, and some clients send none.
 - **Refusal:** if `reply` is `None`, send a plain reply with `status` and no body. If
   not, send `reply` as a protected reply.
+- **Log:** write the `status` and the `code` of each `RefusalError` to your log, and also
+  your own 400, 421, and 503. A proxy sees status 200 for each protected refusal. Do not
+  send the `code`.
 - **Protected reply:** send status 200, the content type `hpke_http.RESPONSE_MEDIA_TYPE`,
   `Cache-Control: no-store, no-transform`, and `Incremental: ?1`.
 

@@ -26,7 +26,7 @@ As with HTTPS, message sizes, timing, and IP addresses stay visible: see
   signed, or a key that you ship in the client (a **pinned key**).
 - A proxy cannot give one call the reply of another, and your replay store refuses a
   copy of an earlier request.
-- Your app runs only after the whole request passes its checks.
+- Your app gets a protected request only after the whole request passes its checks.
 - Send JSON, forms, files, and byte streams. Read complete replies, or live
   server-sent events (SSE) as they arrive, each part checked. Open WebSockets.
 
@@ -54,7 +54,8 @@ Each package also has the low-level `Client` and `Server` API for your own HTTP 
   [limit table](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits).
 - Credentials and redirects: send app authorization, such as a bearer token, in the
   app headers. The adapters keep no cookies and do not follow redirects: you get the
-  3xx reply.
+  3xx reply. But the outer WebSocket of a browser can send and store cookies: see [what
+  observers can see](#what-observers-can-see).
 
 ### Size and CPU cost
 
@@ -86,8 +87,10 @@ Observers can also learn this:
 
 - DNS or TLS settings can show the hostname.
 - Browsers add outer headers of their own, such as `Origin` and `User-Agent`. The
-  Fetch function sends no outer credentials and no referrer, but the outer WebSocket of a
-  browser can carry the cookies of the endpoint host.
+  Fetch function sends no outer credentials and no referrer. But the outer WebSocket of a
+  browser can carry the cookies of the endpoint host, also `HttpOnly` ones, and the browser
+  can store those that the outer reply sets. No option turns this off: to prevent it, use an
+  endpoint host that gets no cookies.
 - A PSK ID that never changes lets a proxy link the calls of one client.
 
 ## Protection limits
@@ -227,9 +230,10 @@ These rules are for each server, in any language:
   passes its checks and the HTTP body ends. Check the app's host, port, and path
   before the call. The Python middleware does all of this except the path check:
   the routes of your app decide on the path.
-- **Clear calls:** decide which routes accept calls without HPKE. Enforce HTTPS and
-  the permissions of each route. The Python middleware gives your app no mark of
-  HPKE, so refuse clear calls before the middleware.
+- **Clear calls and WebSockets:** decide which routes accept them without HPKE. Enforce
+  HTTPS and the permissions of each route. The Python middleware gives your app no mark of
+  HPKE, so refuse the others [before the
+  middleware](https://github.com/dualeai/hpke-http/blob/main/python/README.md#protect-an-asgi-app).
 - **Shared keys:** if two endpoints share keys or PSKs, add your own routing rules.
   The encryption does not cover the endpoint URL, so a request for one endpoint can
   pass the checks of the other.
@@ -241,13 +245,22 @@ These rules are for each server, in any language:
     `Incremental: ?1`, which asks a proxy not to buffer. Not every proxy obeys it, and one
     can refuse the call with 429 or 501.
   - For WebSockets, pass the upgrade, and set an idle timeout of more than 20 seconds.
+  - A proxy sees status 200 for each encrypted reply, also for a 4xx or 5xx of your app or a
+    [refusal](#refusals-of-the-server). So count these errors on the server or in the client.
 - **App checks:** a proxy cannot check the encrypted path, headers, or body: check them
   in the app.
-- **Resources:** limit concurrent uploads, time, and temporary disk use. In the Rust
+- **Resources:** limit open connections, concurrent uploads, time, and temporary disk use. A
+  client with no PSK can hold an outer WebSocket for 10 seconds, plus the close timeout of
+  your server. The library sets no time limit for an outer POST. In the Rust
   engine of the library, an open upload from a client of this library holds about 0.6 MB
   of server memory, but a client with other code can make it hold about 9 MB. An open SSE
   reply with small events holds about 1 KB. See the [upload storage of the Python
   middleware](https://github.com/dualeai/hpke-http/blob/main/python/README.md#limits-and-upload-storage).
+  - The outer POST often has no `Content-Length`, and the app body in it can be compressed:
+    5 KB can hold 64 MiB of clear data. So a limit on the outer body does not limit the
+    clear body. Set the [request body
+    limit](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits)
+    of the library on the server: it is 1 GiB by default.
 
 ### Retry safety
 
@@ -384,8 +397,8 @@ on the installed record and on the [saved body of GET](#watch-the-end-date):
 
 ### Refusals of the server
 
-The tables below are for the Python middleware. A proxy can return its own outer status.
-The middleware writes no log for a refusal: log errors in your callbacks.
+The tables below are for the Python middleware, which also [logs its
+refusals](#log-of-the-refusals). A proxy can return its own outer status.
 
 A server cannot encrypt a reply before it has decrypted the start of the request. So these
 refusals have a plain outer status and no body, and the client raises `outer_status`:
@@ -398,20 +411,25 @@ refusals have a plain outer status and no body, and the client raises `outer_sta
 | 422 | The server cannot decrypt the start. The server gives the same 422 for an unknown PSK ID, a wrong PSK, a wrong or unknown server key, and changed bytes: the reply does not say which check failed. Check the PSK and its ID, and that the server still accepts the key. |
 | 503 | The PSK callback failed, or gave a PSK that has less than 32 bytes or equals its ID. Or the clock or the random source of the server failed, or the middleware is closed. |
 
-Each later refusal is an encrypted reply with no app fields. Your code gets it as a
+Each later refusal is an encrypted reply with no app fields, inside an outer reply with
+status 200. So a proxy and the access log of your ASGI server do not show it: only the
+[log of the middleware](#log-of-the-refusals) and the client do. Your code gets it as a
 normal reply, so it looks like a reply of your app with the same status:
 
 | Status of the reply | Cause and check |
 | --- | --- |
 | 400 | The request is over a limit, was cut, or has a field that is not valid. Check the limits of both sides. |
-| 400 with an `application/problem+json` body | The clock of the client or the server is wrong. |
+| 400 with an `application/problem+json` body | The clock of the client or the server is wrong, or somebody sent an old request again. |
 | 409 | The replay callback did not accept the request, or answered too late. |
 | 421 | The host and port of the app URL are not those of `expected_authority`. If you did not set it, the middleware compares them with the `Host` header that it gets: check if a proxy changes it. |
 | 500 | The app sent no valid reply. For example, the reply is over `max_body_len`, has a `Content-Encoding`, is SSE with a status other than 200, or refuses a WebSocket with more than 64 KiB. |
 | 503 | The replay callback, the temporary storage, or the clock of the server failed. |
 
-A WebSocket has the same encrypted refusals. If the server cannot read or decrypt the
-start, it closes the outer WebSocket with a code, and the client raises `outer_closed`:
+A WebSocket has the same encrypted refusals. A proxy sees the outer status 101 (200 on
+HTTP/2 and HTTP/3) for each open WebSocket, also for one that the server or your app then
+refuses. After an encrypted refusal, the outer close code is 1000, as after a normal end.
+If the server cannot read or decrypt the start, it closes the outer WebSocket with another
+code, and the client raises `outer_closed`:
 
 | Close code | Cause and check |
 | --- | --- |
@@ -423,6 +441,27 @@ start, it closes the outer WebSocket with a code, and the client raises `outer_c
 The middleware refuses the outer WebSocket itself with status 400 if the URL has a query
 or the subprotocol is lost, and with 503 if the middleware is closed. Some ASGI servers
 send 403 in place of both.
+
+#### Log of the refusals
+
+The Python logger `hpke_http` gets a record for each refusal of the middleware, with its
+reason. The text of the record has no URL and no ID:
+
+| Level | Refusal |
+| --- | --- |
+| `ERROR` | 500 and 503. If an error of your app, your callback, or the storage is the cause, the record has it. This error can hold clear data, a URL, or an ID. |
+| `WARNING` | Each other encrypted refusal. A proxy can cause many of them: it can send an old request again. |
+| `INFO` | Each other refusal that is not encrypted, also the close codes 4400, 4408, and 4422. A client with no PSK can cause many of them. |
+
+Python shows only `WARNING` and `ERROR` by default. To see `INFO` too, call
+`logging.basicConfig()` and `logging.getLogger("hpke_http").setLevel(logging.INFO)`.
+
+This logger gets no record in these cases:
+
+- The error goes to your ASGI server, which logs it. Examples: a WebSocket route raises an
+  error, your app or callback raises `CancelledError`, or an HTTP route of Starlette or
+  FastAPI fails, because they send their own 500 and then raise the error again.
+- The client left, or it sent a WebSocket message before the answer of your route.
 
 ## Technical details
 

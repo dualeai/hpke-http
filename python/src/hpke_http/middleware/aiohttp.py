@@ -44,7 +44,7 @@ from hpke_http.middleware._client import (
 )
 from hpke_http.middleware._discovery import start
 from hpke_http.middleware._exchange import CheckedStream
-from hpke_http.middleware._native_async import INLINE_LEN
+from hpke_http.middleware._native_async import INLINE_LEN, cancel_and_wait
 from hpke_http.middleware._socket import OUTER_OK, SocketCore
 from hpke_http.protocol import (
     DEFAULT_LIMITS,
@@ -635,8 +635,10 @@ async def _request_chunks(
             if held:
                 yield b"".join(held)
         finally:
-            producer.cancel()
-            await asyncio.gather(producer, return_exceptions=True)
+            # aiohttp cancels its upload task at an early reply, and again when the reply of stream() or the endpoint
+            # closes. The second cancel must not stop the cleanup of the source.
+            if (cancel := await cancel_and_wait(producer)) is not None:
+                raise cancel
     elif isinstance(source, bytes):
         yield source
     else:

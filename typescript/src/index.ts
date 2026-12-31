@@ -457,7 +457,8 @@ export class Client {
    * Each call gives other bytes. To send a request again, call `protect` again; do not send the same bytes again.
    *
    * @throws {@link HpkeError} with `expired_key`, `unsupported_method`,
-   * `invalid_configuration` for an invalid field, or `limit_exceeded`.
+   * `invalid_configuration` for an invalid field or a body that does not have the size in `content-length`, or
+   * `limit_exceeded`.
    */
   public protect(
     head: RequestHead,
@@ -813,7 +814,10 @@ export class Authenticated {
 
 /** A request that the replay store accepted. Compare the authority and the path of `head` with your policy now. */
 export interface Admitted {
-  /** Checked head. Its first field is the `date` of the client. */
+  /**
+   * Checked head. Its first field is the `date` of the client. It often has no `content-length`, for example when the
+   * client compressed the body: count the clear bytes.
+   */
   readonly head: RequestHead & Required<Pick<RequestHead, "headers">>;
   /** Reads the body. */
   readonly reader: RequestReader;

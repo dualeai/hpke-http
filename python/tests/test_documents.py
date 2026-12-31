@@ -140,8 +140,10 @@ def test_each_number_in_the_text_is_that_of_the_code() -> None:
             f"at least {psk} bytes of entropy",
             f"1 to {psk_id} bytes",
             f"did not come within {start} seconds",
+            f"hold an outer WebSocket for {start} seconds",
             f"idle timeout of more than {ping} seconds",
             "lives at most one hour",
+            f"it is {Limits().max_request_bytes >> 30} GiB by default",
         ),
         "PROTOCOL.md": (
             f"`t > now + {skew}`, or `now >= t + {late}`",
