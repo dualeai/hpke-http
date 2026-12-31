@@ -29,7 +29,7 @@ PSK_ID = b"browser-tenant"
 
 
 class Probe:
-    """Count outer GET, preflight, and POST requests in this test only."""
+    """Count outer GET, preflight, and POST requests, and look for outer credentials, in this test only."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -37,19 +37,24 @@ class Probe:
         self.preflight = 0
         self.protected_post = 0
         self.bad_get = 0
-        self.key_get_had_credentials = False
+        self.fetch_had_credentials = False
+        # serve_socket refuses a cookie inside. That proves something only if there was one outside.
+        self.socket_had_cookie = False
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         add_identity = (
             scope["type"] == "http" and scope.get("path") == "/protected" and scope.get("method") in {"GET", "POST"}
         )
+        names = {name.lower() for name, _value in scope.get("headers", [])}
+        if scope["type"] == "websocket":
+            self.socket_had_cookie |= b"cookie" in names
         if scope["type"] == "http":
             method = scope.get("method")
             path = scope.get("path")
+            if path == "/protected":
+                self.fetch_had_credentials |= b"authorization" in names or b"cookie" in names
             if path == "/protected" and method == "GET" and not scope.get("query_string"):
                 self.key_get += 1
-                names = {name.lower() for name, _value in scope.get("headers", [])}
-                self.key_get_had_credentials |= "authorization" in names or "cookie" in names
             elif path == "/protected" and method == "OPTIONS":
                 self.preflight += 1
             elif path == "/protected" and method == "POST":
@@ -85,8 +90,9 @@ def write_certificate(key_path: Path, cert_path: Path) -> None:
 
 
 async def serve_socket(websocket: WebSocket) -> None:
-    """Send each message back."""
-    if websocket.url.path != "/live" or websocket.headers.get("authorization") != "Bearer inner-only":
+    """Send each message back. The outer cookies must not be in the headers of the app."""
+    bearer = websocket.headers.get("authorization")
+    if websocket.url.path != "/live" or bearer != "Bearer inner-only" or "cookie" in websocket.headers:
         await websocket.close()
         return
     await websocket.accept(subprotocol=websocket.scope["subprotocols"][0])
@@ -111,7 +117,8 @@ async def main(directory: Path) -> None:
                     "preflight": probe.preflight,
                     "protected_post": probe.protected_post,
                     "bad_get": probe.bad_get,
-                    "key_get_had_credentials": probe.key_get_had_credentials,
+                    "fetch_had_credentials": probe.fetch_had_credentials,
+                    "socket_had_cookie": probe.socket_had_cookie,
                 }
             ).encode()
             status = 200
@@ -162,7 +169,8 @@ async def main(directory: Path) -> None:
         allow_methods=["GET", "POST"],
         allow_headers=["*"],
         expose_headers=["content-encoding"],
-        allow_credentials=False,
+        # Fetch must send no cookie. If it does, the call must still pass CORS, so that the page can report it.
+        allow_credentials=True,
     )
     probe = Probe(cors)
     config = uvicorn.Config(
