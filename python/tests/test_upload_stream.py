@@ -309,10 +309,13 @@ async def test_spool_write_error_never_calls_app(monkeypatch: pytest.MonkeyPatch
 
 
 @pytest.mark.asyncio
-async def test_stream_host_rejects_upload_limit_before_app() -> None:
+async def test_the_limit_refuses_an_upload_before_its_end() -> None:
+    # A client can send without end. No message comes after these, so a middleware that waits for one never answers.
     keys = make_local_keys()
-    first, data, end, reader = _upload(keys, b"four")
-    events = await _host_reply(_app_must_not_run, keys, [_part(first + data + end)], limits=Limits(max_request_bytes=3))
+    first, data, _, reader = _upload(keys, os.urandom(512 * 1024))
+    parts = [data[at : at + 64 * 1024] for at in range(0, len(data), 64 * 1024)]
+    upload = [_part(part, more_body=True) for part in (first, *parts)]
+    events = await _host_reply(_app_must_not_run, keys, upload, limits=Limits(max_request_bytes=64 * 1024))
     assert read_reply(reader, events[1]["body"]) == Response(400)
 
 
