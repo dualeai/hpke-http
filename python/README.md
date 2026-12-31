@@ -174,6 +174,12 @@ From your monitoring, run `python -m hpke_http.keys show` on the live record, as
 [change or replace a key](https://github.com/dualeai/hpke-http/blob/main/README.md#change-or-replace-a-key):
 the middleware does not check the signature or the end date of the record.
 
+If a middleware around `protected_app` runs it in a task of its own, start that task in
+`anyio.create_task_group()`, and not with `asyncio.create_task()` or `asyncio.TaskGroup`. If not,
+a time limit from anyio around it, such as `anyio.fail_after()`, can keep one processor busy
+until your route ends. The group raises an error of your app inside an `ExceptionGroup`, so an
+exception handler around it does not see the error itself.
+
 Calls and WebSockets on paths other than `transport_path` reach your app **without**
 HPKE. Your app cannot tell them from protected ones: it gets no PSK ID and no mark of
 HPKE. So if your routes must use HPKE, refuse both before `protected_app`. Do this in an ASGI
@@ -503,6 +509,11 @@ For your own transport, `await endpoint.get_key()` returns a `hpke_http.middlewa
 | Live reply of `stream()` | `timeout` of the call, as in the SSE examples | No read timeout, and with aiohttp no total timeout | `TransportError` with `network_error` |
 | Opening of a WebSocket | `open_timeout_s` of `ws_connect()` | 30 seconds, from the end of the key GET to the answer of the app | `TimeoutError` |
 | Whole call | Your own deadline, such as `asyncio.wait_for()` | None | The error of your deadline |
+
+Do not put a time limit from anyio, such as `anyio.fail_after()`, around `asyncio.gather()`,
+`asyncio.TaskGroup`, or an `await` of a task. It can keep one processor busy until all the
+calls inside end. With `asyncio.gather()`, a `CancelledError` can also get past the limit and
+end your task. Use `anyio.create_task_group()`, or put the limit inside each call.
 
 ### Cleanup and retries
 

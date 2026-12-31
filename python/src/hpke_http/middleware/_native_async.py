@@ -122,8 +122,9 @@ async def _wait_all(futures: Collection[asyncio.Future[Any]], *, cancelled: bool
     job: the median end of a cancelled call was 33 ms, and 0.6 ms with the shield.
     The first wait has no shield, because the shield would also keep the first cancel of the scope out. A plain cancel
     of the task goes through the shield, so the caller needs its loop in both cases.
-    NOTE: The shield covers this task only. If the scope is around an asyncio.gather or a task that waits for this one,
-    anyio still cancels that outer task on each loop turn.
+    NOTE: The shield covers this task only. If the scope is around an asyncio.gather, an asyncio.TaskGroup, or a task
+    that waits for this one, anyio can still run on each loop turn until this wait ends. No code in this task can stop
+    that.
     Source: https://anyio.readthedocs.io/en/stable/cancellation.html#differences-between-asyncio-and-anyio-cancellation-semantics
     """
     with _shielded() if cancelled else nullcontext():
