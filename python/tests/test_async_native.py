@@ -1,9 +1,11 @@
-"""run_native waits for its worker thread on a cancel, and a job that has not started never runs."""
+"""A cancel waits for the worker thread or the task, and a job that has not started never runs."""
 
 from __future__ import annotations
 
 import asyncio
 import gc
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from threading import Event
@@ -11,7 +13,8 @@ from typing import Any
 
 import pytest
 
-from hpke_http.middleware._native_async import run_native
+from hpke_http.middleware._native_async import cancel_and_wait, run_native
+from tests.cancelled_call import CancelledCall, Canceller, SlowEnd, with_each_canceller
 
 
 @pytest.mark.asyncio
@@ -162,6 +165,67 @@ async def test_a_worker_error_after_a_cancel_is_dropped_and_never_logged() -> No
     finally:
         loop.set_exception_handler(previous)
     assert logged == []
+
+
+@with_each_canceller
+@pytest.mark.asyncio
+async def test_a_cancelled_run_native_waits_and_lets_the_loop_sleep(canceller: Canceller) -> None:
+    started = Event()
+    release = Event()
+
+    def native_work() -> None:
+        started.set()
+        assert release.wait(timeout=3)
+
+    call = CancelledCall(run_native(native_work))
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        await call.cancel(canceller)
+    finally:
+        release.set()
+    assert await call.was_cancelled()
+
+
+@with_each_canceller
+@pytest.mark.asyncio
+async def test_cancel_and_wait_sends_one_cancel_and_lets_the_loop_sleep(canceller: Canceller) -> None:
+    work = SlowEnd()
+    working = asyncio.create_task(work.wait())
+    await asyncio.wait_for(work.started.wait(), 1)
+    call = CancelledCall(cancel_and_wait(working))
+    await asyncio.wait_for(work.cancelled.wait(), 1)
+    await call.cancel(canceller)
+    work.release.set()
+    # It returns the cancel, so that its caller can raise it after a cleanup.
+    assert isinstance(await asyncio.wait_for(call.task, 1), asyncio.CancelledError)
+    assert work.cleaned_up
+
+
+_NO_ANYIO = """
+import asyncio, sys, threading
+sys.modules["anyio"] = None  # from here, an import of anyio fails
+import hpke_http.middleware.aiohttp
+from hpke_http.middleware._native_async import run_native
+
+async def main():
+    started, release = threading.Event(), threading.Event()
+    task = asyncio.create_task(run_native(lambda: (started.set(), release.wait(3))))
+    assert await asyncio.to_thread(started.wait, 1)
+    for _ in range(2):  # the second cancel comes in the wait that has the shield if there is anyio
+        task.cancel()
+        await asyncio.sleep(0)
+    assert not task.done()
+    release.set()
+    await asyncio.wait({task}, timeout=3)
+    assert task.cancelled()
+
+asyncio.run(main())
+"""
+
+
+def test_the_aiohttp_client_and_its_waits_need_no_anyio() -> None:
+    # In a process of its own, because the tests import anyio.
+    subprocess.run([sys.executable, "-c", _NO_ANYIO], check=True, timeout=30)
 
 
 class _SlowStart(ThreadPoolExecutor):

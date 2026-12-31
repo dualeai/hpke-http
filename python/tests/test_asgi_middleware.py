@@ -17,7 +17,6 @@ from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, Literal, NoReturn, cast
 
-import anyio
 import pytest
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -45,6 +44,7 @@ from hpke_http.middleware import fastapi as fastapi_middleware
 from hpke_http.middleware.fastapi import HPKEMiddleware, PSKResolver, ReplayAdmitter
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE
+from tests.cancelled_call import CancelledCall, Canceller, SlowEnd, with_each_canceller
 from tests.exchange import read_reply
 from tests.refusal_log import logged_refusals
 from tests.worker_gate import WorkerGate
@@ -319,19 +319,15 @@ async def _result_within(task: asyncio.Future[Any], seconds: float = 5) -> objec
 _BIG_SSE = (b"data: " + b"y" * (16 * 1024 - 8) + b"\n\n") * 32
 
 
-# Each site holds another worker call. One site is enough for the anyio cancel, which repeats on each loop turn.
-@pytest.mark.parametrize(
-    ("site", "cancel_kind"), [("sse", "anyio"), ("finite", "task"), ("begin", "task"), ("spool", "task")]
-)
+# Each site holds another worker call.
+@pytest.mark.parametrize("site", ["sse", "finite", "begin", "spool"])
+@with_each_canceller
 @pytest.mark.asyncio
 async def test_cancelled_call_waits_for_the_app_task_before_any_close(
-    site: Literal["sse", "finite", "begin", "spool"],
-    cancel_kind: Literal["task", "anyio"],
-    monkeypatch: pytest.MonkeyPatch,
+    site: Literal["sse", "finite", "begin", "spool"], canceller: Canceller, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The host cancels the middleware call while the app task waits for a worker thread. No close may run while
-    # the worker holds the object, and the app task must not outlive the call. anyio sends the cancel again on each
-    # loop turn, as BaseHTTPMiddleware and anyio.fail_after do.
+    # the worker holds the object, and the app task must not outlive the call.
     gate = WorkerGate()
     held: dict[str, tuple[Any, str]] = {
         "sse": (ResponseWriter, "seal_event"),
@@ -371,41 +367,32 @@ async def test_cancelled_call_waits_for_the_app_task_before_any_close(
     # Over 256 KiB, the request body goes to a file on disk, which needs a worker thread.
     body = os.urandom(1024 * 1024) if site == "spool" else b""
     app_running_at_end: list[bool] = []
-    scopes: list[anyio.CancelScope] = []
 
     with _exchange(app, _POST, body) as (middleware, wire, _reader):
 
-        async def call() -> None:
+        async def invoke() -> None:
             try:
-                with anyio.CancelScope() as scope:
-                    scopes.append(scope)
-                    await _invoke(middleware, wire)
+                await _invoke(middleware, wire)
             finally:
                 app_running_at_end.append(any(not task.done() for task in app_tasks))
 
-        task = asyncio.ensure_future(call())
+        call = CancelledCall(invoke())
         try:
             assert await asyncio.to_thread(gate.inside.wait, 5)
-            if cancel_kind == "task":
-                task.cancel()
-            else:
-                scopes[0].cancel()
-            for _ in range(200):  # the call's cleanup runs now, while the worker call is held
-                await asyncio.sleep(0)
+            await call.cancel(canceller)  # the call's cleanup runs now, while the worker call is held
             gate.release.set()
-            outcome = await _result_within(task)
+            cancelled = await call.was_cancelled()
         finally:
             gate.release.set()
             for app_task in app_tasks:
                 app_task.cancel()
             await asyncio.gather(*app_tasks, return_exceptions=True)
-            task.cancel()
-            await asyncio.wait({task}, timeout=5)
+            call.task.cancel()
+            await asyncio.wait({call.task}, timeout=5)
     assert gate.closes_inside == []
-    expected = {"task": asyncio.CancelledError, "anyio": type(None)}[cancel_kind]
-    assert isinstance(outcome, expected), outcome
+    assert cancelled
     sinks = [item for item in gate.closed if type(item).__name__ == "_ResponseSink"]
-    assert len(sinks) == 1  # the close ran, also under repeated anyio cancels
+    assert len(sinks) == 1  # the close ran
     assert app_running_at_end == [False]  # so no app task can seal or send after the call
 
 
@@ -878,25 +865,6 @@ async def test_an_app_error_on_the_cancel_is_dropped_and_not_logged() -> None:
     assert [context.get("message") for context in logged] == []
 
 
-class _SlowEnd:
-    """An app task, or an outer receive, that needs time to end after a cancel."""
-
-    def __init__(self) -> None:
-        self.started = asyncio.Event()
-        self.cancelled = asyncio.Event()
-        self.release = asyncio.Event()
-
-    async def wait(self) -> NoReturn:
-        self.started.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            self.cancelled.set()
-            await self.release.wait()
-            raise
-        raise AssertionError("unreachable")
-
-
 async def _outcome_of(invoke: Any) -> str:
     try:
         await invoke
@@ -909,7 +877,7 @@ async def _outcome_of(invoke: Any) -> str:
 async def test_a_cancel_during_the_final_wait_reaches_a_caller_that_handles_a_cancel() -> None:
     # The app ends normally, but the outer receive needs time to end. A cancel in that wait must not be lost, also
     # when the caller awaits the call inside its own "except CancelledError".
-    watcher = _SlowEnd()
+    watcher = SlowEnd()
 
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
         await send({"type": "http.response.start", "status": 200, "headers": []})
@@ -947,7 +915,7 @@ async def test_a_cancel_during_the_final_wait_reaches_a_caller_that_handles_a_ca
 
 @pytest.mark.asyncio
 async def test_a_cancel_in_flight_keeps_its_message_over_a_cancel_during_the_wait() -> None:
-    app_end = _SlowEnd()
+    app_end = SlowEnd()
 
     async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
         await app_end.wait()
@@ -970,7 +938,7 @@ async def test_a_cancel_in_flight_keeps_its_message_over_a_cancel_during_the_wai
 async def test_a_cancel_while_the_disconnect_path_waits_for_the_app_stays_a_cancel() -> None:
     # The peer leaves, so the call cancels the app and waits for it. A cancel of the call in that wait must not
     # become the normal end of a call whose peer left.
-    app_end = _SlowEnd()
+    app_end = SlowEnd()
     leave = asyncio.Event()
 
     async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
