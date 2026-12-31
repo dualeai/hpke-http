@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable
+import selectors
+from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -222,14 +223,14 @@ class _Sides(NamedTuple):
 
 
 @asynccontextmanager
-async def _connected(limits: Limits | None = None) -> AsyncGenerator[_Sides]:
+async def _connected(limits: Limits | None = None, *, guard_s: float = 20) -> AsyncGenerator[_Sides]:
     """Run a client and a server. Their run() must end in the block, or this cancels it."""
     both, (client_pipe, server_pipe) = _open(limits), _pipes()
     client = SocketCore(client_pipe, *both.client)
     server = SocketCore(server_pipe, *both.server, first=both.first)
     running = [asyncio.create_task(server.run())]
     try:
-        async with asyncio.timeout(20):
+        async with asyncio.timeout(guard_s):
             assert await client_pipe.receive() == both.first
             running.append(asyncio.create_task(client.run()))
             yield _Sides(client, server, client_pipe, server_pipe, running)
@@ -263,6 +264,42 @@ async def _alone(*, server: bool) -> AsyncGenerator[_Alone]:
     finally:
         running.cancel()
         await asyncio.wait((running,))
+
+
+class _Clock(selectors.DefaultSelector):
+    """A clock that goes to the next timer when no task can run.
+
+    It is right only for code that has no thread and no real connection: it would not wait for them.
+    """
+
+    now = 0.0
+
+    def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
+        events = super().select(0)
+        if not events:
+            assert timeout is not None, "all tasks wait, and no timer runs"
+            self.now += max(timeout, 0)
+        return events
+
+
+class _VirtualLoop(asyncio.SelectorEventLoop):
+    """A loop on this clock. It starts at 0 seconds."""
+
+    def __init__(self) -> None:
+        self._virtual = _Clock()
+        super().__init__(self._virtual)
+
+    def time(self) -> float:
+        return self._virtual.now
+
+
+def _in_virtual_time(case: Coroutine[Any, Any, None]) -> None:
+    """Run ``case`` with the real time limits of the core, up to an hour, but do not wait for them.
+
+    So a test can compare a limit with the number in PROTOCOL.md, and a slow computer does not change the result.
+    """
+    with asyncio.Runner(loop_factory=_VirtualLoop) as runner:
+        runner.run(case)
 
 
 async def _until(condition: Callable[[], bool]) -> None:
@@ -497,13 +534,17 @@ async def test_a_slow_app_is_no_silence_of_the_peer(quick: pytest.MonkeyPatch) -
         assert await core.receive() == message
 
 
-async def test_the_server_ends_a_socket_that_is_old(quick: pytest.MonkeyPatch) -> None:
-    quick.setattr(_native, "SOCKET_LIFETIME_SECS", 0.1)
-    async with _connected() as (client, server, client_pipe, _, running):
-        assert await client.receive() == SocketClose(1001)
-        assert await server.receive() == SocketClose(1001)
-        await asyncio.gather(*running)
-        assert client_pipe.code == 1000
+def test_the_server_ends_a_socket_that_is_old() -> None:
+    async def case() -> None:
+        async with _connected(guard_s=2 * 3600) as (client, server, client_pipe, _, running):
+            assert await client.receive() == SocketClose(1001)
+            assert await server.receive() == SocketClose(1001)
+            await asyncio.gather(*running)
+            assert client_pipe.code == 1000
+            # Not much before the hour. The pings kept the quiet socket open.
+            assert 3590 <= asyncio.get_running_loop().time() < 3590.1
+
+    _in_virtual_time(case())
 
 
 async def test_the_server_ends_a_socket_whose_key_is_near_its_limit(monkeypatch: pytest.MonkeyPatch) -> None:
