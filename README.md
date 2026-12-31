@@ -261,6 +261,10 @@ These rules are for each server, in any language:
     clear body. Set the [request body
     limit](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits)
     of the library on the server: it is 1 GiB by default.
+  - Hypercorn up to 0.19.2 can [block the
+    connection](https://github.com/pgjones/hypercorn/issues/431) after a reply before the end
+    of a request body, and over HTTP/3 all clients. The Python middleware sends such a reply
+    when it refuses an upload.
 
 ### Retry safety
 
