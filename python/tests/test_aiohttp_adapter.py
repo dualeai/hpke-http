@@ -61,7 +61,8 @@ async def _https_endpoint(handler: _Handler) -> AsyncGenerator[tuple[URL, aiohtt
     application = web.Application()
     application.router.add_post("/protected", handler)
     application.router.add_get("/protected", handler)
-    runner = web.AppRunner(application)
+    # By default, the server can wait 10 seconds at its stop for the rest of an upload that it refused.
+    runner = web.AppRunner(application, shutdown_timeout=0.1)
     await runner.setup()
     connector: aiohttp.TCPConnector | None = None
     try:
