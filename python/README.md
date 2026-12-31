@@ -524,6 +524,11 @@ Do not put a time limit from anyio, such as `anyio.fail_after()`, around `asynci
 calls inside end. With `asyncio.gather()`, a `CancelledError` can also get past the limit and
 end your task. Use `anyio.create_task_group()`, or put the limit inside each call.
 
+Keep HTTP/1.1, the default. HTTPX2 also has HTTP/2, with its option `http2=True` and the package
+`httpx2[http2]`. All calls then share one connection. If one call ends at its `timeout`, or if
+you cancel it while it sends, the other calls and live replies can fail with `network_error`.
+A `timeout` can also have no effect while a live reply is open.
+
 ### Cleanup and retries
 
 Use `async with` to close clients, endpoints, and live replies. For manual cleanup:
