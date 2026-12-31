@@ -270,7 +270,7 @@ class HPKEEndpoint(EndpointCore):
         self._replies.add(response)
 
         async def close() -> None:
-            response.close()
+            self._close_reply(response)
 
         return OuterReply(
             response.status,
@@ -280,10 +280,26 @@ class HPKEEndpoint(EndpointCore):
             close,
         )
 
+    def _close_reply(self, reply: aiohttp.ClientResponse) -> None:
+        """Close one reply, with one cancel of its upload task at most.
+
+        aiohttp cancels this task at the end of a reply, and each ``ClientResponse.close()`` cancels it again. An
+        async iterable runs in this task, so a second cancel would stop its cleanup.
+        NOTE: Use this method for each reply of ``_send()``, and not ``close()`` or ``release()`` of aiohttp.
+        Source: https://github.com/aio-libs/aiohttp/blob/v3.14.5/aiohttp/client_reqrep.py#L871
+        """
+        if not reply.closed:
+            reply.close()
+        else:
+            # What ClientResponse.close() does more: later reads fail, and the upload task does not keep the connection.
+            reply.content.set_exception(aiohttp.ClientConnectionError("Connection closed"))
+            if reply.connection is not None:
+                reply.connection.close()
+
     async def _close_http(self) -> None:
         # A close of the session does not wake a task that reads an open reply.
         for reply in tuple(self._replies):
-            reply.close()
+            self._close_reply(reply)
         await self._http.close()
 
     async def close(self) -> None:
@@ -653,8 +669,7 @@ async def _request_chunks(
             if held:
                 yield b"".join(held)
         finally:
-            # aiohttp cancels its upload task at an early reply, and again when the reply of stream() or the endpoint
-            # closes. The second cancel must not stop the cleanup of the source.
+            # A cancel of this task during the wait must not stop the cleanup of the source.
             if (cancel := await cancel_and_wait(producer)) is not None:
                 raise cancel
     elif isinstance(source, bytes):

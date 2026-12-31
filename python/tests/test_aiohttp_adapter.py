@@ -24,6 +24,7 @@ from yarl import URL
 from hpke_http import (
     Header,
     ProtocolError,
+    RequestStart,
     Server,
     StartReader,
     StateError,
@@ -33,7 +34,7 @@ from hpke_http.middleware import aiohttp as aiohttp_adapter
 from hpke_http.middleware.aiohttp import HPKEClientSession, HPKEEndpoint, HPKEResponse
 from hpke_http.middleware.fastapi import HPKEMiddleware
 from hpke_http.protocol import RequestWriter
-from hpke_http.testing import make_local_keys
+from hpke_http.testing import LocalKeys, make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE
 from tests.cancelled_call import SlowEnd
 from tests.exchange import open_request
@@ -49,7 +50,9 @@ _Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
 
 @asynccontextmanager
-async def _https_endpoint(handler: _Handler) -> AsyncGenerator[tuple[URL, aiohttp.TCPConnector], None]:
+async def _https_endpoint(
+    handler: _Handler, *, connections: int = 100
+) -> AsyncGenerator[tuple[URL, aiohttp.TCPConnector], None]:
     """Serve one aiohttp handler over a trusted ephemeral TLS connection."""
     authority = trustme.CA()
     certificate = authority.issue_cert("127.0.0.1", "localhost")
@@ -70,7 +73,7 @@ async def _https_endpoint(handler: _Handler) -> AsyncGenerator[tuple[URL, aiohtt
         await site.start()
         address = cast(tuple[str, int], runner.addresses[0])
         endpoint = URL.build(scheme="https", host="127.0.0.1", port=address[1], path="/protected")
-        connector = aiohttp.TCPConnector(ssl=client_tls)
+        connector = aiohttp.TCPConnector(ssl=client_tls, limit=connections)
         yield endpoint, connector
     finally:
         if connector is not None and not connector.closed:
@@ -414,13 +417,19 @@ async def _parts(count: int) -> AsyncIterator[bytes]:
         yield os.urandom(64 * 1024)
 
 
+async def _read_start(request: web.Request) -> RequestStart:
+    """Read no more of the upload than its first parts."""
+    reader, start = StartReader(), None
+    while start is None:
+        _, start = reader.feed(await request.content.readany())
+    return start
+
+
 def _refuse_early(server: Server, after: asyncio.Event | None = None) -> _Handler:
     """Refuse each request during its upload, and not before ``after``."""
 
     async def handler(request: web.Request) -> web.StreamResponse:
-        reader, start = StartReader(), None
-        while start is None:
-            _, start = reader.feed(await request.content.readany())
+        start = await _read_start(request)
         if after is not None:
             await after.wait()
         reply = server.authenticate(start, PSK).refuse(503)
@@ -445,6 +454,110 @@ async def test_a_refusal_ends_an_upload_that_has_no_end() -> None:
             assert (response.status, await response.read()) == (503, b"")
 
 
+UPLOAD_URL = "https://api.example.test/upload"
+each_kind = pytest.mark.parametrize("kind", ["iterable", "form"])
+
+
+def _upload(kind: str, work: SlowEnd) -> object:
+    """Give ``data`` whose source sends one part, and then needs time to end after a cancel."""
+
+    async def source() -> AsyncIterator[bytes]:
+        yield os.urandom(64 * 1024)
+        await work.wait()
+
+    if kind == "iterable":
+        return source()
+    form = aiohttp.FormData()
+    form.add_field("upload", source(), filename="one.bin", content_type="application/octet-stream")
+    return form
+
+
+@asynccontextmanager
+async def _connected(
+    handler: _Handler, keys: LocalKeys, *, connections: int = 100
+) -> AsyncGenerator[tuple[HPKEEndpoint, HPKEClientSession], None]:
+    async with (
+        _https_endpoint(handler, connections=connections) as (url, connector),
+        HPKEEndpoint(str(url), pinned_key=keys.server_public_key, connector=connector) as endpoint,
+        HPKEClientSession(endpoint, PSK, PSK_ID, target_origin="https://api.example.test") as session,
+        asyncio.timeout(5),
+    ):
+        yield endpoint, session
+
+
+async def _loop_turns(count: int = 10) -> None:
+    for _ in range(count):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@each_kind
+@pytest.mark.parametrize("owner", ["reply", "session", "endpoint"])
+async def test_a_close_after_a_refusal_lets_the_source_clean_up(kind: str, owner: str) -> None:
+    # aiohttp cancels its upload task at the end of an early reply. A second cancel, from the close, would stop the
+    # cleanup of an iterable. A form is read in a task of its own, and the close must not stop that task either.
+    keys, work = make_local_keys(KEY_ID), SlowEnd()
+    closing: asyncio.Task[None] | None = None
+    with Server(keys.server_private_key, keys.key_record) as server:
+        async with _connected(_refuse_early(server, after=work.started), keys) as (endpoint, session):
+            async with session.stream("POST", UPLOAD_URL, data=_upload(kind, work)) as reply:
+                assert reply.status == 503
+                await work.cancelled.wait()
+                if owner != "reply":
+                    closing = asyncio.create_task((session if owner == "session" else endpoint).close())
+                    await _loop_turns()
+            await _loop_turns()
+            work.release.set()
+            if closing is not None:
+                await closing
+            await _loop_turns()
+            assert work.cleaned_up
+
+
+def _early_events(server: Server, after: asyncio.Event) -> _Handler:
+    """Send a whole event stream during the upload."""
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        start = await _read_start(request)
+        await after.wait()
+        right = server.authenticate(start, PSK).admit(accepted=True).right
+        writer, first = right.begin(200, (Header("content-type", "text/event-stream"),))
+        body = first + writer.seal_event(b"data: one\n\n") + writer.seal_event(b"data: two\n\n") + writer.finish()
+        return web.Response(body=body, headers={"content-type": RESPONSE_MEDIA_TYPE})
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_events_that_end_before_the_upload_let_the_source_clean_up() -> None:
+    keys, work = make_local_keys(KEY_ID), SlowEnd()
+    with Server(keys.server_private_key, keys.key_record) as server:
+        async with _connected(_early_events(server, after=work.started), keys) as (_, session):
+            upload = _upload("iterable", work)
+            async with session.stream("POST", UPLOAD_URL, data=upload) as reply:
+                assert [event async for event in reply.iter_sse()] == [b"data: one\n\n", b"data: two\n\n"]
+                await work.cancelled.wait()
+            await _loop_turns()
+            work.release.set()
+            await _loop_turns()
+            assert work.cleaned_up
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_nobody_read_fails_after_a_close_of_the_endpoint() -> None:
+    # The whole reply is here, so aiohttp closed it, and the client still holds its events.
+    keys, work = make_local_keys(KEY_ID), SlowEnd()
+    work.release.set()
+    with Server(keys.server_private_key, keys.key_record) as server:
+        async with _connected(_early_events(server, after=work.started), keys) as (endpoint, session):
+            async with session.stream("POST", UPLOAD_URL, data=_upload("iterable", work)) as reply:
+                await work.cancelled.wait()
+                await endpoint.close()
+                with pytest.raises(TransportError) as raised:
+                    _ = [event async for event in reply.iter_sse()]
+                assert raised.value.code == "network_error"
+
+
 @pytest.mark.asyncio
 async def test_an_endpoint_does_not_share_its_connector() -> None:
     # A close of the endpoint must end the calls in flight, and only a close of the connector does.
@@ -455,31 +568,17 @@ async def test_an_endpoint_does_not_share_its_connector() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_close_after_a_refusal_lets_the_source_of_a_form_clean_up() -> None:
-    # aiohttp cancels its upload task at the early reply, and again when the endpoint closes.
-    keys = make_local_keys(KEY_ID)
-    work = SlowEnd()
-
-    async def source() -> AsyncIterator[bytes]:
-        yield os.urandom(64 * 1024)
-        await work.wait()
-
-    form = aiohttp.FormData()
-    form.add_field("upload", source(), filename="one.bin", content_type="application/octet-stream")
+async def test_a_refused_upload_frees_its_connection_before_its_cleanup_ends() -> None:
+    keys, work = make_local_keys(KEY_ID), SlowEnd()
     with Server(keys.server_private_key, keys.key_record) as server:
-        async with (
-            _https_endpoint(_refuse_early(server, after=work.started)) as (endpoint, connector),
-            HPKEEndpoint(str(endpoint), pinned_key=keys.server_public_key, connector=connector) as keys_at,
-            HPKEClientSession(keys_at, PSK, PSK_ID, target_origin="https://api.example.test") as session,
-            asyncio.timeout(5),
-        ):
-            response = await session.post("https://api.example.test/upload", data=form)
-            assert response.status == 503
-            await work.cancelled.wait()
-    work.release.set()
-    for _ in range(10):
-        await asyncio.sleep(0)
-    assert work.cleaned_up
+        handler = _refuse_early(server, after=work.started)
+        async with _connected(handler, keys, connections=1) as (_, session):
+            upload = _upload("iterable", work)
+            assert (await session.post(UPLOAD_URL, data=upload)).status == 503
+            next_call = session.post(UPLOAD_URL, data=b"next")
+            assert (await asyncio.wait_for(next_call, 2)).status == 503
+            assert not work.cleaned_up
+            work.release.set()
 
 
 @pytest.mark.asyncio
