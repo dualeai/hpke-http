@@ -63,10 +63,11 @@ class OuterReply:
 
 
 def reject_options(options: dict[str, Any], forbidden: set[str]) -> None:
-    """Refuse outer HTTP options that add credentials or request state, and the proxy state of the environment."""
+    """Refuse outer HTTP options that the endpoint must control, and the proxy state of the environment."""
     if found := forbidden.intersection(options):
         raise ValueError(
-            f"HPKEEndpoint refuses these options, because they can change the outer request: {', '.join(sorted(found))}"
+            f"HPKEEndpoint refuses these options, because they can change the outer request or its end: "
+            f"{', '.join(sorted(found))}"
         )
     if options.pop("trust_env", False) is not False:
         raise ValueError("HPKEEndpoint refuses trust_env, because the environment can add a proxy or credentials")

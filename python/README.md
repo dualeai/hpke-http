@@ -537,7 +537,8 @@ A `timeout` can also have no effect while a live reply is open.
 Use `async with` to close clients, endpoints, and live replies. For manual cleanup:
 
 - HTTPX2: call `await client.aclose()`, then `await endpoint.aclose()`.
-- aiohttp: call `await session.close()`, then `await endpoint.close()`.
+- aiohttp: call `await session.close()`, then `await endpoint.close()`. This also closes
+  the connector that you gave to the endpoint, so do not share a connector.
 - If you close a client or an endpoint, each of its open calls and live replies raises
   `StateError`, or `TransportError` with `network_error`. A call that waits for your body
   source or for the server can raise it only after that wait.

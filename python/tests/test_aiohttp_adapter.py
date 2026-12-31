@@ -446,6 +446,15 @@ async def test_a_refusal_ends_an_upload_that_has_no_end() -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_endpoint_does_not_share_its_connector() -> None:
+    # A close of the endpoint must end the calls in flight, and only a close of the connector does.
+    pin = make_local_keys(KEY_ID).server_public_key
+    async with aiohttp.TCPConnector() as connector:
+        with pytest.raises(ValueError, match="connector_owner"):
+            HPKEEndpoint("https://api.example.test/p", pinned_key=pin, connector=connector, connector_owner=False)
+
+
+@pytest.mark.asyncio
 async def test_a_close_after_a_refusal_lets_the_source_of_a_form_clean_up() -> None:
     # aiohttp cancels its upload task at the early reply, and again when the endpoint closes.
     keys = make_local_keys(KEY_ID)

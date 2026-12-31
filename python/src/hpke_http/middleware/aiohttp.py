@@ -66,9 +66,11 @@ _TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 # Options that add credentials, cookies, or request defaults to the outer requests. A client middleware, a trace
 # hook, and a request class can add credentials; a middleware can also send the one-use sealed body again.
 # Source: https://docs.aiohttp.org/en/stable/client_advanced.html#client-middleware
+# With ``connector_owner=False``, a close of the session does not end the calls in flight.
 _FORBIDDEN_OPTIONS = {
     "auth",
     "base_url",
+    "connector_owner",
     "cookie_jar",
     "cookies",
     "headers",
@@ -205,9 +207,10 @@ class HPKEEndpoint(EndpointCore):
     server public key file as PEM text: the endpoint uses it with no GET, no
     signature check, and no end date. ``get_timeout_s`` limits one key GET, in
     seconds. ``timeout`` limits the protected POST of each call that has no
-    ``timeout`` of its own. Set connector, proxy, and session options here. Make
-    this endpoint inside a running event loop, and share it among the clients of
-    that loop. A cancelled caller does not stop a key GET needed by other callers.
+    ``timeout`` of its own. Set connector, proxy, and session options here. The
+    endpoint closes its connector, so do not share a connector. Make this endpoint
+    inside a running event loop, and share it among the clients of that loop. A
+    cancelled caller does not stop a key GET needed by other callers.
 
     Raises:
         TransportError: ``invalid_target`` for a wrong endpoint URL.
@@ -215,7 +218,7 @@ class HPKEEndpoint(EndpointCore):
         TypeError: For both or neither of ``trusted_roots`` and ``pinned_key``, or an empty root list.
         ValueError: For a ``get_timeout_s`` that is not positive and finite, or an option that
             adds credentials, cookies, headers, client middlewares, trace hooks, a request
-            class, or a base URL.
+            class, or a base URL, or that keeps the connections open after a close.
     """
 
     def __init__(
@@ -284,7 +287,7 @@ class HPKEEndpoint(EndpointCore):
         await self._http.close()
 
     async def close(self) -> None:
-        """Stop new calls and close the outer session.
+        """Stop new calls, and close the outer session and its connector.
 
         A call that has not sent its POST raises ``StateError``. A call that waits for its
         reply, and an open live reply, raise ``TransportError`` with ``network_error``. An
