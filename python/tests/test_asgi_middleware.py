@@ -1717,6 +1717,10 @@ async def test_the_error_of_a_starlette_route_goes_to_the_host(caplog: pytest.Lo
     [
         ("other.example.test", 421, 0),
         ("API.example.test:443", 204, 1),
+        ("api.example.test:00443", 204, 1),
+        ("api.example.test:0", 421, 0),
+        ("api.example.test:8443", 421, 0),
+        ("[::1]:8443", 421, 0),
     ],
 )
 async def test_explicit_authority_checks_the_authenticated_target(
