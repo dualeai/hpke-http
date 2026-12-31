@@ -268,7 +268,8 @@ uvicorn service:protected_app --ws-max-size 67485 --ws-per-message-deflate false
 - Refuse a socket before `accept()`: `close()` gives the client a 403, and
   `send_denial_response()` gives it your whole reply.
 - When your route returns, the socket ends with code 1000. When it raises an error, the
-  code is 1011, and the ASGI server logs the error.
+  code is 1011, or the client gets a 500 if you did not call `accept()` yet. The ASGI server
+  logs the error.
 - If the connection is lost, or the client breaks the protocol, your route gets code 1006,
   and the middleware writes no log. It does not cancel the route.
 - The middleware ends a socket with code 1001 before it is one hour old, so that no key
@@ -630,6 +631,9 @@ async def handle_post(body):
   The engine drops the field of a compressed body, and some clients send none.
 - **Refusal:** if `reply` is `None`, send a plain reply with `status` and no body. If
   not, send `reply` as a protected reply.
+- **Log:** write the `status` and the `code` of each `RefusalError` to your log, and also
+  your own 400, 421, and 503. A proxy sees status 200 for each protected refusal. Do not
+  send the `code`.
 - **Protected reply:** send status 200, the content type `hpke_http.RESPONSE_MEDIA_TYPE`,
   `Cache-Control: no-store, no-transform`, and `Incremental: ?1`.
 

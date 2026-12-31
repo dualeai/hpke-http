@@ -49,7 +49,8 @@
 //! 6. [`ResponseRight`] protects one reply: a whole one, or SSE event by event.
 //!
 //! Steps 1 to 3 can end with a [`Refusal`]. It has what you send: a plain status, or a protected reply.
-//! To refuse the request in a later step, protect a reply with a status and nothing more.
+//! To refuse the request in a later step, protect a reply with a status and nothing more. A proxy sees
+//! status 200 for each protected refusal, so write its status and [`Refusal::error`] to your log.
 //!
 //! In a browser build the standard clock does not work. Use the methods whose names end in `_at`, such
 //! as [`Client::protect_at`], and give the time.

@@ -491,6 +491,9 @@ async function handlePost(body: Uint8Array): Promise<void> {
   The engine drops the field of a compressed body, and some clients send none.
 - **Refusal:** if `reply` is `undefined`, send a plain reply with `status` and no body.
   If not, send `reply` as a protected reply.
+- **Log:** write the `status` and the `code` of each `RefusalError` to your log, and also
+  your own 400, 421, and 503. A proxy sees status 200 for each protected refusal, and only
+  the close code for a WebSocket. Do not send the `code`.
 - **Protected reply:** send status 200, the content type `RESPONSE_MEDIA_TYPE`,
   `Cache-Control: no-store, no-transform`, and `Incremental: ?1`.
 - **Browsers:** set up [CORS](#browser-cors).

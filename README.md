@@ -241,6 +241,8 @@ These rules are for each server, in any language:
     `Incremental: ?1`, which asks a proxy not to buffer. Not every proxy obeys it, and one
     can refuse the call with 429 or 501.
   - For WebSockets, pass the upgrade, and set an idle timeout of more than 20 seconds.
+  - A proxy sees status 200 for each encrypted reply, also for a 4xx or 5xx of your app or a
+    [refusal](#refusals-of-the-server). So count these errors on the server or in the client.
 - **App checks:** a proxy cannot check the encrypted path, headers, or body: check them
   in the app.
 - **Resources:** limit concurrent uploads, time, and temporary disk use. In the Rust
@@ -403,20 +405,25 @@ refusals have a plain outer status and no body, and the client raises `outer_sta
 | 422 | The server cannot decrypt the start. The server gives the same 422 for an unknown PSK ID, a wrong PSK, a wrong or unknown server key, and changed bytes: the reply does not say which check failed. Check the PSK and its ID, and that the server still accepts the key. |
 | 503 | The PSK callback failed, or gave a PSK that has less than 32 bytes or equals its ID. Or the clock or the random source of the server failed, or the middleware is closed. |
 
-Each later refusal is an encrypted reply with no app fields. Your code gets it as a
+Each later refusal is an encrypted reply with no app fields, inside an outer reply with
+status 200. So a proxy and the access log of your ASGI server do not show it: only the
+[log of the middleware](#log-of-the-refusals) and the client do. Your code gets it as a
 normal reply, so it looks like a reply of your app with the same status:
 
 | Status of the reply | Cause and check |
 | --- | --- |
 | 400 | The request is over a limit, was cut, or has a field that is not valid. Check the limits of both sides. |
-| 400 with an `application/problem+json` body | The clock of the client or the server is wrong. |
+| 400 with an `application/problem+json` body | The clock of the client or the server is wrong, or somebody sent an old request again. |
 | 409 | The replay callback did not accept the request, or answered too late. |
 | 421 | The host and port of the app URL are not those of `expected_authority`. If you did not set it, the middleware compares them with the `Host` header that it gets: check if a proxy changes it. |
 | 500 | The app sent no valid reply. For example, the reply is over `max_body_len`, has a `Content-Encoding`, is SSE with a status other than 200, or refuses a WebSocket with more than 64 KiB. |
 | 503 | The replay callback, the temporary storage, or the clock of the server failed. |
 
-A WebSocket has the same encrypted refusals. If the server cannot read or decrypt the
-start, it closes the outer WebSocket with a code, and the client raises `outer_closed`:
+A WebSocket has the same encrypted refusals. A proxy sees the outer status 101 (200 on
+HTTP/2 and HTTP/3) for each open WebSocket, also for one that the server or your app then
+refuses. After an encrypted refusal, the outer close code is 1000, as after a normal end.
+If the server cannot read or decrypt the start, it closes the outer WebSocket with another
+code, and the client raises `outer_closed`:
 
 | Close code | Cause and check |
 | --- | --- |
