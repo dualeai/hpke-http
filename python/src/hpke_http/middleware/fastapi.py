@@ -56,6 +56,8 @@ PSKResolver = Callable[[bytes, Scope], bytes | Awaitable[bytes]]
 # the store. Return True only if the store had no entry for it.
 ReplayAdmitter = Callable[[bytes, int, Scope], bool | Awaitable[bool]]
 
+# What a callback gives: a PSK, or whether the replay ID is new.
+_AnswerT = TypeVar("_AnswerT", bytes, bool)
 _AdmittedT_co = TypeVar("_AdmittedT_co", covariant=True)
 
 _LOGGER = logging.getLogger(__name__)
@@ -94,6 +96,16 @@ _UPLOAD_LEN = 256 * 1024
 _JOB_LEN = 1024 * 1024
 # What an SSE event costs in a job, next to its bytes.
 _EVENT_COST = 256
+
+
+async def _answer_of(answer: _AnswerT | Awaitable[_AnswerT]) -> _AnswerT:
+    """Return what a callback gave. If it gave a coroutine, a task, or a future, wait for the result."""
+    try:
+        return await answer if inspect.isawaitable(answer) else answer
+    finally:
+        # A task that failed holds its error, and the error holds this frame. Without this line, all stays until the
+        # garbage collector runs: see run_native.
+        del answer
 
 
 async def _store_parts(parts: Iterator[bytes], size: int, spool: tempfile.SpooledTemporaryFile[bytes]) -> None:
@@ -375,8 +387,9 @@ class HPKEMiddleware:
         authenticated = await run_native(authenticate, start, await self._find_psk(start, scope))
         try:
             try:
-                answer = self._replay_admitter(authenticated.replay_id, authenticated.retain_until, scope)
-                accepted = await answer if inspect.isawaitable(answer) else answer
+                accepted = await _answer_of(
+                    self._replay_admitter(authenticated.replay_id, authenticated.retain_until, scope)
+                )
             except Exception as error:
                 raise _RefusedError(503, "the replay callback failed", authenticated.refuse(503)) from error
             return authenticated.admit(accepted=accepted is True)
@@ -386,8 +399,7 @@ class HPKEMiddleware:
     async def _find_psk(self, start: RequestStart, scope: Scope) -> bytes | None:
         """Return the PSK of the start, or ``None`` for an unknown ID."""
         try:
-            found = self._psk_resolver(start.psk_id, scope)
-            return await found if inspect.isawaitable(found) else found
+            return await _answer_of(self._psk_resolver(start.psk_id, scope))
         except LookupError:
             # The engine refuses a start with no PSK as one that does not open: the reply does not say what failed.
             return None

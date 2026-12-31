@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import traceback
+import weakref
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -46,6 +47,7 @@ from hpke_http.testing import make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE, RESPONSE_MEDIA_TYPE
 from tests.cancelled_call import CancelledCall, Canceller, SlowEnd, with_each_canceller
 from tests.exchange import read_reply
+from tests.freed import is_freed, without_the_collector
 from tests.refusal_log import logged_refusals
 from tests.worker_gate import WorkerGate
 
@@ -1458,6 +1460,69 @@ async def test_no_frame_of_a_logged_error_holds_the_psk(
     text = "".join(traceback.TracebackException(kind, error, trace, capture_locals=True).format())
     assert "scope = " in text
     assert repr(PSK) not in text
+
+
+def _unknown_id(*_: object) -> NoReturn:
+    raise LookupError
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"resolve": _unknown_id},
+        {"resolve": _gives(bytes(48))},
+        {"resolve": _source_fails},
+        {"admit": _gives(None)},
+        {"admit": _source_fails},
+        {"expected_authority": "other.example.test"},
+    ],
+    ids=["unknown PSK ID", "wrong PSK", "PSK source", "replay", "replay store", "authority"],
+)
+async def test_a_refusal_frees_the_receive_of_the_host_at_once(
+    options: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    # Granian before 2.8.6 blocks a connection while something holds its receive, if nobody read the whole body.
+    # pytest stores each log record, and a record holds its error.
+    caplog.set_level(logging.CRITICAL, "hpke_http")
+    with _exchange(_no_app, **options) as (middleware, wire, _reader):
+
+        async def receive() -> Message:
+            return {"type": "http.request", "body": wire, "more_body": False}
+
+        seen = weakref.ref(receive)
+        with without_the_collector():
+            await _invoke(middleware, wire, receive=receive)
+            del receive
+            assert await is_freed(seen)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("callback", ["resolve", "admit"])
+async def test_the_error_of_a_callback_that_gives_a_task_goes_away_at_once(
+    callback: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # On Python 3.12, such an error can hold the receive of the host too. The other versions show the fault only in the
+    # error itself, so look at the error.
+    caplog.set_level(logging.CRITICAL, "hpke_http")
+    errors: list[weakref.ref[Exception]] = []
+
+    class UnavailableError(Exception):
+        def __init__(self) -> None:
+            super().__init__()
+            errors.append(weakref.ref(self))
+
+    async def fail() -> NoReturn:
+        raise UnavailableError
+
+    def give_a_task(*_: object) -> asyncio.Task[NoReturn]:
+        return asyncio.create_task(fail())
+
+    options: dict[str, Any] = {callback: give_a_task}
+    with _exchange(_no_app, **options) as (middleware, wire, _reader), without_the_collector():
+        await _invoke(middleware, wire)
+        [seen] = errors
+        assert await is_freed(seen)
 
 
 @pytest.mark.asyncio

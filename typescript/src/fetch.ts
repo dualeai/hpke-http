@@ -365,7 +365,7 @@ export interface HpkeFetch {
    *
    * A failed call rejects with an `HpkeError`, except in these cases:
    *
-   * - A call that `fetch` would refuse too, such as a GET with a body: a `TypeError`.
+   * - A call that `fetch` would refuse too: a `TypeError`.
    * - A key GET over its time limit: a `DOMException` named `TimeoutError`.
    * - An abort: the reason of your `signal`.
    * - A body stream that fails: its own error.
@@ -470,7 +470,8 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
     } else {
       const { source, read } = inspected;
       try {
-        if (!supportsRequestStreaming()) { throw new HpkeError("request_too_large", BODY_TOO_LARGE); }
+        // Bun and Deno send a stream, but do not read `duplex`.
+        if (!isNodeRuntime() && !supportsRequestStreaming()) { throw new HpkeError("request_too_large", BODY_TOO_LARGE); }
         const { started, lease } = await core.start((client) => client.begin(head), ({ writer, reader }) => {
           writer.close();
           reader.close();
@@ -697,8 +698,8 @@ function makeStreamEnvelope(
             continue;
           }
           const next = await reader.read();
-          signal.throwIfAborted();
-          if (stopped) { throw stateError(); }
+          // The cause of the stop is the error of the call, not this read.
+          if (stopped) { return; }
           if (next.done) {
             controller.enqueue(writer.finish());
             controller.close();
@@ -754,6 +755,7 @@ function supportsRequestStreaming(): boolean {
   }
 }
 
+/** Also true on Bun and Deno: they name a Node.js version too. */
 function isNodeRuntime(): boolean {
   return typeof process !== "undefined" && typeof process.versions?.node === "string";
 }
@@ -941,7 +943,7 @@ export function copyEndToEndHeaders(headers: Headers): readonly Header[] {
     throw new HpkeError("inner_content_encoding", "the app request supports only the identity content coding");
   }
   // The engine writes content-encoding itself. It would refuse a call with a wrong content-length, which a caller can
-  // set in Node.js.
+  // set outside a browser.
   const excluded = new Set(["accept-encoding", "content-encoding", "content-length", ...requireFacts().connectionFields]);
   for (const option of headers.get("connection")?.split(",") ?? []) {
     const name = option.trim().toLowerCase();

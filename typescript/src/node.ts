@@ -9,7 +9,7 @@ let initialization: Promise<void> | undefined;
  *
  * Wait for this promise before you use other functions of this package. It
  * rejects with `HpkeError` (`initialization_failed`) if the add-on does not load or does not
- * match this package. Node.js keeps a failed import, so correct the cause and
+ * match this package. The runtime keeps a failed import, so correct the cause and
  * start the process again.
  */
 export function initialize(): Promise<void> {

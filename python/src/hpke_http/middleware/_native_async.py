@@ -62,12 +62,19 @@ async def run_native(operation: Callable[..., _T], *args: object, **kwargs: obje
             if claim.acquire(blocking=False):
                 future.cancel()
                 break
-    if cancel is None:
-        return cast("_T", future.result())
-    # Read the error, so that asyncio does not log it: the cancel wins.
-    if not future.cancelled() and future.exception() is None:
-        discard(future.result())
-    raise cancel
+    try:
+        if cancel is None:
+            return cast("_T", future.result())
+        # Read the error, so that asyncio does not log it: the cancel wins.
+        if not future.cancelled() and future.exception() is None:
+            discard(future.result())
+        raise cancel
+    finally:
+        # The error holds this frame and the frames of the callers. If this frame also holds the error, they all stay
+        # until the garbage collector runs. For a refused request, they hold the PSK and the receive of the host. If the
+        # server did not read the whole body, Granian before 2.8.6 then blocks the connection.
+        # Source: https://github.com/emmett-framework/granian/commit/819b07ea47ce4efb01fd6f2f44196a388d44cc9f
+        del future, cancel
 
 
 class Turn:

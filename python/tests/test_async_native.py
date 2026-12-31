@@ -6,6 +6,7 @@ import asyncio
 import gc
 import subprocess
 import sys
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from threading import Event
@@ -15,6 +16,7 @@ import pytest
 
 from hpke_http.middleware._native_async import cancel_and_wait, run_native
 from tests.cancelled_call import CancelledCall, Canceller, SlowEnd, with_each_canceller
+from tests.freed import is_freed, without_the_collector
 
 
 @pytest.mark.asyncio
@@ -67,6 +69,38 @@ async def test_native_work_returns_and_reports_errors() -> None:
 
     with pytest.raises(ValueError, match="worker failed"):
         await run_native(fail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["failure", "cancel"])
+async def test_an_error_frees_what_the_caller_holds_at_once(outcome: str) -> None:
+    started = Event()
+    release = Event()
+
+    def native_work() -> None:
+        started.set()
+        assert release.wait(timeout=3)
+        raise ValueError("worker failed")
+
+    async def call(_held: Event) -> None:
+        await run_native(native_work)
+
+    held = Event()
+    seen = weakref.ref(held)
+    with without_the_collector():
+        task = asyncio.create_task(call(held))
+        del held
+        try:
+            assert await asyncio.to_thread(started.wait, 1)
+            if outcome == "cancel":
+                task.cancel()
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else ValueError):
+            await task
+        del task
+        assert await is_freed(seen)
 
 
 class _Panic(BaseException):

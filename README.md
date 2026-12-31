@@ -33,7 +33,7 @@ As with HTTPS, message sizes, timing, and IP addresses stay visible: see
 | Language | Client | Server | Key tools |
 | --- | --- | --- | --- |
 | [Python](https://github.com/dualeai/hpke-http/blob/main/python/README.md) | Async HTTPX and aiohttp adapters | ASGI middleware for Starlette and FastAPI | Make, sign, and check keys |
-| [TypeScript](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md) | Fetch function and WebSocket class for Node.js and browsers | `Server` API for your own HTTP server | Make server key pairs |
+| [TypeScript](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md) | Fetch function and WebSocket class for Node.js, Bun, and browsers | `Server` API for your own HTTP server | Make server key pairs |
 | [Rust](https://docs.rs/hpke-http/6/hpke_http/) | `Client` API for your own HTTP client | `Server` API for your own HTTP server | Make, sign, and check keys |
 
 Each package also has the low-level `Client` and `Server` API for your own HTTP stack.
@@ -123,7 +123,7 @@ Observers can also learn this:
 | Try client and server on one computer | `python -m pip install 'hpke-http[httpx,fastapi]~=6.0'` | [Python demo](https://github.com/dualeai/hpke-http/blob/main/python/README.md#run-a-local-round-trip) |
 | Call from Python | `python -m pip install 'hpke-http[httpx]~=6.0'`, or `[aiohttp]` | [HTTPX](https://github.com/dualeai/hpke-http/blob/main/python/README.md#send-requests-with-httpx), [aiohttp](https://github.com/dualeai/hpke-http/blob/main/python/README.md#send-requests-with-aiohttp) |
 | Serve from Python | `python -m pip install 'hpke-http[fastapi]~=6.0'` | [ASGI app](https://github.com/dualeai/hpke-http/blob/main/python/README.md#protect-an-asgi-app) |
-| Call from Node.js or a browser, or serve from Node.js | `npm install '@dualeai/hpke-http@^6.0.0'` | [First call](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#send-a-request-and-read-its-reply), [upload](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#upload-a-file-or-body-stream), [SSE](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#read-an-sse-reply), [low-level server](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#low-level-server) |
+| Call from Node.js, Bun, or a browser, or serve from Node.js or Bun | `npm install '@dualeai/hpke-http@^6.0.0'` | [First call](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#send-a-request-and-read-its-reply), [upload](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#upload-a-file-or-body-stream), [SSE](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#read-an-sse-reply), [low-level server](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#low-level-server) |
 | Use your own HTTP stack in Rust | `cargo add hpke-http@6.0` | [Examples](https://docs.rs/hpke-http/6/hpke_http/), [key signing](https://docs.rs/hpke-http/6/hpke_http/signing/), [HTTP fields](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#https-binding) |
 
 To move from an older version, read [how to move](#move-from-an-older-version):
@@ -135,7 +135,7 @@ version 6 cannot talk to it.
 | --- | --- |
 | Rust | Rust 1.100 or newer, and a C compiler. For `wasm32`, follow the [build notes](https://docs.rs/hpke-http/6/hpke_http/#c-code-and-aws-lc). Do not build a client with the `fips` feature of `aws-lc-rs`. |
 | Python | CPython 3.11–3.14 on Linux and macOS; see [platform and wheel support](https://github.com/dualeai/hpke-http/blob/main/python/README.md#runtime-support) |
-| TypeScript | Node.js 24 and 26 on Linux and macOS, and browsers; see [browser requirements and entry points](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#runtime-support) |
+| TypeScript | Node.js 24 and 26 on Linux and macOS, Bun 1.5 on Linux (glibc) and macOS, and browsers; see [browser requirements and entry points](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#runtime-support) |
 
 ## App URLs and the endpoint
 
