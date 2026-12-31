@@ -18,7 +18,7 @@ from hpke_http.middleware._discovery import (
     validate_target_origin,
     validate_trusted_roots,
 )
-from hpke_http.middleware._exchange import CheckedStream, UploadError, write_request
+from hpke_http.middleware._exchange import PUSH_LEN, CheckedStream, UploadError, write_request
 from hpke_http.middleware._shared_key import KeyLease, SharedKey
 from hpke_http.protocol import (
     Client,
@@ -27,6 +27,8 @@ from hpke_http.protocol import (
     Method,
     ProtocolError,
     RequestHead,
+    RequestWriter,
+    ResponseReader,
     ServerKey,
     StateError,
 )
@@ -224,20 +226,26 @@ class ClientCore(Generic[_EndpointT, _UrlT, _ReplyT]):
         client: Client,
         lease: KeyLease,
         head: RequestHead,
-        chunks: AsyncGenerator[bytes, None],
-        send: Callable[[AsyncGenerator[bytes, None]], Awaitable[OuterReply]],
+        body: bytes | AsyncGenerator[bytes, None],
+        send: Callable[[AsyncGenerator[bytes, None], dict[str, str]], Awaitable[OuterReply]],
     ) -> tuple[CheckedStream, tuple[Header, ...]]:
         """Send one protected request with ``send``, and check the head of its reply.
 
-        Get ``client`` and ``lease`` from ``_make_client()`` before you build a body that can be used once.
+        ``send`` gets the outer body and the outer fields. Get ``client`` and ``lease`` from ``_make_client()`` before
+        you build a body that can be used once.
         """
         (writer, reader, first), lease = await start(
-            client, lease, self._make_client, lambda client: client.begin(head)
+            client, lease, self._make_client, lambda client: self._begin(client, head, body)
         )
+        fields = POST_FIELDS
+        if writer is None:
+            fields = {**POST_FIELDS, "content-length": str(len(first))}
+            body = b""  # Do not hold the clear bytes until the reply comes.
+        chunks = _one_chunk(body) if isinstance(body, bytes) else body
         failure = UploadError()
         try:
             self._check_open()
-            reply = await send(write_request(writer, first, chunks, lease, failure, self._check_open))
+            reply = await send(write_request(writer, first, chunks, lease, failure, self._check_open), fields)
             driver = CheckedStream(reader, reply.chunks, reply.close, self._limits.max_body_len)
             try:
                 validate_outer_response(reply.status, reply.content_types, reply.content_encodings)
@@ -257,7 +265,25 @@ class ClientCore(Generic[_EndpointT, _UrlT, _ReplyT]):
         finally:
             # The HTTP library can still run the body in a task of its own, and a push can still run in a worker
             # thread. close() is safe then: that push gives no bytes.
-            writer.close()
+            if writer is not None:
+                writer.close()
+
+    def _begin(
+        self, client: Client, head: RequestHead, body: bytes | AsyncGenerator[bytes, None]
+    ) -> tuple[RequestWriter | None, ResponseReader, bytes]:
+        """Write the start of one request. Without a writer, it is the whole request.
+
+        Each part of an upload has a cost of its own, so a small body goes out with its head. A body that ``protect()``
+        would refuse goes in parts: it then gets the limits and the errors of an upload.
+        """
+        if (
+            isinstance(body, bytes)
+            and len(body) <= min(PUSH_LEN, self._limits.max_body_len, self._limits.max_request_bytes)
+            and all(field.value == str(len(body)) for field in head.headers if field.name == "content-length")
+        ):
+            wire, reader = client.protect(head, body)
+            return None, reader, wire
+        return client.begin(head)
 
     def _check_open(self) -> None:
         if self._closed:
@@ -311,3 +337,7 @@ class ClientCore(Generic[_EndpointT, _UrlT, _ReplyT]):
     def delete(self, url: _UrlT, **options: Any) -> _ReplyT:
         """Send one protected ``DELETE`` request."""
         return self.request("DELETE", url, **options)
+
+
+async def _one_chunk(body: bytes) -> AsyncGenerator[bytes, None]:
+    yield body

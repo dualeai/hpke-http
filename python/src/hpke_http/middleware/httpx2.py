@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, AsyncIterator, Coroutine, Mapping, Sequence
-from contextlib import aclosing, asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Coroutine, Generator, Iterable, Mapping, Sequence
+from contextlib import aclosing, asynccontextmanager, closing
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from typing import Any, Self, cast
 
@@ -11,7 +11,6 @@ import httpx2
 
 from hpke_http.middleware._client import (
     DEFAULT_GET_TIMEOUT_S,
-    POST_FIELDS,
     CheckedReply,
     ClientCore,
     Closable,
@@ -19,9 +18,14 @@ from hpke_http.middleware._client import (
     OuterReply,
     reject_options,
 )
-from hpke_http.middleware._exchange import CheckedStream
+from hpke_http.middleware._exchange import PUSH_LEN, CheckedStream
 from hpke_http.middleware._native_async import finish
-from hpke_http.protocol import DEFAULT_LIMITS, Limits, StateError
+from hpke_http.protocol import (
+    DEFAULT_LIMITS,
+    Limits,
+    StateError,
+    _as_bytes,  # pyright: ignore[reportPrivateUsage]
+)
 from hpke_http.transport import TransportError
 
 # Options that add credentials, cookies, hooks, redirects, or request defaults to the outer requests.
@@ -242,14 +246,25 @@ class HPKEAsyncClient(ClientCore[HPKEEndpoint, str | httpx2.URL, Coroutine[Any, 
         if live and "timeout" not in request_options:
             timeout["read"] = None
 
-        async def send(body: AsyncIterator[bytes]) -> OuterReply:
+        async def send(body: AsyncIterator[bytes], fields: dict[str, str]) -> OuterReply:
             try:
-                return await _send(self._outer_http, "POST", self._endpoint, POST_FIELDS, body, timeout)
+                return await _send(self._outer_http, "POST", self._endpoint, fields, body, timeout)
             except _NETWORK_ERRORS as error:
                 raise TransportError("network_error", "protected HTTP request failed") from error
 
         client, lease = await self._make_client()
-        driver, headers = await self._exchange(client, lease, head, _request_chunks(logical.stream), send)
+        try:
+            # Bytes and a form are streams of both kinds, with no await between their parts. A stream of the async kind
+            # only can wait there, so each of its parts must go out at once: do not join them.
+            if isinstance(logical.stream, httpx2.SyncByteStream):
+                # If the call fails before the upload, its error would keep the source open.
+                with closing(_join_parts(logical.stream)) as blocks:
+                    driver, headers = await self._exchange(client, lease, head, _plain_body(blocks), send)
+            else:
+                driver, headers = await self._exchange(client, lease, head, _live_chunks(logical.stream), send)
+        finally:
+            # start() closes it too, but does not run if the source of the body fails.
+            client.close()
         return HPKEStreamResponse(
             driver,
             logical,
@@ -315,13 +330,45 @@ async def _raw_chunks(response: httpx2.Response) -> AsyncIterator[bytes]:
         await finish(response.aclose())
 
 
-async def _request_chunks(source: httpx2.SyncByteStream | httpx2.AsyncByteStream) -> AsyncGenerator[bytes, None]:
-    if isinstance(source, httpx2.AsyncByteStream):
-        async for chunk in source:
-            yield chunk
-    else:
-        for chunk in source:
-            yield chunk
+def _join_parts(parts: Iterable[bytes]) -> Generator[bytes | None, None, None]:
+    """Join parts up to ``PUSH_LEN`` bytes. If this gives more than one block, yield None first.
+
+    A form has many parts of a few bytes, and each part of an upload has a cost of its own.
+    """
+    held: list[bytes] = []
+    size = 0
+    whole = True
+    for part in parts:
+        data = _as_bytes(part)
+        if held and size + len(data) > PUSH_LEN:
+            if whole:
+                whole = False
+                yield None
+            block, held, size = b"".join(held), [], 0
+            yield block
+        held.append(data)
+        size += len(data)
+    yield b"".join(held)
+
+
+def _plain_body(blocks: Generator[bytes | None, None, None]) -> bytes | AsyncGenerator[bytes, None]:
+    """Return the whole body if it is one block, or else its blocks."""
+    whole = next(blocks)
+    if whole is None:
+        return _joined_chunks(blocks)
+    blocks.close()  # It still holds clear bytes.
+    return whole
+
+
+async def _joined_chunks(blocks: Iterable[bytes | None]) -> AsyncGenerator[bytes, None]:
+    for block in blocks:
+        if block:
+            yield block
+
+
+async def _live_chunks(source: httpx2.AsyncByteStream) -> AsyncGenerator[bytes, None]:
+    async for chunk in source:
+        yield chunk
 
 
 __all__ = ["HPKEAsyncClient", "HPKEEndpoint", "HPKEStreamResponse"]

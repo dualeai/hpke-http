@@ -206,20 +206,26 @@ async def test_one_asgi_event_carries_many_upload_chunks() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("whole", [False, True], ids=["parts", "whole"])
 @pytest.mark.parametrize(
     ("method", "size", "sent", "got"),
     [
         (Method.POST, 0, None, []),
         (Method.POST, 0, "0", ["0"]),
         (Method.GET, 1, None, ["1"]),
-        # The engine keeps the field of an upload under 64 bytes, and drops it from a larger one.
+        # The engine keeps the field of an upload under 64 bytes, and drops it from a larger one. It keeps the field of
+        # a whole request that zstd does not make shorter.
         (Method.POST, 63, "63", ["63"]),
         (Method.POST, 64, "64", ["64"]),
         (Method.POST, 700_000, None, ["700000"]),
     ],
 )
 async def test_the_app_gets_the_size_of_the_clear_body(
-    method: Method, size: int, sent: str | None, got: list[str]
+    method: Method,
+    size: int,
+    sent: str | None,
+    got: list[str],
+    whole: bool,  # noqa: FBT001
 ) -> None:
     keys = make_local_keys()
     # zstd cannot make random bytes shorter, so the middleware stores the largest body in more than one step.
@@ -234,8 +240,12 @@ async def test_the_app_gets_the_size_of_the_clear_body(
 
     fields = () if sent is None else (Header("content-length", sent),)
     with Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID) as client:
-        writer, reader, first = client.begin(RequestHead(method, "api.example.test", "/upload", fields))
-    wire = first + writer.push(clear) + writer.finish()
+        head = RequestHead(method, "api.example.test", "/upload", fields)
+        if whole:
+            wire, reader = client.protect(head, clear)
+        else:
+            writer, reader, wire = client.begin(head)
+            wire += writer.push(clear) + writer.finish()
     parts = [_part(wire[at : at + 64 * 1024], more_body=True) for at in range(0, len(wire), 64 * 1024)]
     events = await _host_reply(app, keys, [*parts, _part(b"")])
     assert read_reply(reader, events[1]["body"]) == Response(204)

@@ -22,7 +22,8 @@ from hpke_http.protocol import (
 from hpke_http.transport import TransportError
 
 # The clear bytes of one call of the writer. It bounds the memory of the call, and the wait of a cancel.
-_PUSH_LEN = 256 * 1024
+# A body in memory up to this size goes out as one whole request, and the HTTPX2 client joins small parts up to it.
+PUSH_LEN = 256 * 1024
 
 
 @dataclass(slots=True)
@@ -33,26 +34,31 @@ class UploadError:
 
 
 async def write_request(
-    writer: RequestWriter,
+    writer: RequestWriter | None,
     first: bytes,
     chunks: AsyncGenerator[bytes, None],
     lease: KeyLease,
     failure: UploadError,
     check_open: Callable[[], None],
 ) -> AsyncGenerator[bytes, None]:
-    """Yield the protected bytes of one request. Keep the error that ends them in ``failure``."""
+    """Yield the protected bytes of one request. Keep the error that ends them in ``failure``.
+
+    Without a ``writer``, ``first`` is the whole request, and ``chunks`` is not read.
+    """
     try:
         check_open()
         if not lease.valid():
             raise TransportError("discovery_expired", "the lease of the server key ended before the POST")
         yield first
+        if writer is None:
+            return
         turn = Turn()
         async with aclosing(chunks):
             async for chunk in chunks:
                 check_open()
                 data = _as_bytes(chunk)
-                for offset in range(0, len(data), _PUSH_LEN):
-                    part = data[offset : offset + _PUSH_LEN]
+                for offset in range(0, len(data), PUSH_LEN):
+                    part = data[offset : offset + PUSH_LEN]
                     if len(part) <= INLINE_LEN:
                         await turn.used(len(part))
                         yield writer.push(part)
@@ -64,7 +70,8 @@ async def write_request(
         failure.error = error
         raise
     finally:
-        writer.close()
+        if writer is not None:
+            writer.close()
 
 
 class CheckedStream:

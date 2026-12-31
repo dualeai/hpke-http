@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import os
 from collections.abc import AsyncIterator
+from typing import Any, cast
 
 import httpx2
 import pytest
@@ -62,3 +64,39 @@ async def test_pinned_key_uses_one_post_for_each_body_shape() -> None:
         assert b"file-content" in bodies[2]
     finally:
         server.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("size", "most"), [(200_000, 1), (1024 * 1024, 10)], ids=["whole", "in parts"])
+async def test_the_small_parts_of_a_form_go_out_together(size: int, most: int) -> None:
+    # HTTPX2 gives each header and each value of a form alone, and a file in parts of 64 KiB: here more than 40 parts.
+    keys = make_local_keys(KEY_ID)
+    server = Server(keys.server_private_key, keys.key_record)
+    outer: list[bytes] = []
+
+    class Transport(httpx2.AsyncBaseTransport):
+        """Keep the outer parts. MockTransport joins them."""
+
+        async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+            outer.extend([part async for part in cast("httpx2.AsyncByteStream", request.stream)])
+            opened = open_request(server, b"".join(outer), PSK)
+            assert opened.body == clear
+            return httpx2.Response(
+                200, headers={"content-type": RESPONSE_MEDIA_TYPE}, content=opened.right.protect(200, (), b"ok")
+            )
+
+    options: dict[str, Any] = {
+        "headers": {"content-type": "multipart/form-data; boundary=x"},
+        "data": {f"field{number}": str(number) for number in range(20)},
+        "files": {"file": ("a.bin", os.urandom(size))},
+    }
+    clear = httpx2.Request("POST", LOGICAL_URL, **options).read()
+
+    async with (
+        HPKEEndpoint(ENDPOINT, pinned_key=keys.server_public_key, transport=Transport()) as source,
+        HPKEAsyncClient(source, PSK, PSK_ID) as client,
+    ):
+        options["files"] = {"file": ("a.bin", io.BytesIO(options["files"]["file"][1]))}
+        assert (await client.post(LOGICAL_URL, **options)).content == b"ok"
+    server.close()
+    assert len(outer) <= most
