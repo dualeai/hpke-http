@@ -225,7 +225,7 @@ class ClientCore(Generic[_EndpointT, _UrlT, _ReplyT]):
         lease: KeyLease,
         head: RequestHead,
         chunks: AsyncGenerator[bytes, None],
-        send: Callable[[AsyncIterator[bytes]], Awaitable[OuterReply]],
+        send: Callable[[AsyncGenerator[bytes, None]], Awaitable[OuterReply]],
     ) -> tuple[CheckedStream, tuple[Header, ...]]:
         """Send one protected request with ``send``, and check the head of its reply.
 

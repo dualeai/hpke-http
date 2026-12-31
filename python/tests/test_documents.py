@@ -15,7 +15,10 @@ from aiohttp import web
 from hpke_http import Limits, Server, _native
 from hpke_http.middleware._client import DEFAULT_GET_TIMEOUT_S
 from hpke_http.middleware._socket import ending_secs, silence_secs
-from hpke_http.middleware.aiohttp import DEFAULT_OPEN_TIMEOUT_S
+from hpke_http.middleware.aiohttp import (
+    _CLEANUP_TIMEOUT_S,  # pyright: ignore[reportPrivateUsage]
+    DEFAULT_OPEN_TIMEOUT_S,
+)
 from hpke_http.testing import make_local_keys
 
 ROOT = Path(__file__).parents[2]
@@ -174,6 +177,7 @@ def test_each_number_in_the_text_is_that_of_the_code() -> None:
         "python/README.md": (
             f"more than {ping} seconds: each side sends a ping after {ping} quiet seconds",
             f"| {get} seconds |",
+            f"waits up to {int(_CLEANUP_TIMEOUT_S)} seconds for the cleanup",
             f"| {wait} seconds, from",
             f"aiohttp.web reads the rest for {rest} seconds after your handler returns",
         ),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import io
 import os
@@ -10,7 +11,7 @@ import ssl
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import cast
+from typing import Any, Self, cast
 
 import aiohttp
 import pytest
@@ -559,6 +560,85 @@ async def test_a_reply_that_nobody_read_fails_after_a_close_of_the_endpoint() ->
 
 
 @pytest.mark.asyncio
+@each_kind
+@pytest.mark.parametrize("end", ["refusal", "cancel"])
+async def test_a_close_of_the_endpoint_waits_for_the_source(kind: str, end: str) -> None:
+    # A program often ends just after the close, and asyncio.run() then cancels each task that still runs.
+    keys, work, never = make_local_keys(KEY_ID), SlowEnd(), asyncio.Event()
+    with Server(keys.server_private_key, keys.key_record) as server:
+        handler = _refuse_early(server, after=work.started if end == "refusal" else never)
+        async with _connected(handler, keys) as (endpoint, session):
+            call = asyncio.create_task(session.post(UPLOAD_URL, data=_upload(kind, work)))
+            await work.started.wait()
+            if end == "cancel":
+                call.cancel()
+            await asyncio.wait({call})
+            await work.cancelled.wait()
+            closing = asyncio.create_task(endpoint.close())
+            await _loop_turns(200)
+            waited = not closing.done()
+            work.release.set()
+            await closing
+            cleaned_up = work.cleaned_up
+            never.set()
+            assert (waited, cleaned_up) == (True, True)
+
+
+@pytest.mark.asyncio
+async def test_sources_can_close_their_own_endpoint() -> None:
+    # Such a close must wait neither for its own source nor for the other one, which waits for it.
+    keys, answer = make_local_keys(KEY_ID), asyncio.Event()
+    # The two sources and this test.
+    started, closed = asyncio.Barrier(3), asyncio.Barrier(3)
+    with Server(keys.server_private_key, keys.key_record) as server:
+        async with _connected(_refuse_early(server, after=answer), keys) as (endpoint, session):
+
+            async def source() -> AsyncIterator[bytes]:
+                try:
+                    yield os.urandom(1024)
+                    await started.wait()
+                    await asyncio.Event().wait()
+                finally:
+                    await endpoint.close()
+                    await closed.wait()
+
+            calls = [asyncio.create_task(session.post(UPLOAD_URL, data=source())) for _ in range(2)]
+            await started.wait()
+            answer.set()
+            await asyncio.wait_for(closed.wait(), 2)
+            await asyncio.wait(calls)
+
+
+@pytest.mark.asyncio
+async def test_a_source_of_a_nested_call_can_close_the_outer_endpoint() -> None:
+    keys = make_local_keys(KEY_ID)
+    started, closed, never = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    with Server(keys.server_private_key, keys.key_record) as server:
+        async with (
+            _connected(_refuse_early(server, after=never), keys) as (outer_endpoint, outer_session),
+            _connected(_refuse_early(server, after=closed), keys) as (_, inner_session),
+        ):
+
+            async def inner() -> AsyncIterator[bytes]:
+                yield os.urandom(1024)
+                await outer_endpoint.close()
+                closed.set()
+
+            async def outer() -> AsyncIterator[bytes]:
+                try:
+                    yield os.urandom(1024)
+                    started.set()
+                    await never.wait()
+                finally:
+                    await inner_session.post(UPLOAD_URL, data=inner())
+
+            call = asyncio.create_task(outer_session.post(UPLOAD_URL, data=outer()))
+            await started.wait()
+            call.cancel()
+            await asyncio.wait_for(closed.wait(), 2)
+
+
+@pytest.mark.asyncio
 async def test_an_endpoint_does_not_share_its_connector() -> None:
     # A close of the endpoint must end the calls in flight, and only a close of the connector does.
     pin = make_local_keys(KEY_ID).server_public_key
@@ -579,6 +659,168 @@ async def test_a_refused_upload_frees_its_connection_before_its_cleanup_ends() -
             assert (await asyncio.wait_for(next_call, 2)).status == 503
             assert not work.cleaned_up
             work.release.set()
+
+
+@pytest.mark.asyncio
+async def test_a_close_of_the_endpoint_does_not_wait_without_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("hpke_http.middleware.aiohttp._CLEANUP_TIMEOUT_S", 0.05)
+    keys, work = make_local_keys(KEY_ID), SlowEnd()
+    with Server(keys.server_private_key, keys.key_record) as server:
+        async with _connected(_refuse_early(server, after=work.started), keys) as (endpoint, session):
+            upload = _upload("iterable", work)
+            assert (await session.post(UPLOAD_URL, data=upload)).status == 503
+            try:
+                await asyncio.wait_for(endpoint.close(), 2)
+                # The limit ends the wait only, and not the cleanup.
+                assert not work.cleaned_up
+            finally:
+                work.release.set()
+            await _loop_turns()
+            assert work.cleaned_up
+
+
+class _Flood:
+    """A source with no end, which waits at a ``yield`` when the network is full. No cancel can reach it there."""
+
+    def __init__(self) -> None:
+        self.sent = 0
+        self.ended = asyncio.Event()
+        self.owner: HPKEEndpoint | None = None
+        self.error: Exception | None = None
+
+    async def __aiter__(self) -> AsyncGenerator[bytes, None]:
+        try:
+            while True:
+                yield os.urandom(256 * 1024)  # Bytes that zstd cannot make smaller.
+                self.sent += 1
+        finally:
+            await _loop_turns(50)
+            if self.owner is not None:
+                await self.owner.close()
+            self.ended.set()
+            if self.error is not None:
+                raise self.error
+
+    async def fill_the_network(self, then: asyncio.Event | None = None) -> None:
+        """Wait until the network took parts and takes no more, and set ``then``."""
+        before = 0
+        while not self.sent or self.sent != before:
+            before = self.sent
+            await asyncio.sleep(0.1)
+        if then is not None:
+            then.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own_generator", [True, False])
+@pytest.mark.parametrize("end", ["refusal", "cancel", "timeout"])
+async def test_a_source_cleans_up_after_an_end_on_a_full_network(end: str, own_generator: bool) -> None:  # noqa: FBT001
+    keys, flood, answer = make_local_keys(KEY_ID), _Flood(), asyncio.Event()
+    with Server(keys.server_private_key, keys.key_record) as server:
+        async with _connected(_refuse_early(server, after=answer), keys) as (endpoint, session):
+            timeout = aiohttp.ClientTimeout(total=1) if end == "timeout" else None
+            data = aiter(flood) if own_generator else flood
+            call = asyncio.create_task(session.post(UPLOAD_URL, data=data, timeout=timeout))
+            await flood.fill_the_network(then=answer if end == "refusal" else None)
+            if end == "cancel":
+                call.cancel()
+            await asyncio.wait({call})
+            await endpoint.close()
+            cleaned_up = flood.ended.is_set()
+            answer.set()
+            assert cleaned_up
+            if end == "refusal":
+                assert call.result().status == 503
+            elif end == "cancel":
+                assert call.cancelled()
+            else:
+                assert isinstance(call.exception(), TransportError)
+
+
+@pytest.mark.asyncio
+async def test_a_source_on_a_full_network_can_close_its_own_endpoint() -> None:
+    keys, flood, answer = make_local_keys(KEY_ID), _Flood(), asyncio.Event()
+    with Server(keys.server_private_key, keys.key_record) as server:
+        async with _connected(_refuse_early(server, after=answer), keys) as (endpoint, session):
+            flood.owner = endpoint
+            call = asyncio.create_task(session.post(UPLOAD_URL, data=flood))
+            await flood.fill_the_network(then=answer)
+            assert (await call).status == 503
+            await asyncio.wait_for(flood.ended.wait(), 2)
+
+
+@pytest.mark.asyncio
+async def test_a_source_that_fails_in_its_cleanup_does_not_hold_the_close() -> None:
+    keys, flood, answer = make_local_keys(KEY_ID), _Flood(), asyncio.Event()
+    flood.error = ValueError("the cleanup failed")
+    logged: list[object] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: logged.append(context.get("exception")))
+    with Server(keys.server_private_key, keys.key_record) as server:
+        async with _connected(_refuse_early(server, after=answer), keys) as (endpoint, session):
+            call = asyncio.create_task(session.post(UPLOAD_URL, data=flood))
+            await flood.fill_the_network(then=answer)
+            assert (await call).status == 503
+            await asyncio.wait_for(endpoint.close(), 2)
+            assert flood.ended.is_set()
+    gc.collect()  # asyncio logs the error of a task when it frees the task.
+    assert logged == [flood.error]
+
+
+class _Reader:
+    """An async iterator that is not a generator, such as an open file: the caller can use it after the call."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> bytes:
+        return os.urandom(1024)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_the_client_does_not_close_a_reader_of_the_caller() -> None:
+    keys, reader = make_local_keys(KEY_ID), _Reader()
+    with Server(keys.server_private_key, keys.key_record) as server:
+        async with _connected(_refuse_early(server), keys) as (endpoint, session):
+            assert (await session.post(UPLOAD_URL, data=reader)).status == 503
+            await endpoint.close()
+            assert not reader.closed
+
+
+@pytest.mark.asyncio
+async def test_a_close_of_the_endpoint_ends_the_upload_of_an_open_reply() -> None:
+    keys, flood, answer = make_local_keys(KEY_ID), _Flood(), asyncio.Event()
+    with Server(keys.server_private_key, keys.key_record) as server:
+        async with _connected(_early_events(server, after=answer), keys) as (endpoint, session):
+            filling = asyncio.create_task(flood.fill_the_network(then=answer))
+            async with session.stream("POST", UPLOAD_URL, data=flood) as reply:
+                await filling
+                assert reply.status == 200
+                await endpoint.close()
+                assert flood.ended.is_set()
+
+
+@pytest.mark.asyncio
+async def test_two_closes_in_one_loop_turn_close_the_body_one_time() -> None:
+    # The ends of nested ``async with`` blocks run with no loop turn between them.
+    keys, flood, answer = make_local_keys(KEY_ID), _Flood(), asyncio.Event()
+    logged: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: logged.append(context))
+    with Server(keys.server_private_key, keys.key_record) as server:
+        async with _connected(_refuse_early(server, after=answer), keys) as (endpoint, session):
+            filling = asyncio.create_task(flood.fill_the_network(then=answer))
+            async with session.stream("POST", UPLOAD_URL, data=flood) as reply:
+                assert reply.status == 503
+                await filling
+            await endpoint.close()
+            assert flood.ended.is_set()
+    gc.collect()  # asyncio logs the error of a task when it frees the task.
+    assert logged == []
 
 
 @pytest.mark.asyncio

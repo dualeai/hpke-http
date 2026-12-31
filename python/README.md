@@ -546,9 +546,12 @@ Use `async with` to close clients, endpoints, and live replies. For manual clean
   endpoint cuts it, and both sides get code 1006.
 - Async body sources: put the cleanup of an async generator in a `finally` block inside
   it. The HTTPX2 client closes the generator, but the call can end before this cleanup does.
-  The aiohttp client does not close your async iterable. Do not call `aclose()` just
-  after a cancel, a timeout, or an early reply: with aiohttp and some HTTPX2 transports,
-  another task can still read the source, and `aclose()` raises `RuntimeError`.
+  The aiohttp client closes a generator that it began to read, and `await endpoint.close()`
+  waits up to 10 seconds for the cleanup. That wait can miss a source in a form: if your
+  program ends just after the upload, first wait for the end of that cleanup yourself. Do
+  not call `aclose()` just after a cancel, a timeout, or an early reply: with aiohttp and
+  some HTTPX2 transports, another task can still read the source, and `aclose()` raises
+  `RuntimeError`.
 
 Keep few copies of secrets: Python cannot erase `bytes` in place.
 

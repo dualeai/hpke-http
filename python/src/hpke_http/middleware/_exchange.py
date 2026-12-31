@@ -39,7 +39,7 @@ async def write_request(
     lease: KeyLease,
     failure: UploadError,
     check_open: Callable[[], None],
-) -> AsyncIterator[bytes]:
+) -> AsyncGenerator[bytes, None]:
     """Yield the protected bytes of one request. Keep the error that ends them in ``failure``."""
     try:
         check_open()
