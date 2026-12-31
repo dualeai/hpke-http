@@ -8,7 +8,7 @@ from contextlib import suppress
 
 from starlette.types import Message, Receive, Send
 
-from hpke_http.middleware._native_async import cancel_and_wait
+from hpke_http.middleware._native_async import Turn, cancel_and_wait
 from hpke_http.middleware._socket import CUT, OUTER_FAULT, OUTER_OK, SocketCore, SocketEndedError
 from hpke_http.protocol import (
     AdmittedSocket,
@@ -98,6 +98,7 @@ class AppSocket:
         # The start and the body of a refusal that the app writes.
         self._refusal: tuple[int, tuple[Header, ...]] | None = None
         self._body = bytearray()
+        self._turn = Turn()
 
     def _core(self) -> SocketCore | None:
         if not self._answer.done() or self._answer.cancelled():
@@ -110,8 +111,12 @@ class AppSocket:
         if self._connecting:
             self._connecting = False
             return {"type": "websocket.connect"}
-        # A cancel of this call does not cancel the answer.
-        await asyncio.wait((self._answer,))
+        if not self._answer.done():
+            # A cancel of this call does not cancel the answer.
+            await asyncio.wait((self._answer,))
+        # Nothing below suspends while messages wait in the queue, or after the end. So let the other tasks run here:
+        # the message is still in the queue, and a cancel loses none.
+        await self._turn.used(0)
         core = self._core()
         message = SocketClose(CUT) if core is None else await core.receive()
         match message:
