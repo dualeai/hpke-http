@@ -1,4 +1,4 @@
-import { InitializationError, installNative } from "./index.js";
+import { HpkeError, installNative } from "./index.js";
 
 export * from "./api.js";
 
@@ -17,22 +17,23 @@ export type BrowserWasmInput =
 let initialization: Promise<void> | undefined;
 
 /**
- * Load and verify the browser ESM WASM module exactly once.
+ * Load and check the WebAssembly module of this package.
  *
  * The first call selects the WASM input. Later calls share its result. After
- * a failed call, a new call can try again. The loader imports its JS glue only
- * when called, before it uses the input. A site CSP must allow that module,
- * any WASM fetch, and WASM instantiation (`'wasm-unsafe-eval'` in `script-src`).
- * The runtime must provide WebAssembly, Fetch, Web Crypto, and Web Streams.
+ * a failed call, a new call can try again. The call first imports a JavaScript
+ * module of this package. A site CSP must allow that module, any WASM fetch,
+ * and WASM instantiation (`'wasm-unsafe-eval'` in `script-src`).
+ * What the browser must have: https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#runtime-support
  */
 export function initialize(input?: BrowserWasmInput): Promise<void> {
   initialization ??= initializeOnce(input).catch((error: unknown) => {
     initialization = undefined;
-    if (error instanceof InitializationError) {
+    if (error instanceof HpkeError && error.code === "initialization_failed") {
       throw error;
     }
-    throw new InitializationError(
-      `could not initialize hpke-http browser WASM; check the JS glue, WASM asset URL, and CSP: ${String(error)}`,
+    throw new HpkeError(
+      "initialization_failed",
+      `could not load the WebAssembly module of hpke-http; check its JavaScript module, the WASM asset URL, and the CSP: ${String(error)}`,
     );
   });
   return initialization;

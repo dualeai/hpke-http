@@ -1,6 +1,6 @@
 [package]
 name = "hpke-http"
-description = "HPKE engine for bounded HTTP requests and checked response records"
+description = "Encrypted HTTP requests, replies and WebSockets with HPKE: the engine of the Python and TypeScript packages"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,10 +11,13 @@ documentation = "https://docs.rs/hpke-http"
 readme = "../../README.md"
 keywords = ["hpke", "http", "encryption", "rfc9180"]
 categories = ["cryptography", "web-programming"]
+# The test vectors are larger than the code, and only the tests read them.
+exclude = ["/benches", "/tests"]
 
 [dependencies]
 base64ct.workspace = true
 getrandom.workspace = true
+httpdate.workspace = true
 ml-kem = { version = "0.3.7", default-features = false, features = ["alloc", "zeroize"] }
 sha3 = { version = "0.12", default-features = false, features = ["zeroize"] }
 shake = { version = "0.1", default-features = false, features = ["zeroize"] }

@@ -4,19 +4,24 @@
 <body data-result="pending">pending</body>
 <script type="module">
   import {
-    DiscoveredEndpoint,
+    HpkeEndpoint,
     RESPONSE_MEDIA_TYPE,
     Server,
+    StartReader,
     createHpkeFetch,
+    createHpkeWebSocket,
     generateKeyPair,
     initialize,
   } from "../dist/browser.js";
+  import { serverSteps } from "./whole-request.mjs";
 
+  const { openRequest } = serverSteps(StartReader);
   const text = new TextEncoder();
   let hpkeFetch;
   let overflowFetch;
   let discoveryFetch;
   let discoverySource;
+  let HpkeWebSocket;
   let badDiscoveryFetch;
   let badDiscoverySource;
   let server;
@@ -32,64 +37,55 @@
 
   try {
     await initialize();
-    const keys = generateKeyPair(text.encode("browser-key"));
+    const keys = generateKeyPair(7);
     const psk = text.encode("a 32-byte minimum browser credential");
     const pskId = text.encode("browser-tenant");
     server = new Server(keys.privateKey, keys.publicKey);
     hpkeFetch = createHpkeFetch({
-      endpoint: "https://api.example.test/protected",
-      key: { kind: "pin", publicKey: keys.publicKey },
+      endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+        pinnedKey: keys.publicKey,
+        fetch: async (input, init) => {
+          const outer = new Request(input, init);
+          const { head, right } = openRequest(server, new Uint8Array(await outer.arrayBuffer()), psk);
+          if (["/browser-sse", "/browser-late", "/browser-abort"].includes(head.path)) {
+            const { first: start, writer } = right.begin(200, [
+              { name: "content-type", value: "text/event-stream; charset=utf-8" },
+            ]);
+            try {
+              const first = new Uint8Array([...start, ...writer.sealEvent(text.encode(": ready\n\n"))]);
+              const nextEvent = writer.sealEvent(text.encode("data: two\n\n"));
+              if (head.path === "/browser-late") {
+                nextEvent[nextEvent.length - 1] ^= 1;
+              }
+              const end = writer.finish();
+              const live = head.path === "/browser-sse";
+              const last = live ? end : new Uint8Array([...nextEvent, ...end]);
+              return await globalThis.fetch("/relay", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  first: Array.from(first),
+                  ...(live ? { middle: Array.from(nextEvent) } : {}),
+                  last: Array.from(last),
+                }),
+                signal: outer.signal,
+              });
+            } finally {
+              writer.close();
+            }
+          }
+          if (head.path !== "/browser") {
+            throw new Error(`unexpected authenticated path: ${head.path}`);
+          }
+          const reply = right.protect(200, [{ name: "content-type", value: "text/plain" }], text.encode("browser-ok"));
+          return new Response(reply, {
+            status: 200,
+            headers: { "content-type": RESPONSE_MEDIA_TYPE },
+          });
+        },
+      }),
       psk,
       pskId,
-      fetch: async (input, init) => {
-        const outer = new Request(input, init);
-        const opened = server
-          .preparse(new Uint8Array(await outer.arrayBuffer()))
-          .authenticate(psk)
-          .admit({ accepted: true });
-        if (["/browser-sse", "/browser-late", "/browser-abort"].includes(opened.request.path)) {
-          const writer = opened.startResponse(200, [
-            { name: "content-type", value: "text/event-stream; charset=utf-8" },
-          ]);
-          try {
-            const first = new Uint8Array([
-              ...writer.start,
-              ...writer.sealSseBlock(text.encode(": ready\n\n")),
-            ]);
-            const nextBlock = writer.sealSseBlock(text.encode("data: two\n\n"));
-            if (opened.request.path === "/browser-late") {
-              nextBlock[nextBlock.length - 1] ^= 1;
-            }
-            const end = writer.finish();
-            const live = opened.request.path === "/browser-sse";
-            const last = live ? end : new Uint8Array([...nextBlock, ...end]);
-            return await globalThis.fetch("/relay", {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: JSON.stringify({
-                first: Array.from(first),
-                ...(live ? { middle: Array.from(nextBlock) } : {}),
-                last: Array.from(last),
-              }),
-              signal: outer.signal,
-            });
-          } finally {
-            writer.close();
-          }
-        }
-        if (opened.request.path !== "/browser") {
-          throw new Error(`unexpected authenticated path: ${opened.request.path}`);
-        }
-        const envelope = opened.protectResponse({
-          status: 200,
-          headers: [{ name: "content-type", value: "text/plain" }],
-          body: text.encode("browser-ok"),
-        });
-        return new Response(envelope, {
-          status: 200,
-          headers: { "content-type": RESPONSE_MEDIA_TYPE },
-        });
-      },
     });
 
     const response = await hpkeFetch("https://api.example.test/browser");
@@ -97,21 +93,21 @@
       throw new Error("authenticated browser Fetch response did not round-trip");
     }
     overflowFetch = createHpkeFetch({
-      endpoint: "https://api.example.test/protected",
-      key: { kind: "pin", publicKey: keys.publicKey },
+      endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+        pinnedKey: keys.publicKey,
+        fetch: async (input, init) => {
+          const outer = new Request(input, init);
+          const { body, right } = openRequest(server, new Uint8Array(await outer.arrayBuffer()), psk);
+          if (new TextDecoder().decode(body) !== "overflow-check") {
+            throw new Error("browser stream lost the buffered prefix");
+          }
+          return new Response(right.protect(204), {
+            status: 200, headers: { "content-type": RESPONSE_MEDIA_TYPE },
+          });
+        },
+      }),
       psk, pskId,
       limits: { maxBodyLength: 1, maxRequestBytes: 128 * 1024 },
-      fetch: async (input, init) => {
-        const outer = new Request(input, init);
-        const opened = server.preparse(new Uint8Array(await outer.arrayBuffer()))
-          .authenticate(psk).admit({ accepted: true });
-        if (new TextDecoder().decode(opened.request.body) !== "overflow-check") {
-          throw new Error("browser stream lost the buffered prefix");
-        }
-        return new Response(opened.protectResponse({ status: 204 }), {
-          status: 200, headers: { "content-type": RESPONSE_MEDIA_TYPE },
-        });
-      },
     });
     const uploadParts = ["o", "v", "erflow-check"];
     let uploadPart = 0;
@@ -128,37 +124,37 @@
     if (overflow.status !== 204) throw new Error("browser buffered prefix stream failed");
     const live = await hpkeFetch("https://api.example.test/browser-sse");
     if (live.status !== 200 || live.body === null) {
-      throw new Error("browser SSE response did not expose a checked START");
+      throw new Error("browser SSE response did not expose a checked head");
     }
     const reader = live.body.getReader();
     const firstRead = await Promise.race([
       reader.read(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("first browser SSE block timed out")), 5000)),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("first browser event timed out")), 5000)),
     ]);
     if (new TextDecoder().decode(firstRead.value) !== ": ready\n\n") {
-      throw new Error("first checked browser SSE block did not match");
+      throw new Error("first checked browser event did not match");
     }
-    // The local relay holds the second block and END as two separate parts.
+    // The local relay holds the second event and the last chunk as two separate parts.
     const released = await globalThis.fetch("/relay", { method: "PUT" });
     if (released.status !== 204) {
-      throw new Error("browser relay did not release the second block");
+      throw new Error("browser relay did not release the second event");
     }
     const secondRead = await Promise.race([
       reader.read(),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("second browser SSE block timed out")), 5000)),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("second browser event timed out")), 5000)),
     ]);
     if (new TextDecoder().decode(secondRead.value) !== "data: two\n\n") {
-      throw new Error("second checked browser SSE block did not match");
+      throw new Error("second checked browser event did not match");
     }
     const finished = await globalThis.fetch("/relay", { method: "PUT" });
     if (finished.status !== 204 || !(await reader.read()).done) {
-      throw new Error("browser SSE reply did not finish after checked END and EOF");
+      throw new Error("browser SSE reply did not finish after its checked last chunk");
     }
     const late = await hpkeFetch("https://api.example.test/browser-late");
     if (late.body === null) throw new Error("late-error response has no body");
     const lateReader = late.body.getReader();
     if (new TextDecoder().decode((await lateReader.read()).value) !== ": ready\n\n") {
-      throw new Error("late-error response lost its first checked block");
+      throw new Error("late-error response lost its first checked event");
     }
     await globalThis.fetch("/relay", { method: "PUT" });
     let lateFailed = false;
@@ -174,7 +170,7 @@
     if (aborted.body === null) throw new Error("abort response has no body");
     const abortReader = aborted.body.getReader();
     if (new TextDecoder().decode((await abortReader.read()).value) !== ": ready\n\n") {
-      throw new Error("abort response lost its first checked block");
+      throw new Error("abort response lost its first checked event");
     }
     controller.abort();
     let abortFailed = false;
@@ -190,10 +186,10 @@
     const root = new URL(location.href).searchParams.get("discovery_root");
     if (endpoint === null || root === null) throw new Error("browser key endpoint or its root is missing");
     const apiOrigin = new URL(endpoint).origin;
-    const wrongRoot = (await (await globalThis.fetch("/vectors/key-discovery-v3.json")).json()).root_public_key_pem;
+    const wrongRoot = (await (await globalThis.fetch("/vectors/key-discovery-v4.json")).json()).root_public_key_pem;
     document.cookie = "browser-cookie=must-not-leak; Secure; SameSite=Lax";
     let visibleCodingCount = 0;
-    const wrongRootSource = new DiscoveredEndpoint(endpoint, { trustedRoots: [wrongRoot] });
+    const wrongRootSource = new HpkeEndpoint(endpoint, { trustedRoots: [wrongRoot] });
     try {
       await wrongRootSource.getKey(new AbortController().signal);
       throw new Error("browser accepted a key from another root");
@@ -202,7 +198,7 @@
     } finally {
       wrongRootSource.close();
     }
-    discoverySource = new DiscoveredEndpoint(endpoint, {
+    discoverySource = new HpkeEndpoint(endpoint, {
       trustedRoots: [wrongRoot, root],
       fetch: async (input, init) => {
         const response = await globalThis.fetch(input, init);
@@ -216,7 +212,7 @@
       },
     });
     discoveryFetch = createHpkeFetch({
-      key: discoverySource,
+      endpoint: discoverySource,
       targetOrigin: "https://api.example.test",
       psk,
       pskId,
@@ -235,13 +231,37 @@
     if (uploaded.status !== 200 || (await uploaded.text()) !== "browser-form-upload-ok") {
       throw new Error("browser FormData did not reach the app with its field");
     }
+    HpkeWebSocket = createHpkeWebSocket({
+      endpoint: discoverySource, targetOrigin: "https://api.example.test", psk, pskId,
+    });
+    const result = (socket, type) => new Promise((resolve, reject) => {
+      socket.addEventListener(type, resolve, { once: true });
+      if (type !== "error") socket.addEventListener("error", (event) => reject(event.error), { once: true });
+    });
+    const socket = new HpkeWebSocket("wss://api.example.test/live", {
+      protocols: ["echo"], headers: { authorization: "Bearer inner-only" },
+    });
+    socket.binaryType = "arraybuffer";
+    await result(socket, "open");
+    if (socket.protocol !== "echo") throw new Error("the app did not get the subprotocol or the bearer token");
+    socket.send("h\u00e9llo");
+    if ((await result(socket, "message")).data !== "h\u00e9llo") throw new Error("the text message changed");
+    socket.send(new Uint8Array(200_000).fill(7));
+    const large = new Uint8Array((await result(socket, "message")).data);
+    if (large.length !== 200_000 || large.some((value) => value !== 7)) throw new Error("the large message changed");
+    socket.close(3000, "done");
+    const ended = await result(socket, "close");
+    if (ended.code !== 3000 || !ended.wasClean) throw new Error(`the socket ended with ${ended.code}`);
+    const refused = (await result(new HpkeWebSocket("wss://api.example.test/no-socket"), "error")).error;
+    if (refused.code !== "socket_refused" || refused.statusCode !== 403) throw refused;
     const fault = await globalThis.fetch(`${endpoint}?bad=1`, { credentials: "omit" });
-    if (fault.status !== 400 || !(await fault.text()).includes("query")) {
+    // A plain refusal has a status and no body.
+    if (fault.status !== 400 || (await fault.text()) !== "") {
       throw new Error("browser could not read a cross-origin endpoint fault");
     }
-    badDiscoverySource = new DiscoveredEndpoint(`${apiOrigin}/missing`, { trustedRoots: [root] });
+    badDiscoverySource = new HpkeEndpoint(`${apiOrigin}/missing`, { trustedRoots: [root] });
     badDiscoveryFetch = createHpkeFetch({
-      key: badDiscoverySource,
+      endpoint: badDiscoverySource,
       targetOrigin: "https://api.example.test",
       psk,
       pskId,
@@ -270,6 +290,7 @@
     hpkeFetch?.close();
     overflowFetch?.close();
     discoveryFetch?.close();
+    HpkeWebSocket?.close();
     discoverySource?.close();
     badDiscoveryFetch?.close();
     badDiscoverySource?.close();

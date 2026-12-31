@@ -22,6 +22,17 @@ pub enum Method {
 }
 
 impl Method {
+    /// Each method.
+    pub const ALL: [Self; 7] = [
+        Self::Get,
+        Self::Post,
+        Self::Put,
+        Self::Patch,
+        Self::Delete,
+        Self::Head,
+        Self::Options,
+    ];
+
     /// Return the method name used at the HTTP boundary.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -46,15 +57,9 @@ impl Method {
     ///
     /// Returns [`Error::UnsupportedMethod`] for any other name.
     pub fn from_bytes(value: &[u8]) -> Result<Self, Error> {
-        match value {
-            b"GET" => Ok(Self::Get),
-            b"POST" => Ok(Self::Post),
-            b"PUT" => Ok(Self::Put),
-            b"PATCH" => Ok(Self::Patch),
-            b"DELETE" => Ok(Self::Delete),
-            b"HEAD" => Ok(Self::Head),
-            b"OPTIONS" => Ok(Self::Options),
-            _ => Err(Error::UnsupportedMethod),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|method| method.as_bytes() == value)
+            .ok_or(Error::UnsupportedMethod)
     }
 }

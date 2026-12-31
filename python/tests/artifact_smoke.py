@@ -6,21 +6,22 @@ import asyncio
 import sys
 from importlib.metadata import version as distribution_version
 
+from exchange import open_request, read_reply
+
 from hpke_http import (
-    BINDING_ABI_VERSION,
     PACKAGE_VERSION,
-    PROTOCOL_ID,
     Client,
     Header,
     Method,
-    Request,
+    RequestHead,
     Response,
+    ResponseHead,
     Server,
     ServerKey,
 )
 from hpke_http.testing import LocalKeys, make_local_keys
 
-KEY_ID = b"artifact-key"
+KEY_ID = 7
 PSK = b"a 32-byte minimum artifact credential"
 PSK_ID = b"artifact-tenant"
 
@@ -29,69 +30,54 @@ def main() -> None:
     expected_version = sys.argv[1] if len(sys.argv) > 1 else distribution_version("hpke_http")
     if expected_version != PACKAGE_VERSION or expected_version != distribution_version("hpke_http"):
         raise RuntimeError("installed Python package version does not match the release candidate")
-    if PROTOCOL_ID != "hpke-http/4" or BINDING_ABI_VERSION != 9:
-        raise RuntimeError("installed Python binding identity is incoherent")
 
     keys = make_local_keys(KEY_ID)
-    with Server(keys.server_private_key, keys.key_record) as key_server:
-        if key_server.key_record is None:
-            raise RuntimeError("installed Python server returned no key record")
-        ServerKey.from_record(key_server.key_record, [keys.root_public_key])
     with (
         Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID) as client,
         Server(keys.server_private_key, keys.key_record) as server,
     ):
-        protected = client.protect(Request(method=Method.GET, authority="artifact.example.test", path="/smoke"))
-        opened = server.preparse(protected.envelope).authenticate(PSK).admit(accepted=True)
-        expected = Response(status=200, body=b"artifact-ok")
-        actual = protected.open_response(opened.protect_response(expected))
-        if actual != expected:
-            raise RuntimeError("installed Python artifact failed a public transaction")
+        check_key_record(server, keys)
+        check_whole_messages(client, server)
+        check_events(client, server)
+    asyncio.run(check_adapter_discovery(keys))
+
+
+def check_key_record(server: Server, keys: LocalKeys) -> None:
+    if server.key_record is None:
+        raise RuntimeError("installed Python server returned no key record")
+    if ServerKey.from_record(server.key_record, [keys.root_public_key]).key_id != KEY_ID:
+        raise RuntimeError("installed Python server returned another key record")
+
+
+def check_whole_messages(client: Client, server: Server) -> None:
+    wire, reader = client.protect(RequestHead(Method.GET, "artifact.example.test", "/smoke"))
+    opened = open_request(server, wire, PSK)
+    if read_reply(reader, opened.right.protect(200, body=b"artifact-ok")) != Response(200, body=b"artifact-ok"):
+        raise RuntimeError("installed Python artifact failed a public transaction")
 
     body = b"artifact-compression-" * 1024
-    with (
-        Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID) as client,
-        Server(keys.server_private_key, keys.key_record) as server,
-    ):
-        protected = client.protect(
-            Request(method=Method.POST, authority="artifact.example.test", path="/compressed", body=body)
-        )
-        if len(protected.envelope) >= len(body):
-            raise RuntimeError("installed Python artifact did not encode a compressed request")
-        opened = server.preparse(protected.envelope).authenticate(PSK).admit(accepted=True)
-        if opened.request.body != body:
-            raise RuntimeError("installed Python artifact did not restore the compressed request")
-        expected = Response(status=200, body=body)
-        encrypted = opened.protect_response(expected)
-        if len(encrypted) >= len(body) or protected.open_response(encrypted) != expected:
-            raise RuntimeError("installed Python artifact failed a compressed transaction")
+    wire, reader = client.protect(RequestHead(Method.POST, "artifact.example.test", "/compressed"), body)
+    if len(wire) >= len(body):
+        raise RuntimeError("installed Python artifact did not encode a compressed request")
+    opened = open_request(server, wire, PSK)
+    if opened.body != body:
+        raise RuntimeError("installed Python artifact did not restore the compressed request")
+    encrypted = opened.right.protect(200, body=body)
+    if len(encrypted) >= len(body) or read_reply(reader, encrypted) != Response(200, body=body):
+        raise RuntimeError("installed Python artifact failed a compressed transaction")
 
-    with (
-        Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID) as client,
-        Server(keys.server_private_key, keys.key_record) as server,
-    ):
-        protected = client.protect(Request(method=Method.GET, authority="artifact.example.test", path="/events"))
-        opened = server.preparse(protected.envelope).authenticate(PSK).admit(accepted=True)
-        sealer, start = opened.into_sealer(200, (Header("content-type", "text/event-stream"),))
-        opener = protected.into_opener()
-        try:
-            used, checked = opener.feed(start)
-            if used != len(start) or checked is None or checked.kind != "start" or checked.mode != "sse":
-                raise RuntimeError("installed Python artifact did not check the SSE head")
-            first = sealer.seal_sse_block(b": ready\n\n")
-            used, checked = opener.feed(first)
-            if used != len(first) or checked is None or checked.kind != "data" or checked.block != b": ready\n\n":
-                raise RuntimeError("installed Python artifact did not release one checked live block")
-            # The writer has not made END yet. The checked block is already available.
-            end = sealer.finish()
-            used, checked = opener.feed(end)
-            if used != len(end) or checked is None or checked.kind != "end" or opener.finish_eof() is not None:
-                raise RuntimeError("installed Python artifact did not check SSE completion")
-        finally:
-            sealer.close()
-            opener.close()
 
-    asyncio.run(check_adapter_discovery(keys))
+def check_events(client: Client, server: Server) -> None:
+    wire, reader = client.protect(RequestHead(Method.GET, "artifact.example.test", "/events"))
+    headers = (Header("content-type", "text/event-stream"),)
+    writer, first = open_request(server, wire, PSK).right.begin(200, headers)
+    if list(reader.feed(first)) != [ResponseHead(200, headers)]:
+        raise RuntimeError("installed Python artifact did not check the SSE head")
+    # The writer has not made its last chunk yet. The checked event is already available.
+    if list(reader.feed(writer.seal_event(b": ready\n\n"))) != [b": ready\n\n"]:
+        raise RuntimeError("installed Python artifact did not release one checked live event")
+    if [*reader.feed(writer.finish()), *reader.finish()]:
+        raise RuntimeError("installed Python artifact did not check SSE completion")
 
 
 async def check_adapter_discovery(keys: LocalKeys) -> None:
@@ -101,7 +87,7 @@ async def check_adapter_discovery(keys: LocalKeys) -> None:
 
     from hpke_http.middleware.aiohttp import HPKEClientSession
     from hpke_http.middleware.fastapi import HPKEMiddleware
-    from hpke_http.middleware.httpx import DiscoveredEndpoint, HPKEAsyncClient
+    from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
 
     if not (
         HPKEClientSession.__module__.startswith("hpke_http.") and HPKEMiddleware.__module__.startswith("hpke_http.")
@@ -144,7 +130,7 @@ async def check_adapter_discovery(keys: LocalKeys) -> None:
 
     try:
         endpoint = "https://artifact.example.test/protected"
-        async with DiscoveredEndpoint(
+        async with HPKEEndpoint(
             endpoint, trusted_roots=[keys.root_public_key], transport=httpx.ASGITransport(app=host)
         ) as source:
             for _ in range(2):

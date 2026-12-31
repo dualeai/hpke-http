@@ -4,16 +4,17 @@ use serde_json::Value;
 
 use super::*;
 use crate::{
-    Client, Limits, Method, Request, RequestHead, Server,
+    Client, Limits, Method, RequestHead, Server, StartReader,
     crypto::{PQ_SIGNATURE_LEN, aws_lc::AwsLc, rust_crypto::RustCrypto},
     signature::MIN_SIGNATURE_LEN,
     signing,
 };
 
-const KEYS: &str = include_str!("../../tests/vectors/key-discovery-v3.json");
+const KEYS: &str = include_str!("../../tests/vectors/key-discovery-v4.json");
 const RFC_10073: &str = include_str!("../../tests/vectors/mldsa87-ecdsa-p384.json");
 const END: u64 = 10_000_000_000;
 const PSK: &[u8] = b"a 32-byte minimum key record credential";
+const SIGNED_LEN: usize = FIXED_LEN + KEY_CONFIG_LEN + LIFE_LEN;
 
 fn file(text: &str) -> Value {
     serde_json::from_str(text).unwrap()
@@ -24,7 +25,11 @@ fn text<'a>(file: &'a Value, name: &str) -> &'a str {
 }
 
 fn hex(file: &Value, name: &str) -> Vec<u8> {
-    crate::corpus_tests::hex(&file[name])
+    crate::vectors::hex(&file[name])
+}
+
+fn key_id(keys: &Value) -> u8 {
+    keys["key_id"].as_u64().unwrap().try_into().unwrap()
 }
 
 fn roots(keys: &Value) -> TrustedRoots {
@@ -115,12 +120,12 @@ fn frozen_record_gives_the_frozen_key() {
     for (record, use_for_s) in [("record", 60), ("long_record", 257)] {
         let key =
             ServerKey::from_record_at(&hex(&keys, record), &roots(&keys), END - 1000).unwrap();
-        assert_eq!(key.key_id(), hex(&keys, "key_id"));
+        assert_eq!(key.key_id(), key_id(&keys));
         assert_eq!(key.expires_at(), Some(END));
         assert_eq!(key.use_for_s(), Some(use_for_s));
     }
     let pinned = ServerKey::pinned(text(&keys, "server_public_key_pem")).unwrap();
-    assert_eq!(pinned.key_id(), hex(&keys, "key_id"));
+    assert_eq!(pinned.key_id(), key_id(&keys));
     assert_eq!((pinned.expires_at(), pinned.use_for_s()), (None, None));
 }
 
@@ -134,13 +139,6 @@ fn key_time_ends_at_the_first_limit() {
     for now in [END, END + 1, u64::MAX] {
         assert_eq!(at(now).err(), Some(Error::ExpiredKey));
     }
-    let request = Request {
-        method: Method::Get,
-        authority: b"api.example.test".to_vec(),
-        path: b"/".to_vec(),
-        headers: Vec::new(),
-        body: Vec::new(),
-    };
     let head = RequestHead {
         method: Method::Get,
         authority: b"api.example.test".to_vec(),
@@ -155,16 +153,13 @@ fn key_time_ends_at_the_first_limit() {
             Limits::default(),
         )
         .unwrap();
-        assert!(client.protect_at(&request, end - 1).is_ok());
-        assert!(client.begin_stream_at(&head, end - 1).is_ok());
+        assert!(client.protect_at(&head, b"", end - 1).is_ok());
+        assert!(client.begin_at(&head, end - 1).is_ok());
         assert_eq!(
-            client.protect_at(&request, end).err(),
+            client.protect_at(&head, b"", end).err(),
             Some(Error::ExpiredKey)
         );
-        assert_eq!(
-            client.begin_stream_at(&head, end).err(),
-            Some(Error::ExpiredKey)
-        );
+        assert_eq!(client.begin_at(&head, end).err(), Some(Error::ExpiredKey));
     }
 }
 
@@ -221,17 +216,22 @@ fn every_changed_byte_and_wrong_length_is_refused() {
         let long = [&record[..], &vec![0; extra]].concat();
         assert_eq!(check(&long), Some(Error::MalformedEnvelope));
     }
-    let signature = FIXED_LEN + usize::from(record[7]) + PUBLIC_KEY_LEN + LIFE_LEN;
-    let der = signature + PQ_SIGNATURE_LEN;
-    // The first 30 bytes, each byte of the ECDSA part, and one byte in 89 of the rest.
-    for at in (0..record.len()).filter(|at| *at < 30 || at % 89 == 0 || at + 130 > record.len()) {
+    let der = SIGNED_LEN + PQ_SIGNATURE_LEN;
+    let suites = SIGNED_LEN - LIFE_LEN - 6..SIGNED_LEN - LIFE_LEN;
+    // The bytes that are not random, each byte of the ECDSA part, and one byte in 89 of the rest.
+    for at in (0..record.len()).filter(|at| {
+        *at < 30
+            || at % 89 == 0
+            || (suites.start..SIGNED_LEN).contains(at)
+            || at + 130 > record.len()
+    }) {
         let mut changed = record.clone();
         changed[at] ^= 1;
         let error = check(&changed);
         assert!(error.is_some(), "{at}");
         if (der..der + 2).contains(&at) {
             assert_eq!(error, Some(Error::MalformedEnvelope), "{at}");
-        } else if at >= FIXED_LEN {
+        } else if at == FIXED_LEN || at > FIXED_LEN + 2 && !suites.contains(&at) {
             // The signature comes first, also for a key that is not on the curve.
             assert_eq!(error, Some(Error::UntrustedKey), "{at}");
             let late = ServerKey::from_record_at(&changed, &roots, END);
@@ -264,8 +264,7 @@ fn a_root_signature_has_the_size_that_it_names() {
 fn a_root_signature_does_not_replace_the_field_checks() {
     let keys = file(KEYS);
     let record = hex(&keys, "record");
-    let id_len = usize::from(record[7]);
-    let fields = record[..FIXED_LEN + id_len + PUBLIC_KEY_LEN + LIFE_LEN].to_vec();
+    let fields = record[..SIGNED_LEN].to_vec();
     let sign = |fields: &[u8], context: &[u8]| {
         let signature =
             signing::sign_bytes(text(&keys, "root_private_key_pem"), fields, context).unwrap();
@@ -283,14 +282,15 @@ fn a_root_signature_does_not_replace_the_field_checks() {
         Some(Error::UntrustedKey),
         "a signature for another use"
     );
-    assert_eq!(
-        changed(&|fields| fields[4] = 2),
-        Some(Error::UnsupportedKeyRecord)
-    );
-    assert_eq!(
-        changed(&|fields| fields[6] = 0x42),
-        Some(Error::UnsupportedKeyRecord)
-    );
+    // The version, the KEM, the size of the suite list, the KDF and the AEAD.
+    let suites = SIGNED_LEN - LIFE_LEN - 6;
+    for at in [4, 6, 7, suites, suites + 1, suites + 3, suites + 5] {
+        assert_eq!(
+            changed(&|fields| fields[at] ^= 1),
+            Some(Error::UnsupportedKeyRecord),
+            "{at}"
+        );
+    }
     assert_eq!(
         changed(&|fields| fields[0] = b'X'),
         Some(Error::MalformedEnvelope)
@@ -304,15 +304,7 @@ fn a_root_signature_does_not_replace_the_field_checks() {
         "use_for_s is zero"
     );
     assert_eq!(
-        changed(&|fields| {
-            fields.drain(FIXED_LEN..FIXED_LEN + id_len);
-            fields[7] = 0;
-        }),
-        Some(Error::MalformedEnvelope),
-        "no key ID"
-    );
-    assert_eq!(
-        changed(&|fields| fields[FIXED_LEN + id_len + 1600] ^= 1),
+        changed(&|fields| fields[FIXED_LEN + 3 + 1600] ^= 1),
         Some(Error::MalformedEnvelope),
         "a point that is not on the curve"
     );
@@ -334,9 +326,7 @@ fn frozen_files_make_a_server() {
     // One line, as in an environment file.
     assert!(new(&private.replace('\n', " "), &record.replace('\n', " ")).is_ok());
 
-    let (other_private, other_public) = generate_key_pair(&hex(&keys, "key_id"))
-        .unwrap()
-        .into_parts();
+    let (other_private, other_public) = generate_key_pair(key_id(&keys)).unwrap().into_parts();
     let mut longer = pem::decode_one(public).unwrap().bytes.to_vec();
     longer.push(0);
     let longer = pem::encode(KeyFileKind::ServerPublic, &longer);
@@ -377,28 +367,29 @@ fn frozen_files_make_a_server() {
 #[test]
 fn signed_keys_work_from_start_to_end() {
     let (root_private, root_public) = signing::generate_root_key_pair().unwrap().into_parts();
-    let (private, public) = generate_key_pair(b"api-2026").unwrap().into_parts();
+    let (private, public) = generate_key_pair(26).unwrap().into_parts();
     let record = signing::sign_key_record(&root_private, &public, END, 3600).unwrap();
     let server = Server::new(&private, &record, Limits::default()).unwrap();
     let roots = TrustedRoots::new(&[&root_public]).unwrap();
     let key = ServerKey::from_record_at(server.key_record().unwrap(), &roots, END - 9).unwrap();
     assert_eq!((key.expires_at(), key.use_for_s()), (Some(END), Some(3600)));
     let client = Client::new(key, PSK.to_vec(), b"id".to_vec(), Limits::default()).unwrap();
-    let request = Request {
+    let head = RequestHead {
         method: Method::Post,
         authority: b"api.example.test".to_vec(),
         path: b"/items".to_vec(),
         headers: Vec::new(),
-        body: b"body".to_vec(),
     };
-    let envelope = client.protect_at(&request, END - 9).unwrap().into_parts().0;
-    let parsed = server.preparse(&envelope).unwrap();
-    let authenticated = server.authenticate_at(parsed.token, PSK, END - 9).unwrap();
-    let opened = authenticated
-        .token
-        .admit_at(authenticated.replay.decision(true), END - 9)
-        .unwrap();
-    assert_eq!(opened.request, request);
+    let (mut body, _) = client.protect_at(&head, b"body", END - 9).unwrap();
+    let mut start = StartReader::default();
+    assert!(start.feed(&mut &body[..]).unwrap().is_none());
+    let source = || Ok((END - 9, Zeroizing::new([0; 32])));
+    let opened = server.authenticate_with(start.finish().unwrap(), Some(PSK), source);
+    assert!(opened.is_ok());
+    // Another key ID.
+    body[0] = 27;
+    let start = StartReader::default().feed(&mut &body[..]);
+    assert!(start.unwrap().is_none());
 
     // Wrong files and values for the signer.
     for (root, server, use_for_s) in [
@@ -421,39 +412,32 @@ fn signed_keys_work_from_start_to_end() {
 fn public_key_from_private_gives_the_frozen_file() {
     let keys = file(KEYS);
     let private = text(&keys, "server_private_key_pem");
-    let key_id = hex(&keys, "key_id");
     assert_eq!(
-        public_key_from_private(private, &key_id).unwrap(),
+        public_key_from_private(private, key_id(&keys)).unwrap(),
         text(&keys, "server_public_key_pem")
     );
-    // One file case: the label rule has its own test, and other tests give other files to `load_private`.
-    for (name, private, key_id) in [
-        ("an empty ID", private, &[][..]),
-        // 257 also finds a length that wraps: as one byte, 256 is 0 and 257 is 1.
-        ("an ID of 257 bytes", private, &[7; 257]),
-        ("a key record", text(&keys, "key_record_pem"), &key_id),
-    ] {
-        assert_eq!(
-            public_key_from_private(private, key_id).err(),
-            Some(Error::InvalidConfiguration),
-            "{name}"
-        );
-    }
+    // One file case: other tests give other files to `load_private`.
+    assert_eq!(
+        public_key_from_private(text(&keys, "key_record_pem"), 7).err(),
+        Some(Error::InvalidConfiguration)
+    );
 }
 
+/// The smallest and the largest record.
 #[test]
-fn a_key_id_has_one_to_255_bytes() {
+fn a_record_has_a_fixed_range_of_sizes() {
     let (root_private, root_public) = signing::generate_root_key_pair().unwrap().into_parts();
     let roots = TrustedRoots::new(&[&root_public]).unwrap();
-    for key_id in [&b"k"[..], &[0xff; 255]] {
-        let (private, public) = generate_key_pair(key_id).unwrap().into_parts();
+    for id in [0, 255] {
+        let (private, public) = generate_key_pair(id).unwrap().into_parts();
         let file = signing::sign_key_record(&root_private, &public, END, 3600).unwrap();
         let server = Server::new(&private, &file, Limits::default()).unwrap();
         let record = server.key_record().unwrap();
         let key = ServerKey::from_record_at(record, &roots, END - 9).unwrap();
-        assert_eq!(key.key_id(), key_id);
-        assert!(record.len() <= MAX_KEY_RECORD_LEN);
+        assert_eq!(key.key_id(), id);
+        assert!((6326..=MAX_KEY_RECORD_LEN).contains(&record.len()));
     }
+    assert_eq!(MAX_KEY_RECORD_LEN, 6422);
 }
 
 /// A root private key has one form with a fixed size.
@@ -524,7 +508,7 @@ fn describe_names_each_file() {
     assert_eq!(record.kind, KeyFileKind::KeyRecord);
     assert_eq!(private.fingerprint, public.fingerprint);
     assert_eq!(private.fingerprint, record.fingerprint);
-    assert_eq!(public.key_id, Some(hex(&keys, "key_id")));
+    assert_eq!(public.key_id, Some(key_id(&keys)));
     assert_eq!(record.expires_at, Some(END));
     assert_eq!(record.use_for_s, Some(60));
     assert_eq!(describe(&hex(&keys, "record")).unwrap(), record);
@@ -532,7 +516,7 @@ fn describe_names_each_file() {
     assert_eq!(describe(b"").err(), Some(Error::InvalidConfiguration));
     assert_eq!(describe(&[0xff]).err(), Some(Error::InvalidConfiguration));
     assert_eq!(
-        describe(b"HHKD\x02old").err(),
+        describe(b"HHKD\x03old").err(),
         Some(Error::UnsupportedKeyRecord)
     );
 }

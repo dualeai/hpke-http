@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import time
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
-from hpke_http import ServerKey, StateError, TransportError
+from hpke_http import ServerKey, TransportError
+from hpke_http.middleware import aiohttp as aiohttp_adapter
+from hpke_http.middleware import httpx as httpx_adapter
 from hpke_http.middleware._shared_key import KeyLease, SharedKey
 from hpke_http.testing import make_local_keys
 from tests.local_keys import record_body
 
 
 def _key(*, use_for_s: int = 60) -> ServerKey:
-    keys = make_local_keys(b"key", use_for_s=use_for_s)
+    keys = make_local_keys(use_for_s=use_for_s)
     return ServerKey.from_record(record_body(keys), [keys.root_public_key])
 
 
@@ -65,8 +69,8 @@ async def test_failed_get_clears_singleflight_for_next_caller() -> None:
     try:
         with pytest.raises(TransportError, match="GET failed"):
             await source.get()
-        assert (await source.get()).server_key.key_id == b"key"
-        assert (await source.get()).server_key.key_id == b"key"
+        assert (await source.get()).server_key.key_id == 0
+        assert (await source.get()).server_key.key_id == 0
         assert calls == 2
     finally:
         await source.aclose()
@@ -94,36 +98,42 @@ async def test_slow_get_cannot_return_an_expired_key(monkeypatch: pytest.MonkeyP
         await source.aclose()
 
 
+@pytest.mark.parametrize("library", ["aiohttp", "httpx"])
+def test_a_bad_get_timeout_makes_no_http_client(library: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[str] = []
+
+    def record(*_args: object, **_options: object) -> None:
+        made.append(library)
+
+    roots = [make_local_keys().root_public_key]
+    with pytest.raises(ValueError, match="positive and finite"):
+        if library == "aiohttp":
+            monkeypatch.setattr(aiohttp_adapter.aiohttp, "ClientSession", record)
+            aiohttp_adapter.HPKEEndpoint("https://example.com/protected", trusted_roots=roots, get_timeout_s=0)
+        else:
+            monkeypatch.setattr(httpx_adapter.httpx, "AsyncClient", record)
+            httpx_adapter.HPKEEndpoint("https://example.com/protected", trusted_roots=roots, get_timeout_s=0)
+    assert made == []
+
+
 @pytest.mark.asyncio
-async def test_source_close_stops_one_shared_get() -> None:
-    entered = asyncio.Event()
+async def test_a_failed_get_with_no_caller_is_not_logged() -> None:
+    logged: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, context: logged.append(context))
+    release = asyncio.Event()
 
     async def fetch() -> ServerKey:
-        entered.set()
-        await asyncio.Event().wait()
-        raise AssertionError("GET did not stop")
+        await release.wait()
+        raise TransportError("discovery_network", "key GET failed")
 
     source = SharedKey(fetch, get_timeout_s=10)
-    first = asyncio.create_task(source.get())
-    second = asyncio.create_task(source.get())
-    await entered.wait()
+    caller = asyncio.create_task(source.get())
+    await asyncio.sleep(0)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    release.set()
+    await asyncio.sleep(0.01)
+    gc.collect()
+    assert logged == []
     await source.aclose()
-    for caller in (first, second):
-        with pytest.raises(asyncio.CancelledError):
-            await caller
-    with pytest.raises(StateError):
-        await source.get()
-
-
-@pytest.mark.asyncio
-async def test_a_key_get_timeout_is_a_transport_error_on_each_python() -> None:
-    # On Python 3.10, wait_for raises asyncio.TimeoutError, which is not the built-in TimeoutError there.
-    async def fetch() -> ServerKey:
-        await asyncio.Event().wait()
-        raise AssertionError("unreachable")
-
-    source = SharedKey(fetch, get_timeout_s=0.05)
-    with pytest.raises(TransportError) as captured:
-        await source.get()
-    assert captured.value.code == "discovery_network"
-    assert isinstance(captured.value.__cause__, asyncio.TimeoutError)

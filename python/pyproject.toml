@@ -1,11 +1,11 @@
 [project]
 name = "hpke_http"
-version = "0.1.0"
-description = "HPKE-protected HTTP requests and checked live response records backed by Rust."
+dynamic = ["version"]
+description = "Encrypted HTTP requests, replies and WebSockets with HPKE for Python, backed by Rust"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     {name = "Duale AI"},
 ]
@@ -28,7 +28,6 @@ classifiers = [
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -41,12 +40,12 @@ classifiers = [
 ]
 dependencies = [
     "idna~=3.10",
-    "typing_extensions~=4.12",
 ]
 
 [project.optional-dependencies]
 dev = [
     "cryptography~=48.0",       # Independent check of the frozen vectors
+    "backports-zstd~=1.9; python_version < '3.14'",  # zstd for the vector check before Python 3.14
     "maturin>=1.9,<2",           # Build and develop the private PyO3 extension
     "pytest-codspeed~=5.1",      # CI benchmarks for the Python binding
     "pyright~=1.1",
@@ -58,7 +57,8 @@ dev = [
     "trustme~=1.2",              # Ephemeral TLS certificates for real aiohttp transport tests
     "twine~=6.1",                # Package verification before PyPI upload
     "vulture~=2.14",
-    "uvicorn==0.53.0",           # Local TLS ASGI live-stream tests
+    "uvicorn~=0.55",           # Local TLS ASGI live-stream tests
+    "websockets~=17.4",         # uvicorn needs it for the socket tests
 ]
 # Test runner for services that use this package. hpke_http.testing needs no extra.
 testing = [
@@ -68,7 +68,7 @@ testing = [
 # FastAPI middleware (optional for server-side)
 fastapi = [
     "python-multipart~=0.0.32",
-    "starlette~=0.50",
+    "starlette>=0.50,<2",
 ]
 # aiohttp client (optional for client-side)
 aiohttp = [
@@ -107,6 +107,8 @@ exclude = ["src/**/__pycache__", "src/**/*.pyc"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The benchmarks read the test helpers of the tests package.
+pythonpath = ["."]
 asyncio_mode = "auto"
 addopts = [
     "--cov=hpke_http",            # Package name
@@ -126,7 +128,7 @@ parallel = true
 
 [tool.pyright]
 typeCheckingMode = "strict"
-pythonVersion = "3.10"
+pythonVersion = "3.11"
 venv = ".venv"
 venvPath = "."
 exclude = [".venv"]

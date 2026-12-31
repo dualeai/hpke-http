@@ -1,0 +1,6 @@
+# The one place of the toolchain: rustup, the workflows and maturin-action read it.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]

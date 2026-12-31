@@ -7,8 +7,9 @@
 
 The command needs no network and never replaces a file. All dates are UTC.
 It writes new files to the current folder: NAME.private.pem and NAME.public.pem
-for a key pair, KEY_ID.record.pem for a signed key. "show" ends with code 1 if
-the key record expired or if clients refuse it.
+for a key pair. A server key with the ID 7 has the name server-7, and its signed
+key is server-7.record.pem. "show" ends with code 1 if the key record expired or
+if clients refuse it.
 Give each key file as a path. One of them can be '-', to read a pipe.
 A root private key must never be on a server or in a client.
 """
@@ -22,7 +23,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn, cast
 
@@ -39,6 +40,7 @@ _MAX_USE_FOR_S = (1 << 32) - 1
 _MAX_UNIX_S = (1 << 64) - 1
 _DAY_S = 86_400
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_MAX_KEY_ID = 255
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 # The largest file is a key record as PEM text, with 9 KB. This leaves room for a list of roots.
 _MAX_FILE = 1 << 20
@@ -82,7 +84,7 @@ class _Stop(Exception):  # noqa: N818 - this ends the command with a message, it
 class _KeyFile:
     kind: str
     fingerprint: bytes
-    key_id: bytes | None
+    key_id: int | None
     expires_at: int | None
     use_for_s: int | None
     record: bytes | None
@@ -95,7 +97,7 @@ def _describe(data: bytes, path: str) -> _KeyFile:
         if error.code == "unsupported_key_record":
             raise _Stop(
                 f"{path}: this key record has another version or key type. "
-                "This command reads version 3 with MLKEM1024-P384"
+                "This command reads version 4 with MLKEM1024-P384"
             ) from None
         raise _Stop(f"{path}: this is not a valid hpke-http key file") from None
 
@@ -153,7 +155,7 @@ def _write(files: list[tuple[str, str, int]]) -> None:
 
 def _date_text(unix_s: int) -> str:
     try:
-        return datetime.fromtimestamp(unix_s, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        return datetime.fromtimestamp(unix_s, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     except (OverflowError, OSError, ValueError):
         return f"Unix second {unix_s}"
 
@@ -161,11 +163,6 @@ def _date_text(unix_s: int) -> str:
 def _end_text(unix_s: int) -> str:
     left = unix_s - int(time.time())
     return f"{_date_text(unix_s)} ({f'{left // _DAY_S} days from now' if left > 0 else 'EXPIRED'})"
-
-
-def _id_text(key_id: bytes) -> str:
-    text = key_id.decode("latin-1")
-    return text if _NAME.fullmatch(text) else f"0x{key_id.hex()}"
 
 
 def _write_pair(name: str, pair: KeyPair, label: str) -> None:
@@ -180,7 +177,7 @@ def _root(args: argparse.Namespace) -> int:
 
 
 def _server(args: argparse.Namespace) -> int:
-    _write_pair(args.key_id, generate_key_pair(args.key_id.encode()), "server key")
+    _write_pair(f"server-{args.key_id}", generate_key_pair(args.key_id), "server key")
     return 0
 
 
@@ -192,9 +189,8 @@ def _sign(args: argparse.Namespace) -> int:
     server = _read_kind(args.server, "--server", "server public key")
     record = sign_key_record(root, server, expires_at=args.expires, use_for_s=args.use_for_s)
     signed = _describe(record.encode(), args.server)
-    key_id = _id_text(signed.key_id or b"")
-    _write([(f"{key_id}.record.pem", record, 0o644)])
-    print(f"key ID        {key_id}")
+    _write([(f"server-{signed.key_id}.record.pem", record, 0o644)])
+    print(f"key ID        {signed.key_id}")
     print(f"server key    sha256:{signed.fingerprint.hex()}")
     print(f"signed by     sha256:{_describe(root.encode(), args.root).fingerprint.hex()}")
     print(f"expires       {_end_text(args.expires)}")
@@ -211,7 +207,7 @@ def _show(args: argparse.Namespace) -> int:
     file = _describe(data, args.file)
     print(f"file          {args.file}: {file.kind}")
     if file.key_id is not None:
-        print(f"key ID        {_id_text(file.key_id)}")
+        print(f"key ID        {file.key_id}")
     print(f"{'root' if 'root' in file.kind else 'server key':<14}sha256:{file.fingerprint.hex()}")
     if file.record is None or file.expires_at is None:
         if args.roots is not None:
@@ -243,11 +239,17 @@ def _name_argument(value: str) -> str:
     return value
 
 
+def _key_id_argument(value: str) -> int:
+    if not value.isascii() or not value.isdigit() or int(value) > _MAX_KEY_ID:
+        raise argparse.ArgumentTypeError(f"use a number from 0 to {_MAX_KEY_ID}")
+    return int(value)
+
+
 def _date_argument(value: str) -> int:
     try:
         if not _DATE.fullmatch(value):
             raise ValueError
-        return int(datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp())
+        return int(datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC).timestamp())
     except ValueError:
         raise argparse.ArgumentTypeError("write the date as YYYY-MM-DD, for example 2030-01-31 (UTC)") from None
 
@@ -278,7 +280,7 @@ def _parser() -> argparse.ArgumentParser:
     root.set_defaults(run=_root)
     server = actions.add_parser("server", allow_abbrev=False)
     server.add_argument(
-        "key_id", type=_name_argument, metavar="KEY_ID", help="public ID of the key, and name for the two new files"
+        "key_id", type=_key_id_argument, metavar="KEY_ID", help=f"public ID of the key, from 0 to {_MAX_KEY_ID}"
     )
     server.set_defaults(run=_server)
     sign = actions.add_parser("sign", allow_abbrev=False)

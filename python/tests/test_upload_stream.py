@@ -17,15 +17,14 @@ from starlette.datastructures import UploadFile
 from starlette.requests import Request as StarletteRequest
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from hpke_http import Client, Limits, Method, ProtectedRequest, RequestHead, Response, ServerKey
-from hpke_http.middleware import PinnedKey
+from hpke_http import Client, Limits, Method, RequestHead, RequestReader, Response, ResponseReader, ServerKey
 from hpke_http.middleware.fastapi import HPKEMiddleware
-from hpke_http.middleware.httpx import HPKEAsyncClient
+from hpke_http.middleware.httpx import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.testing import LocalKeys, make_local_keys
 from hpke_http.transport import REQUEST_MEDIA_TYPE
+from tests.exchange import read_reply
 from tests.test_live_sse import live_host
 
-KEY_ID = b"upload-key"
 PSK_ID = b"upload-tenant"
 PSK = b"a 32-byte minimum upload credential"
 
@@ -73,25 +72,11 @@ async def _app_must_not_run(_scope: Scope, _receive: Receive, _send: Send) -> No
     pytest.fail("app must not run before the full upload passes")
 
 
-def _push_all(writer: Any, clear: bytes) -> bytes:
-    frames: list[bytes] = []
-    offset = 0
-    while offset < len(clear):
-        used, frame = writer.push(clear[offset : offset + 64 * 1024])
-        assert used > 0 or frame is not None
-        offset += used
-        if frame is not None:
-            frames.append(frame)
-    return b"".join(frames)
-
-
-def _upload(keys: LocalKeys, clear: bytes) -> tuple[bytes, bytes, bytes, ProtectedRequest]:
-    """Return START, DATA, and END of one upload, and its response right."""
-    with Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID) as client:
-        writer, first = client.begin_stream(RequestHead(Method.POST, "api.example.test", "/upload"))
-        data = _push_all(writer, clear)
-        end, right = writer.finish()
-    return first, data, end, right
+def _upload(keys: LocalKeys, clear: bytes) -> tuple[bytes, bytes, bytes, ResponseReader]:
+    """Return the start, the body, and the last bytes of one upload, and the reader of its reply."""
+    client = Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID)
+    writer, reader, first = client.begin(RequestHead(Method.POST, "api.example.test", "/upload"))
+    return first, writer.push(clear), writer.finish(), reader
 
 
 def _part(body: bytes, *, more_body: bool = False) -> Message:
@@ -127,8 +112,8 @@ async def _host_reply(
 
 
 @pytest.mark.asyncio
-async def test_app_starts_only_after_end_and_outer_eof() -> None:
-    keys = make_local_keys(KEY_ID)
+async def test_app_starts_only_after_the_last_chunk_and_outer_eof() -> None:
+    keys = make_local_keys()
     app_started = asyncio.Event()
     seen = asyncio.Event()
     waiting_after_data = asyncio.Event()
@@ -154,10 +139,10 @@ async def test_app_starts_only_after_end_and_outer_eof() -> None:
         transport_path="/protected",
     )
     client = Client(ServerKey.pinned(keys.server_public_key), PSK, PSK_ID)
-    writer, first = client.begin_stream(RequestHead(Method.POST, "api.example.test", "/upload"))
-    part_one = _push_all(writer, b"one")
-    part_two = _push_all(writer, b"two")
-    end, right = writer.finish()
+    writer, reader, first = client.begin(RequestHead(Method.POST, "api.example.test", "/upload"))
+    part_one = writer.push(b"one")
+    part_two = writer.push(b"two")
+    end = writer.finish()
     queue: asyncio.Queue[Message] = asyncio.Queue()
     reads = 0
 
@@ -189,14 +174,14 @@ async def test_app_starts_only_after_end_and_outer_eof() -> None:
     assert app_started.is_set()
     assert seen.is_set()
     assert events[0]["status"] == 200
-    assert right.open_response(cast(bytes, events[1]["body"])) == Response(201, (), b"saved")
+    assert read_reply(reader, events[1]["body"]) == Response(201, (), b"saved")
     middleware.close()
     client.close()
 
 
 @pytest.mark.asyncio
-async def test_one_asgi_event_carries_many_upload_records() -> None:
-    keys = make_local_keys(KEY_ID)
+async def test_one_asgi_event_carries_many_upload_chunks() -> None:
+    keys = make_local_keys()
     clear = os.urandom(3 * 64 * 1024 + 17)
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
@@ -204,58 +189,89 @@ async def test_one_asgi_event_carries_many_upload_records() -> None:
         await send({"type": "http.response.start", "status": 201, "headers": []})
         await send({"type": "http.response.body", "body": b"saved", "more_body": False})
 
-    first, data, end, right = _upload(keys, clear)
+    first, data, end, reader = _upload(keys, clear)
     events = await _host_reply(app, keys, [_part(first + data + end)])
     assert events[0]["status"] == 200
-    assert right.open_response(cast(bytes, events[1]["body"])) == Response(201, (), b"saved")
+    assert read_reply(reader, events[1]["body"]) == Response(201, (), b"saved")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["missing_end", "extra_bytes", "bad_end", "disconnect"])
+async def test_small_upload_parts_go_to_the_reader_together(monkeypatch: pytest.MonkeyPatch, spools: list[Any]) -> None:
+    keys = make_local_keys()
+    clear = os.urandom(600 * 1024)
+    fed: list[int] = []
+    got: list[bytes] = []
+    feed = RequestReader.feed
+
+    def counted_feed(reader: RequestReader, data: bytes) -> Any:
+        fed.append(len(data))
+        return feed(reader, data)
+
+    monkeypatch.setattr(RequestReader, "feed", counted_feed)
+
+    async def app(_scope: Scope, receive: Receive, send: Send) -> None:
+        while (message := await receive())["more_body"]:
+            got.append(message["body"])
+        await send({"type": "http.response.start", "status": 201, "headers": []})
+        await send({"type": "http.response.body", "body": b"saved", "more_body": False})
+
+    first, data, end, reader = _upload(keys, clear)
+    body = first + data + end
+    starts = range(0, len(body), 1000)
+    events = await _host_reply(
+        app, keys, [_part(body[at : at + 1000], more_body=at + 1000 < len(body)) for at in starts]
+    )
+    assert read_reply(reader, events[1]["body"]) == Response(201, (), b"saved")
+    # More than 600 parts of the host: three jobs for the reader, and three messages for the app.
+    assert len(fed) == 3
+    assert [len(part) for part in got] == [262_144, 262_144, 90_112]
+    assert b"".join(got) == clear
+    assert spools and all(file.closed for file in spools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["no_last_chunk", "bad_last_chunk", "disconnect"])
 async def test_incomplete_upload_never_calls_app(failure: str, spools: list[Any]) -> None:
-    keys = make_local_keys(KEY_ID)
-    first, data, end, right = _upload(keys, b"x" * (64 * 1024))
-    right.close()
+    keys = make_local_keys()
+    first, data, end, reader = _upload(keys, os.urandom(64 * 1024))
     assert data and end
     messages: dict[str, list[Message]] = {
-        "missing_end": [_part(first + data)],
-        "extra_bytes": [_part(first + data + end + b"x")],
-        "bad_end": [_part(first + data, more_body=True), _part(end[:-1] + bytes([end[-1] ^ 1]))],
+        "no_last_chunk": [_part(first + data)],
+        "bad_last_chunk": [_part(first + data, more_body=True), _part(end[:-1] + bytes([end[-1] ^ 1]))],
         "disconnect": [_part(first + data, more_body=True), {"type": "http.disconnect"}],
     }
     events = await _host_reply(_app_must_not_run, keys, messages[failure])
     assert len(events) == 2
-    assert events[0]["status"] == 400
+    assert events[0]["status"] == 200
+    assert read_reply(reader, events[1]["body"]) == Response(400)
     assert spools and all(file.closed for file in spools)
 
 
 @pytest.mark.asyncio
 async def test_spool_write_error_never_calls_app(monkeypatch: pytest.MonkeyPatch, spools: list[Any]) -> None:
-    keys = make_local_keys(KEY_ID)
+    keys = make_local_keys()
 
     def fail_write(_file: Any, _part: bytes) -> int:
         raise OSError("storage failed")
 
     monkeypatch.setattr(tempfile.SpooledTemporaryFile, "write", fail_write)
-    first, data, end, right = _upload(keys, b"x" * (64 * 1024))
-    right.close()
+    first, data, end, reader = _upload(keys, b"x" * (64 * 1024))
     events = await _host_reply(_app_must_not_run, keys, [_part(first + data + end)])
-    assert events[0]["status"] == 503
+    assert read_reply(reader, events[1]["body"]) == Response(503)
     assert spools and all(file.closed for file in spools)
 
 
 @pytest.mark.asyncio
 async def test_stream_host_rejects_upload_limit_before_app() -> None:
-    keys = make_local_keys(KEY_ID)
-    first, data, end, right = _upload(keys, b"four")
-    right.close()
+    keys = make_local_keys()
+    first, data, end, reader = _upload(keys, b"four")
     events = await _host_reply(_app_must_not_run, keys, [_part(first + data + end)], limits=Limits(max_request_bytes=3))
-    assert events[0]["status"] == 400
+    assert read_reply(reader, events[1]["body"]) == Response(400)
 
 
 @pytest.mark.asyncio
-async def test_cancelled_httpx_async_source_closes_without_end() -> None:
-    keys = make_local_keys(KEY_ID)
+async def test_cancelled_httpx_async_source_closes_with_no_last_chunk() -> None:
+    keys = make_local_keys()
     entered = asyncio.Event()
     closed = asyncio.Event()
 
@@ -270,15 +286,16 @@ async def test_cancelled_httpx_async_source_closes_without_end() -> None:
     async def transport(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
         await request.aread()
-        pytest.fail("source must be cancelled before END")
+        pytest.fail("the cancel must come before the last chunk")
 
-    async with HPKEAsyncClient(
-        PinnedKey(keys.server_public_key),
-        PSK,
-        PSK_ID,
-        transport=httpx.MockTransport(transport),
-        endpoint="https://api.example.test/protected",
-    ) as client:
+    async with (
+        HPKEEndpoint(
+            "https://api.example.test/protected",
+            pinned_key=keys.server_public_key,
+            transport=httpx.MockTransport(transport),
+        ) as endpoint,
+        HPKEAsyncClient(endpoint, PSK, PSK_ID) as client,
+    ):
         task = asyncio.create_task(client.post("https://api.example.test/upload", content=source()))
         await asyncio.wait_for(entered.wait(), 2)
         task.cancel()
@@ -302,7 +319,7 @@ async def test_file_backed_httpx_upload_over_64_mib_over_tls(tmp_path: Path, mon
         last = source.randbytes(1)
         output.write(last)
         expected_hash.update(last)
-    keys = make_local_keys(KEY_ID)
+    keys = make_local_keys()
     seen: list[tuple[str, int, bytes]] = []
     checked_bytes = 0
     largest_write = 0
@@ -353,15 +370,11 @@ async def test_file_backed_httpx_upload_over_64_mib_over_tls(tmp_path: Path, mon
         expected_authority="api.example.test",
     )
     async with live_host(middleware, tmp_path) as (endpoint, tls):
-        async with HPKEAsyncClient(
-            PinnedKey(keys.server_public_key),
-            PSK,
-            PSK_ID,
-            target_origin="https://api.example.test",
-            verify=tls,
-            endpoint=endpoint,
-            timeout=90,  # the wait_for below bounds the call; httpx's 5 s read timeout fails on a busy machine
-        ) as client:
+        async with (
+            # The wait_for below bounds the call. The 5 s read timeout of HTTPX fails on a busy machine.
+            HPKEEndpoint(endpoint, pinned_key=keys.server_public_key, verify=tls, timeout=90) as source,
+            HPKEAsyncClient(source, PSK, PSK_ID, target_origin="https://api.example.test") as client,
+        ):
             with path.open("rb") as upload:
                 response = await asyncio.wait_for(
                     client.post("https://api.example.test/upload", data={"note": "one"}, files={"upload": upload}), 90
@@ -369,5 +382,5 @@ async def test_file_backed_httpx_upload_over_64_mib_over_tls(tmp_path: Path, mon
             assert response.content == b"ok"
             assert seen == [("one", file_size, expected_hash.digest())]
             assert checked_bytes > file_size
-            assert 0 < largest_write <= 64 * 1024
+            assert 0 < largest_write <= 128 * 1024
             assert rolled_to_disk

@@ -4,18 +4,15 @@ from __future__ import annotations
 
 import faulthandler
 import gc
-import inspect
 import sys
 import threading
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from types import CodeType, FrameType
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
-
-from hpke_http import StateError
 
 
 class WorkerGate:
@@ -92,18 +89,19 @@ def this_thread_keeps_the_gil() -> Generator[None, None, None]:
         faulthandler.cancel_dump_traceback_later()
 
 
-Work = Callable[[], object]
-Action = Callable[[], object]
-# Optional third item of make(): True while the native call holds the object's state (for example a `consumed`
-# getter). It finds a miss that the error text cannot show: a method with no facade check of its own gives the same
-# native text for a close before the call and for a close during it.
-Busy = Callable[[], bool]
+@dataclass(frozen=True, slots=True)
+class NativeCall:
+    """One long native call of an object, and a second short call of the same object."""
+
+    item: Any
+    work: Callable[[], object]
+    again: Callable[[], object]
 
 
-def during_native_call(make: Callable[[], tuple[Work, Action] | tuple[Work, Action, Busy]]) -> tuple[object, object]:
-    """Run work() in a new thread, and action() in this thread while work() is inside its native call.
+def during_native_call(make: Callable[[], NativeCall], action: Callable[[NativeCall], object]) -> tuple[object, object]:
+    """Run the work of a new case in a thread, and ``action`` in this thread while the work is in its native call.
 
-    Return what action() and work() returned or raised. Skip if no attempt had the overlap: a miss needs the OS to
+    Return what the action and the work returned or raised. Skip if no attempt had the overlap: a miss needs the OS to
     wake this thread after the native call ended, which happens only on a busy machine.
     """
     # Only with the GIL, a thread that keeps it stops the other one at its next attach.
@@ -111,24 +109,23 @@ def during_native_call(make: Callable[[], tuple[Work, Action] | tuple[Work, Acti
     if callable(is_gil_enabled) and not is_gil_enabled():
         pytest.skip("the overlap rule needs the GIL")
     # Run the path once: one-time work (an import, a first coverage check) can block the worker.
-    make()[0]()
+    make().work()
     for _ in range(100):
-        made = make()
-        outcome = _one_attempt(made[0], made[1], made[2] if len(made) == 3 else None)
+        outcome = _one_attempt(make(), action)
         if outcome is not None:
             return outcome
         time.sleep(0.005)
     pytest.skip("the action never started inside the native call")
 
 
-def _one_attempt(work: Work, action: Action, busy: Busy | None) -> tuple[object, object] | None:
+def _one_attempt(case: NativeCall, action: Callable[[NativeCall], object]) -> tuple[object, object] | None:
     entered = threading.Event()
     outcome: list[object] = []
 
     def worker() -> None:
         entered.set()
         try:
-            outcome.append(work())
+            outcome.append(case.work())
         except BaseException as error:  # noqa: BLE001 - the test inspects it
             outcome.append(error)
 
@@ -138,85 +135,13 @@ def _one_attempt(work: Work, action: Action, busy: Busy | None) -> tuple[object,
         thread.start()
         entered.wait()
         # The worker kept the GIL from entered.set() to its detach, so this thread runs only after that. No outcome
-        # means that work() is still inside the native call, and it cannot return before this thread blocks.
-        inside = not outcome and (busy is None or busy())
+        # means that the work is still inside the native call, and it cannot return before this thread blocks.
+        inside = not outcome
         if inside:
             try:
-                acted = action()
+                acted = action(case)
             except BaseException as error:  # noqa: BLE001 - the test inspects it
                 acted = error
     thread.join(5)
     assert not thread.is_alive()
-    # The facade raises StateError() with its default text for an object closed before the call: no overlap. The
-    # native code gives its own text for a close that came during the call.
-    if not inside or (isinstance(outcome[0], StateError) and str(outcome[0]) == str(StateError())):
-        return None
-    return acted, outcome[0]
-
-
-def close_before_each_step(
-    function: Callable[..., Any],
-    make: Callable[[], tuple[Work, Action]],
-    allowed: tuple[type[BaseException], ...] = (StateError,),
-) -> int:
-    """Run a fresh ``call`` once for each bytecode step of ``function``, with ``close()`` just before that step.
-
-    ``make()`` gives a fresh ``(call, close)`` pair over real objects. ``call()`` must run ``function``; it must give
-    a result or an ``allowed`` error, as when another thread calls ``close()`` at that point. ``close()`` must not
-    raise: its error fails the check, whatever ``allowed`` holds. Return the number of steps.
-    """
-    code = getattr(function, "__func__", function).__code__
-    step = 0
-    while _close_at_step(code, step, *make(), allowed):
-        step += 1
-    assert step > 0, "the call never ran the function"
-    return step
-
-
-def _close_at_step(
-    code: CodeType, step: int, call: Work, close: Action, allowed: tuple[type[BaseException], ...]
-) -> bool:
-    """Run ``call()`` with ``close()`` just before bytecode step ``step`` of ``code``. Return whether it ran there.
-
-    A trace function runs with no trace of its own, so ``close()`` runs whole between two steps.
-    """
-    seen = 0
-    fired = False
-    close_errors: list[BaseException] = []
-
-    def on_step(_frame: FrameType, event: str, _arg: object) -> Any:
-        nonlocal seen, fired
-        if event == "opcode" and not fired:
-            if seen == step:
-                fired = True
-                try:
-                    close()
-                except BaseException as error:  # noqa: BLE001 - raised after the call, so that allowed cannot hide it
-                    close_errors.append(error)
-                return None
-            seen += 1
-        return on_step
-
-    def on_call(frame: FrameType, _event: str, _arg: object) -> Any:
-        if frame.f_code is not code:
-            return None
-        frame.f_trace_opcodes = True
-        frame.f_trace = on_step
-        return on_step
-
-    # Python 3.12 gives opcode events only if a frame asked for them before settrace().
-    # Source: https://docs.python.org/3.12/library/sys.html#sys.settrace
-    here = inspect.currentframe()
-    if here is not None:
-        here.f_trace_opcodes = True
-    previous = sys.gettrace()  # keep the tracer of coverage
-    sys.settrace(on_call)
-    try:
-        call()
-    except allowed:
-        pass
-    finally:
-        sys.settrace(previous)
-    if close_errors:
-        raise close_errors[0]
-    return fired
+    return (acted, outcome[0]) if inside else None

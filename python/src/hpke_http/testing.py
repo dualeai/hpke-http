@@ -25,7 +25,7 @@ class LocalKeys:
     key_record: str = field(repr=False)
 
 
-def make_local_keys(key_id: bytes = b"local-test", *, use_for_s: int = 60) -> LocalKeys:
+def make_local_keys(key_id: int = 0, *, use_for_s: int = 60) -> LocalKeys:
     """Make a new root, a server key, and its signed key record.
 
     ``use_for_s`` is the time in seconds for which a client keeps the key.

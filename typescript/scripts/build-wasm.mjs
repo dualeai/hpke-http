@@ -1,10 +1,11 @@
 import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const typescriptRoot = fileURLToPath(new URL("..", import.meta.url));
 const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
-const wasmInput = fileURLToPath(
-  new URL("../../target/wasm32-unknown-unknown/wasm/hpke_http_wasm.wasm", import.meta.url),
+const wasmInput = resolve(
+  repositoryRoot, process.env.CARGO_TARGET_DIR ?? "target", "wasm32-unknown-unknown/wasm/hpke_http_wasm.wasm",
 );
 const browserOutput = fileURLToPath(new URL("../_wasm/browser", import.meta.url));
 

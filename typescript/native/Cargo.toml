@@ -16,9 +16,8 @@ crate-type = ["cdylib", "rlib"]
 hpke-http = { path = "../../rust/hpke-http" }
 serde_json.workspace = true
 zeroize.workspace = true
-# wasm-bindgen must have the version of the wasm-bindgen CLI (WASM_BINDGEN_VERSION in
-# the Makefile). Each js-sys release requires one exact wasm-bindgen version.
-# Change the three versions together.
+# The Makefile installs the wasm-bindgen CLI of the version on the wasm-bindgen line below.
+# Each js-sys release requires one exact wasm-bindgen version: change the two together.
 js-sys = "=0.3.107"
 wasm-bindgen = "=0.2.130"
 

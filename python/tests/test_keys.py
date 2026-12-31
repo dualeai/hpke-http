@@ -32,32 +32,32 @@ def _values(output: str) -> dict[str, str]:
 def test_operator_path_from_root_to_accepted_record(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["root", "root-2026"]) == 0
     root = _values(capsys.readouterr().out)["root"]
-    assert main(["server", "api-2026"]) == 0
+    assert main(["server", "7"]) == 0
     server = _values(capsys.readouterr().out)["server key"]
-    command = ["sign", "--root", "root-2026.private.pem", "--server", "api-2026.public.pem", "--expires", "2999-01-31"]
+    command = ["sign", "--root", "root-2026.private.pem", "--server", "server-7.public.pem", "--expires", "2999-01-31"]
     assert main(command) == 0
     signed = _values(capsys.readouterr().out)
-    assert (signed["key ID"], signed["server key"], signed["signed by"]) == ("api-2026", server, root)
+    assert (signed["key ID"], signed["server key"], signed["signed by"]) == ("7", server, root)
     assert signed["expires"].startswith("2999-01-31 00:00:00 UTC")
 
     if os.name == "posix":
-        for name in ("root-2026.private.pem", "api-2026.private.pem"):
+        for name in ("root-2026.private.pem", "server-7.private.pem"):
             assert stat.S_IMODE((folder / name).stat().st_mode) == 0o600
-    record = (folder / "api-2026.record.pem").read_text()
-    with Server((folder / "api-2026.private.pem").read_text(), record) as host:
+    record = (folder / "server-7.record.pem").read_text()
+    with Server((folder / "server-7.private.pem").read_text(), record) as host:
         body = host.key_record
     assert body is not None
     key = ServerKey.from_record(body, [(folder / "root-2026.public.pem").read_text()])
-    assert (key.key_id, key.use_for_s) == (b"api-2026", 3600)
+    assert (key.key_id, key.use_for_s) == (7, 3600)
 
     # A monitor saves the body of a key GET and uses the exit code.
     (folder / "live").write_bytes(body)
-    for name in ("live", "api-2026.record.pem"):
+    for name in ("live", "server-7.record.pem"):
         assert main(["show", name, "--roots", "root-2026.public.pem"]) == 0
         shown = _values(capsys.readouterr().out)
         assert (shown["clients"], shown["server key"]) == ("accept this record", server)
         assert shown["clients keep"] == "3600 seconds"
-    assert main(["show", "api-2026.record.pem"]) == 0
+    assert main(["show", "server-7.record.pem"]) == 0
     assert "NOT CHECKED" in capsys.readouterr().out
 
 
@@ -66,7 +66,7 @@ KEY_TEXT = f"-----BEGIN PRIVATE KEY-----\n{KEY_BODY}\n-----END PRIVATE KEY-----\
 
 
 def test_key_text_in_place_of_a_path_is_never_printed(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    (folder / "record.pem").write_text(make_local_keys(b"api").key_record)
+    (folder / "record.pem").write_text(make_local_keys().key_record)
     (folder / "root.pem").write_text(generate_root_key_pair().private_key)
     sign = ["sign", "--expires", "2999-01-31"]
     for command, option in (
@@ -108,7 +108,7 @@ def test_argparse_never_shows_an_argument_value(
 def test_show_names_each_file_and_the_reason_of_a_refusal(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
     root = generate_root_key_pair()
     other = generate_root_key_pair()
-    pair = generate_key_pair(b"\x00raw")
+    pair = generate_key_pair(0)
     old = sign_key_record(root.private_key, pair.public_key, expires_at=1, use_for_s=1)
     files = {
         "root private key": root.private_key,
@@ -128,7 +128,7 @@ def test_show_names_each_file_and_the_reason_of_a_refusal(folder: Path, capsys: 
         assert "PRIVATE" not in output
     assert len(set(prints.values())) == 2
     assert "EXPIRED" in output
-    assert _values(output)["key ID"] == "0x00726177"
+    assert _values(output)["key ID"] == "0"
 
     (folder / "record").write_text(old)
     (folder / "root").write_text(root.public_key)
@@ -140,11 +140,11 @@ def test_show_names_each_file_and_the_reason_of_a_refusal(folder: Path, capsys: 
 
 
 def test_command_never_replaces_a_file(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    (folder / "api.public.pem").write_text("mine")
-    assert main(["server", "api"]) == 1
+    (folder / "server-7.public.pem").write_text("mine")
+    assert main(["server", "7"]) == 1
     assert "never replaces" in capsys.readouterr().err
-    assert (folder / "api.public.pem").read_text() == "mine"
-    assert not (folder / "api.private.pem").exists()
+    assert (folder / "server-7.public.pem").read_text() == "mine"
+    assert not (folder / "server-7.private.pem").exists()
 
 
 def test_command_leaves_no_half_pair(
@@ -159,16 +159,16 @@ def test_command_leaves_no_half_pair(
 
     with monkeypatch.context() as patch:
         patch.setattr("hpke_http.keys.os.open", full_disk)
-        assert main(["server", "api"]) == 1
+        assert main(["server", "7"]) == 1
     captured = capsys.readouterr()
-    assert (captured.out, captured.err) == ("", "error: api.public.pem: No space left on device\n")
+    assert (captured.out, captured.err) == ("", "error: server-7.public.pem: No space left on device\n")
     assert not list(folder.iterdir())
-    assert main(["server", "api"]) == 0
+    assert main(["server", "7"]) == 0
 
 
 def test_show_with_roots_accepts_only_a_key_record(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
     root = generate_root_key_pair()
-    pair = generate_key_pair(b"api")
+    pair = generate_key_pair(7)
     record = sign_key_record(root.private_key, pair.public_key, expires_at=1 << 40, use_for_s=1)
     # An editor can add a byte order mark or a name with an accent.
     (folder / "roots").write_bytes(b"\xef\xbb\xbf" + "clé racine\n".encode() + root.public_key.encode())
@@ -187,14 +187,14 @@ def test_show_with_roots_accepts_only_a_key_record(folder: Path, capsys: pytest.
 
 def test_wrong_files_stop_the_command_with_the_file_name(folder: Path, capsys: pytest.CaptureFixture[str]) -> None:
     root = generate_root_key_pair()
-    pair = generate_key_pair(b"api")
+    pair = generate_key_pair(7)
     body = pem_body(sign_key_record(root.private_key, pair.public_key, expires_at=1, use_for_s=1))
     (folder / "root").write_text(root.private_key)
     (folder / "server").write_text(pair.public_key)
     (folder / "text").write_text("<html>")
     (folder / "bytes").write_bytes(b"\xff")
     (folder / "large").write_bytes(bytes((1 << 20) + 1))
-    (folder / "version-2").write_bytes(b"HHKD\x02" + body[5:])
+    (folder / "version-3").write_bytes(b"HHKD\x03" + body[5:])
     sign = ["sign", "--expires", "2999-01-01"]
     for command, message in (
         ([*sign, "--root", "server", "--server", "root"], "server: this is a server public key"),
@@ -204,18 +204,22 @@ def test_wrong_files_stop_the_command_with_the_file_name(folder: Path, capsys: p
         (["sign", "--expires", "2001-01-01", "--root", "root", "--server", "server"], "--expires is in the past"),
         (["show", "text"], "text: this is not a valid hpke-http key file"),
         (["show", "large"], "large: the file is too large"),
-        (["show", "version-2"], "version-2: this key record has another version"),
+        (["show", "version-3"], "version-3: this key record has another version"),
     ):
         assert main(command) == 1
         assert message in capsys.readouterr().err
-    assert {path.name for path in folder.iterdir()} == {"root", "server", "text", "bytes", "large", "version-2"}
+    assert {path.name for path in folder.iterdir()} == {"root", "server", "text", "bytes", "large", "version-3"}
 
 
 @pytest.mark.parametrize(
     "command",
     [
-        ["server", "../api"],
+        ["server", "256"],
+        ["server", "-1"],
+        ["server", "\u0667"],  # str.isdigit() accepts this digit
+        ["server", "api"],
         ["server", ""],
+        ["root", "../root"],
         ["sign", "--root", "r", "--server", "s", "--expires", "2030-1-1"],
         ["sign", "--root", "r", "--server", "s", "--expires", "2030-02-30"],
         ["sign", "--root", "r", "--server", "s", "--expires", "2030-01-01", "--use-for-s", "0"],
@@ -235,8 +239,8 @@ def test_wrong_arguments_stop_before_any_file(
 
 def test_root_private_key_can_come_from_a_pipe(folder: Path) -> None:
     root = generate_root_key_pair()
-    (folder / "api.public.pem").write_text(generate_key_pair(b"api").public_key)
-    command = [sys.executable, "-m", "hpke_http.keys", "sign", "--root", "-", "--server", "api.public.pem"]
+    (folder / "server-7.public.pem").write_text(generate_key_pair(7).public_key)
+    command = [sys.executable, "-m", "hpke_http.keys", "sign", "--root", "-", "--server", "server-7.public.pem"]
     result = subprocess.run(
         [*command, "--expires", "2999-01-01"],
         input=root.private_key.encode(),
@@ -244,13 +248,13 @@ def test_root_private_key_can_come_from_a_pipe(folder: Path) -> None:
         check=False,
     )
     assert (result.returncode, result.stderr) == (0, b"")
-    key = ServerKey.from_record(pem_body((folder / "api.record.pem").read_text()), [root.public_key])
-    assert key.key_id == b"api"
+    key = ServerKey.from_record(pem_body((folder / "server-7.record.pem").read_text()), [root.public_key])
+    assert key.key_id == 7
 
 
 def test_sign_function_refuses_numbers_that_the_record_cannot_hold() -> None:
     root = generate_root_key_pair()
-    pair = generate_key_pair(b"api")
+    pair = generate_key_pair(7)
     for expires_at, use_for_s in ((-1, 1), (1 << 64, 1), (1, 0), (1, 1 << 32), (True, 1)):
         with pytest.raises(ProtocolError) as captured:
             sign_key_record(root.private_key, pair.public_key, expires_at=expires_at, use_for_s=use_for_s)

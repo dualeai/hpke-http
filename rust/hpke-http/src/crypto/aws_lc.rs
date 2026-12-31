@@ -10,7 +10,7 @@ use aws_lc_rs::{
 };
 // `ml-kem` marks the expanded form as deprecated, but `aws-lc-rs` 1.20 reads only that form.
 #[allow(deprecated)]
-use ml_kem::{ExpandedKeyEncoding, FromSeed, KeyExport, MlKem1024};
+use ml_kem::{ExpandedKeyEncoding, FromSeed, Kem, KeyExport, MlKem1024};
 use zeroize::Zeroizing;
 
 use super::{
@@ -52,21 +52,10 @@ impl Backend for AwsLc {
     }
 
     /// `EncapsulationKey::new` checks only the length. AWS-LC does the check of FIPS 203, section
-    /// 7.2, at the first encapsulation, which is too late to refuse a key.
+    /// 7.2, at the first encapsulation, which is too late to refuse a key. So `ml-kem` does it first.
     fn pq_public(bytes: &[u8; PQ_LEN]) -> Result<Self::PqPublic, Error> {
-        // 1024 values of 12 bits, then the 32-byte seed of the matrix.
-        let reduced = bytes[..PQ_LEN - 32]
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .all(|&[a, b, c]| {
-                let low = u16::from(a) | (u16::from(b & 0x0f) << 8);
-                let high = u16::from(b >> 4) | (u16::from(c) << 4);
-                low < 3329 && high < 3329
-            });
-        if !reduced {
-            return Err(Error::CryptoFailure);
-        }
+        <MlKem1024 as Kem>::EncapsulationKey::new(bytes.into())
+            .map_err(|_| Error::CryptoFailure)?;
         EncapsulationKey::new(&ML_KEM_1024, bytes).map_err(|_| Error::CryptoFailure)
     }
 

@@ -1,11 +1,15 @@
 PYTHON_DIR := python
 TYPESCRIPT_DIR := typescript
 ARTIFACT_DIR ?= artifacts
-PYTHON_VERSION ?= 3.10
-NPM_VERSION ?= 11.21.3
-WASM_BINDGEN_VERSION ?= 0.2.130
-MATURIN_VERSION ?= v1.16.0
-CODSPEED_VERSION ?= 6.1.0
+# These versions follow the manifest or the lock file that the build uses. The recipes that use one fail if it is empty.
+# jq reads JSON and yq (mikefarah, version 4) reads TOML. The GitHub runner images have both.
+PYTHON_VERSION ?= $(shell yq -p toml -o tsv '.project.requires-python | sub("^>=", "")' $(PYTHON_DIR)/pyproject.toml)
+NPM_VERSION = $(shell jq -r '.packageManager | ltrimstr("npm@")' $(TYPESCRIPT_DIR)/package.json)
+WASM_BINDGEN_VERSION = $(shell yq -p toml -o tsv '.dependencies.wasm-bindgen | sub("^=", "")' $(TYPESCRIPT_DIR)/native/Cargo.toml)
+MATURIN_VERSION = $(shell yq -p toml -o tsv '.package[] | select(.name == "maturin") | "v" + .version' $(PYTHON_DIR)/uv.lock)
+CODSPEED_VERSION = $(shell yq -p toml -o tsv '.dev-dependencies[] | select(.package == "codspeed-divan-compat") | .version | sub("^=", "")' rust/hpke-http/Cargo.toml)
+# Stop with an error if a version that a recipe needs was not found.
+need = $(if $($(1)),,$(error $(1) not found: check the manifest that it comes from))
 ZIGBUILD_VERSION ?= 0.25.0
 EXPECTED_VERSION ?=
 CARGO_PACKAGE_FLAGS ?=
@@ -25,26 +29,24 @@ PYTHON_WHEEL_ARGS = --release --locked --compatibility pypi --out $(PYTHON_WHEEL
 .PHONY: \
 	benchmark-python benchmark-rust benchmark-typescript build \
 	build-benchmark-rust build-python build-rust build-typescript \
-	check-python-package check-release-portable-artifacts \
-	develop-python install install-ci install-ci-npm install-deps \
+	check-python-package install install-ci install-ci-npm install-deps \
 	install-benchmark-python install-codspeed install-deps-python \
 	install-deps-python-ci install-deps-typescript \
 	install-wasm-bindgen install-zigbuild lint \
 	package package-python-sdist package-python-wheel package-rust \
-	package-typescript print-maturin-version print-python-wheel-args \
+	package-typescript print-maturin-version print-python-wheel-args set-version \
 	smoke-python-platform-wheel smoke-python-sdist smoke-python-wheel \
-	smoke-typescript test test-func test-func-ci \
-	test-python test-rust test-static test-typescript upgrade version \
-	version-full version-pypi
+	smoke-typescript test test-func \
+	test-python test-rust test-static test-typescript upgrade
 
-version:
-	@bash ./cicd/version.sh -g . -c
-
-version-full:
-	@bash ./cicd/version.sh -g . -c -m
-
-version-pypi:
-	@bash ./cicd/version.sh -g .
+# Write the version of the pushed tag, such as v6.0.0, into the packages. The repository holds 0.1.0.
+# maturin takes the Python version from Cargo.toml.
+set-version:
+	echo "$$GITHUB_REF_NAME" | grep -Eqx 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+	perl -pi -e 's/^version = "0\.1\.0"$$/version = "$(GITHUB_REF_NAME:v%=%)"/' Cargo.toml
+	grep -qx 'version = "$(GITHUB_REF_NAME:v%=%)"' Cargo.toml
+	cargo update --workspace
+	npm --prefix $(TYPESCRIPT_DIR) version --no-git-tag-version $(GITHUB_REF_NAME:v%=%)
 
 install: install-deps build-python
 
@@ -63,15 +65,18 @@ install-deps-typescript:
 	npm ci --prefix $(TYPESCRIPT_DIR) --ignore-scripts
 
 install-wasm-bindgen:
+	$(call need,WASM_BINDGEN_VERSION)
 	cargo install wasm-bindgen-cli --version $(WASM_BINDGEN_VERSION) --locked
 
 install-codspeed:
+	$(call need,CODSPEED_VERSION)
 	cargo install cargo-codspeed --version $(CODSPEED_VERSION) --locked
 
 install-zigbuild:
 	cargo install cargo-zigbuild --version $(ZIGBUILD_VERSION) --locked
 
 install-ci-npm:
+	$(call need,NPM_VERSION)
 	npm install --global "npm@$(NPM_VERSION)"
 
 install-ci: install-wasm-bindgen install-deps-python-ci install-ci-npm install-deps-typescript
@@ -88,8 +93,6 @@ build-python:
 	uv run --project $(PYTHON_DIR) $(UV_RUN_FLAGS) maturin develop \
 		$(PYTHON_BUILD_FLAGS) --locked \
 		--manifest-path $(PYTHON_DIR)/native/Cargo.toml
-
-develop-python: build-python
 
 build-typescript:
 	npm --prefix $(TYPESCRIPT_DIR) run build
@@ -127,8 +130,6 @@ test-static:
 test-func: build-python
 	cd $(PYTHON_DIR) && uv run $(UV_RUN_FLAGS) pytest tests/
 
-test-func-ci: test-func
-
 test-typescript: build-typescript
 	npm --prefix $(TYPESCRIPT_DIR) test
 
@@ -141,6 +142,7 @@ print-python-wheel-args:
 	@printf '%s\n' '$(strip $(PYTHON_WHEEL_ARGS))'
 
 print-maturin-version:
+	$(call need,MATURIN_VERSION)
 	@printf '%s\n' '$(MATURIN_VERSION)'
 
 package-python-wheel:
@@ -156,24 +158,13 @@ package-python-sdist:
 check-python-package:
 	uv run --project $(PYTHON_DIR) $(UV_RUN_FLAGS) twine check $(ARTIFACT_DIR)/python/*
 
-check-release-portable-artifacts: check-python-package
-	test "$$(find $(ARTIFACT_DIR)/rust -maxdepth 1 -name '*.crate' -type f | wc -l)" -eq 1
-	test "$$(find $(ARTIFACT_DIR)/python -maxdepth 1 -name '*.tar.gz' -type f | wc -l)" -eq 1
-	test "$$(find $(ARTIFACT_DIR)/npm -maxdepth 1 -name '*.tgz' -type f | wc -l)" -eq 1
-	tar -tzf $(ARTIFACT_DIR)/npm/*.tgz > /tmp/hpke-http-npm-files.txt
-	grep -Fxq 'package/_wasm/browser/hpke_http_wasm_bg.wasm' /tmp/hpke-http-npm-files.txt
-	grep -Fxq 'package/_native/index.js' /tmp/hpke-http-npm-files.txt
-	grep -Fxq 'package/_native/index.d.ts' /tmp/hpke-http-npm-files.txt
-
 package-typescript:
 	mkdir -p "$(ARTIFACT_DIR)/npm"
 	cd $(TYPESCRIPT_DIR) && npm pack --pack-destination "$(abspath $(ARTIFACT_DIR)/npm)"
 
-# TODO: A second run fails, because uv venv stops with an error when the folder is not empty.
-# This target has no --clear, but smoke-python-sdist has it. Add --clear here.
-# Source: https://docs.astral.sh/uv/reference/cli/#uv-venv--clear
 smoke-python-wheel:
-	uv venv $(PYTHON_SMOKE_DIR) --python "$(PYTHON_VERSION)"
+	$(call need,PYTHON_VERSION)
+	uv venv --clear $(PYTHON_SMOKE_DIR) --python "$(PYTHON_VERSION)"
 	@set -- $(PYTHON_WHEEL_INPUT); test "$$#" -eq 1 && \
 		uv pip install --python $(PYTHON_SMOKE_DIR)/bin/python \
 		"$$1[fastapi,aiohttp,httpx]"
@@ -185,6 +176,8 @@ smoke-python-platform-wheel:
 	$(PLATFORM_PYTHON) $(PYTHON_DIR)/tests/artifact_smoke.py $(if $(EXPECTED_VERSION),"$(EXPECTED_VERSION)")
 
 smoke-python-sdist:
+	$(call need,PYTHON_VERSION)
+	$(call need,MATURIN_VERSION)
 	uv venv --clear .artifact-smoke/python-sdist --python "$(PYTHON_VERSION)"
 	uv pip install --python .artifact-smoke/python-sdist/bin/python \
 		"maturin==$(patsubst v%,%,$(MATURIN_VERSION))"
@@ -203,7 +196,9 @@ smoke-typescript:
 		npm install --ignore-scripts --no-audit --no-fund \
 			"$(abspath $(ARTIFACT_DIR)/npm)"/*.tgz && \
 		cp "$(abspath $(TYPESCRIPT_DIR)/test/artifact-smoke.mjs)" \
-			"$(abspath rust/hpke-http/tests/vectors/key-discovery-v3.json)" . && \
+			"$(abspath $(TYPESCRIPT_DIR)/test/whole-request.mjs)" \
+			"$(abspath rust/hpke-http/tests/vectors/key-discovery-v4.json)" . && \
+		test -f node_modules/@dualeai/hpke-http/_native/index.d.ts && \
 		cp "$(abspath $(TYPESCRIPT_DIR))"/_native/*.node node_modules/@dualeai/hpke-http/_native/ && \
 		$(if $(EXPECTED_VERSION),EXPECTED_VERSION="$(EXPECTED_VERSION)" )node artifact-smoke.mjs
 	node $(TYPESCRIPT_DIR)/test/vite-artifact-smoke.mjs "$(abspath $(ARTIFACT_DIR)/npm)"/*.tgz

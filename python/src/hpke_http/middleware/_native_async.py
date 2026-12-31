@@ -6,16 +6,21 @@ import asyncio
 import threading
 from collections.abc import Callable
 from contextvars import copy_context
-from typing import TypeVar, cast
+from typing import Any, TypeVar, cast
 
 _T = TypeVar("_T")
 
-# Native work on this many bytes or fewer takes less time than a move to a worker thread.
+# Native work on this many bytes or fewer takes less time than a move to a worker thread. Measured on an Apple Silicon
+# Mac: 11 us to seal a reply of 16 KiB, and 36 us for an empty job in a worker thread.
 # NOTE: Native work that does not use run_native does not suspend the task, so a cancel takes effect at the next await
 # that suspends, not at a thread hop. asyncio raises CancelledError only where a task waits. Results, errors, and order
-# stay the same. A loop of such work needs an await that suspends, such as asyncio.sleep(0), to let a cancel in.
+# stay the same. A loop of such work needs an await that suspends to let a cancel in: use Turn.
 # Source: https://docs.python.org/3/library/asyncio-task.html#task-cancellation
-INLINE_LEN = 1024
+INLINE_LEN = 16 * 1024
+# A task that never has to wait lets the other tasks run after this many bytes.
+_TURN_LEN = 256 * 1024
+# What one step costs in a turn, next to its bytes.
+_STEP_COST = 1024
 
 
 async def run_native(operation: Callable[..., _T], *args: object, **kwargs: object) -> _T:
@@ -41,7 +46,7 @@ async def run_native(operation: Callable[..., _T], *args: object, **kwargs: obje
     while not future.done():
         try:
             await asyncio.wait((future,))
-        except asyncio.CancelledError as error:  # noqa: PERF203 - a cancel can repeat while the worker runs
+        except asyncio.CancelledError as error:
             cancel = cancel or error
             if claim.acquire(blocking=False):
                 future.cancel()
@@ -50,12 +55,48 @@ async def run_native(operation: Callable[..., _T], *args: object, **kwargs: obje
         return cast("_T", future.result())
     # Read the error, so that asyncio does not log it: the cancel wins.
     if not future.cancelled() and future.exception() is None:
-        _discard(future.result())
+        discard(future.result())
     raise cancel
 
 
-def _discard(result: object) -> None:
-    """Close a worker result that the cancelled caller never gets. It can hold key material."""
+class Turn:
+    """Lets the other tasks run from time to time. A loop of small steps can go on without a wait, again and again."""
+
+    def __init__(self) -> None:
+        self._left = _TURN_LEN
+
+    async def used(self, size: int) -> None:
+        """Count one step of ``size`` bytes. The task waits for one loop turn when the turn is used up."""
+        self._left -= size + _STEP_COST
+        if self._left <= 0:
+            self._left = _TURN_LEN
+            await asyncio.sleep(0)
+
+
+async def cancel_and_wait(*tasks: asyncio.Future[Any]) -> asyncio.CancelledError | None:
+    """Cancel the tasks and wait until all end, also when this task gets more cancels.
+
+    Return the first cancel of this task during the wait, or None. An anyio cancel scope sends a cancel on each loop
+    turn, so one plain wait would end before the tasks end.
+    Source: https://anyio.readthedocs.io/en/stable/cancellation.html#differences-between-asyncio-and-anyio-cancellation-semantics
+    """
+    for task in tasks:
+        task.cancel()
+    cancel: asyncio.CancelledError | None = None
+    while not all(task.done() for task in tasks):
+        try:
+            await asyncio.wait(tasks)
+        except asyncio.CancelledError as error:
+            cancel = cancel or error
+    for task in tasks:
+        if not task.cancelled():
+            # The call reports its own error. Mark this one as read, so that asyncio does not log it.
+            task.exception()
+    return cancel
+
+
+def discard(result: object) -> None:
+    """Close a worker result that the caller does not use. It can hold key material."""
     items: tuple[object, ...] = cast("tuple[object, ...]", result) if isinstance(result, tuple) else (result,)
     for item in items:
         close = getattr(item, "close", None)

@@ -1,6 +1,9 @@
 //! The `RustCrypto` crates. The browser build uses them.
 use aes_gcm::{Aes256Gcm, KeyInit, aead::AeadInOut};
-use hkdf::Hkdf;
+use hkdf::{
+    Hkdf,
+    hmac::{HmacReset, Mac, digest::FixedOutputReset},
+};
 use ml_dsa::{MlDsa87, Signature, VerifyingKey};
 use ml_kem::{
     FromSeed, KeyExport, MlKem1024,
@@ -94,11 +97,18 @@ impl Backend for RustCrypto {
     }
 
     fn hkdf_extract(salt: &[u8], parts: &[&[u8]]) -> Result<Secret<HASH_LEN>, Error> {
-        let mut extract = hkdf::HkdfExtract::<Sha384>::new(Some(salt));
+        // HKDF-Extract is HMAC(salt, ikm): RFC 5869, section 2.2. HkdfExtract::finalize takes the HMAC state by value,
+        // and Rust does not clear the place that a value moved from. That state holds key bytes, such as the PSK.
+        // finalize_into_reset works in place, so no copy of the state stays after the PSK goes in, and the drop clears
+        // it. The hmac crate still leaves the inner hash on the stack, and the move of the result can leave the PRK.
+        let mut mac = <HmacReset<Sha384> as aes_gcm::KeyInit>::new_from_slice(salt)
+            .map_err(|_| Error::CryptoFailure)?;
         for part in parts {
-            extract.input_ikm(part);
+            Mac::update(&mut mac, part);
         }
-        Ok(Zeroizing::new(extract.finalize().0.into()))
+        let mut prk = Zeroizing::new([0_u8; HASH_LEN]);
+        FixedOutputReset::finalize_into_reset(&mut mac, (&mut *prk).into());
+        Ok(prk)
     }
 
     fn hkdf_expand(prk: &[u8; HASH_LEN], info: &[&[u8]], output: &mut [u8]) -> Result<(), Error> {

@@ -1,7 +1,7 @@
 {
   "name": "@dualeai/hpke-http",
   "version": "0.1.0",
-  "description": "HPKE requests and checked live response records for TypeScript, backed by Rust",
+  "description": "Encrypted HTTP requests, replies and WebSockets with HPKE for TypeScript, backed by Rust",
   "license": "Apache-2.0",
   "keywords": [
     "hpke",
@@ -48,7 +48,7 @@
     "build:wasm": "node scripts/build-wasm.mjs",
     "build:ts": "npm run generate:version && tsc -p tsconfig.json",
     "build": "npm run clean && npm run build:wasm && npm run build:addon && npm run build:ts",
-    "test:node": "node --test test/*.test.mjs",
+    "test:node": "node --test test/*.test.mjs test/browser-esm.mjs",
     "test:browser": "node scripts/test-browser.mjs",
     "test": "npm run test:node && npm run test:browser",
     "benchmark": "vitest bench --run",

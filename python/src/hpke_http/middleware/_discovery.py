@@ -4,76 +4,59 @@ from __future__ import annotations
 
 import ipaddress
 from collections.abc import AsyncIterable, Awaitable, Callable, Sequence
-from dataclasses import dataclass
-from typing import Any
+from typing import TypeVar
 from urllib.parse import urlsplit
 
 import idna
 
-from hpke_http.middleware._native_async import run_native
+from hpke_http import _native
+from hpke_http.middleware._native_async import discard, run_native
 from hpke_http.middleware._shared_key import KeyLease
 from hpke_http.protocol import (
     Client,
     Limits,
     ProtocolError,
-    RequestHead,
     ServerKey,
-    StreamRequestSealer,
     _as_bytes,  # pyright: ignore[reportPrivateUsage]
+    _call,  # pyright: ignore[reportPrivateUsage]
     _native_limits,  # pyright: ignore[reportPrivateUsage]
     _native_roots,  # pyright: ignore[reportPrivateUsage]
 )
 from hpke_http.transport import TransportError, media_type
 
-KEY_MEDIA_TYPE = "application/octet-stream"
-# Largest key record in bytes: MAX_KEY_RECORD_LEN in the Rust engine.
-MAX_KEY_RECORD = 6671
+KEY_MEDIA_TYPE = _native.KEY_RECORD_MEDIA_TYPE
+MAX_KEY_RECORD = _native.MAX_KEY_RECORD_LEN
 _KEY_OK_STATUS = 200
-_MAX_ID_LEN = 255
-_MIN_PSK_LEN = 32
-
-
-@dataclass(frozen=True, slots=True)
-class PinnedKey:
-    """Use one fixed server public key file (PEM text) without a key GET.
-
-    This key has no signature check and no end date. Wrong text raises
-    ``invalid_configuration`` when you make the client.
-    """
-
-    public_key: str
+_StartT = TypeVar("_StartT")
 
 
 def validate_client_configuration(psk: bytes, psk_id: bytes, limits: Limits) -> tuple[bytes, bytes]:
     """Reject local client faults before a discovery GET. Return the PSK and its ID as bytes."""
-    _native_limits(limits)
     psk, psk_id = _as_bytes(psk), _as_bytes(psk_id)
-    if len(psk) < _MIN_PSK_LEN or not 1 <= len(psk_id) <= _MAX_ID_LEN or psk == psk_id:
-        raise ProtocolError("invalid_configuration", "invalid PSK or PSK identity")
+    _call(_native.native_check_client, psk, psk_id, _native_limits(limits))
     return psk, psk_id
-
-
-def reject_options(options: dict[str, Any], forbidden: set[str], problem: str) -> None:
-    """Reject outer HTTP options that would add credentials or request state."""
-    if found := forbidden.intersection(options):
-        raise ValueError(f"{problem}: {', '.join(sorted(found))}")
 
 
 def validate_key_response(status: int, content_types: Sequence[str], content_encodings: Sequence[str]) -> None:
     """Check one key GET response before reading its raw body."""
     if status != _KEY_OK_STATUS:
-        raise TransportError("discovery_status", "key endpoint returned an invalid status", status_code=status)
+        raise TransportError("discovery_status", f"the key GET returned status {status}, not 200", status_code=status)
     if len(content_types) != 1 or media_type(content_types[0]) != KEY_MEDIA_TYPE:
-        raise TransportError("discovery_response", "key endpoint returned an invalid content type")
+        raise TransportError("discovery_response", f"the key GET must return {KEY_MEDIA_TYPE}")
     if len(content_encodings) > 1 or (content_encodings and content_encodings[0].lower() != "identity"):
-        raise TransportError("discovery_response", "key endpoint returned encoded key bytes")
+        raise TransportError(
+            "discovery_response",
+            "the reply of the key GET has a Content-Encoding: disable HTTP compression in the proxy",
+        )
 
 
 def validate_trusted_roots(trusted_roots: Sequence[str]) -> tuple[str, ...]:
     """Reject a wrong root list before the first key GET."""
-    roots = trusted_roots if isinstance(trusted_roots, str) else tuple(trusted_roots)
+    roots = () if isinstance(trusted_roots, str) else tuple(trusted_roots)
+    if not roots:
+        raise TypeError("trusted_roots must be a non-empty list of root public keys as PEM text")
     _native_roots(roots)
-    return tuple(roots)
+    return roots
 
 
 async def read_key_record(chunks: AsyncIterable[bytes], trusted_roots: tuple[str, ...]) -> ServerKey:
@@ -87,42 +70,31 @@ async def read_key_record(chunks: AsyncIterable[bytes], trusted_roots: tuple[str
         return ServerKey.from_record(bytes(record), trusted_roots)
     except ProtocolError as error:
         if error.code == "malformed_envelope":
-            raise TransportError("discovery_response", "key endpoint returned an invalid key record") from error
+            raise TransportError("discovery_response", "the key GET returned an invalid key record") from error
         raise TransportError(error.code, str(error)) from error
 
 
-def make_discovered_client(server_key: ServerKey, psk: bytes, psk_id: bytes, limits: Limits) -> Client:
-    """Make a client with the key from the GET. This fails if the adapter closed and erased its PSK."""
-    try:
-        return Client(server_key, psk, psk_id, limits=limits)
-    except ProtocolError as error:
-        raise TransportError("discovery_response", "the client closed during the key GET") from error
-
-
-async def start_request(
+async def start(
     client: Client,
-    lease: KeyLease | None,
-    discover: Callable[[], Awaitable[tuple[Client, KeyLease]]],
-    head: RequestHead,
-) -> tuple[StreamRequestSealer, bytes, KeyLease | None]:
-    """Write START. If the lease of a discovered key ends first, get one more key."""
+    lease: KeyLease,
+    renew: Callable[[], Awaitable[tuple[Client, KeyLease]]],
+    begin: Callable[[Client], _StartT],
+) -> tuple[_StartT, KeyLease]:
+    """Write the start of one request or socket. If the lease of the key ends first, get one more key."""
     for last_try in (False, True):
         try:
-            sealer, first = await run_native(client.begin_stream, head)
-            if lease is None or lease.valid():
-                return sealer, first, lease
-            sealer.close()
+            started = await run_native(begin, client)
+            if lease.valid():
+                return started, lease
+            discard(started)
         except ProtocolError as error:
-            if lease is not None and error.code in {"invalid_configuration", "crypto_failure"}:
-                raise TransportError("discovery_response", "the server key or a request field is not valid") from error
-            if lease is None or error.code != "expired_key":
+            if error.code != "expired_key":
                 raise
         finally:
-            if lease is not None:
-                client.close()
+            client.close()
         if not last_try:
-            client, lease = await discover()
-    raise TransportError("discovery_expired", "key lifetime ended before protected POST")
+            client, lease = await renew()
+    raise TransportError("discovery_expired", "the lease of the server key ended before the call started")
 
 
 def https_origin(value: str, *, endpoint: bool = False) -> tuple[str, int]:
@@ -142,7 +114,11 @@ def https_origin(value: str, *, endpoint: bool = False) -> tuple[str, int]:
         except ValueError:
             return idna.encode(host).decode("ascii"), port
     except (UnicodeError, ValueError) as error:
-        raise TransportError("invalid_target", "an absolute HTTPS URL without credentials is required") from error
+        raise TransportError(
+            "invalid_target",
+            "an absolute HTTPS URL without credentials, query, or fragment is required; "
+            "a target_origin must also have no path",
+        ) from error
 
 
 def validate_endpoint(value: str) -> str:

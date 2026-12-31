@@ -21,9 +21,9 @@ pub(crate) const ENC_LEN: usize = PQ_LEN + POINT_LEN;
 pub(crate) const PUBLIC_KEY_LEN: usize = ENC_LEN;
 pub(crate) const SEED_LEN: usize = 32;
 pub(crate) const MIN_PSK_LEN: usize = 32;
-/// Records for one key, START and END included.
+/// Largest number of chunks that one key protects.
 pub(crate) const MAX_RECORDS: u64 = 1 << 32;
-/// Bytes that one key protects (64 GiB). AES-GCM needs such a limit.
+/// Largest number of bytes that one key protects (64 GiB). AES-GCM needs such a limit.
 pub(crate) const MAX_BYTES: u64 = 1 << 36;
 
 const KEM_LABEL: &[u8] = b"MLKEM1024-P384";
@@ -224,6 +224,11 @@ impl<B: Backend> Records<B> {
         })
     }
 
+    /// One eighth of a limit is left, or less.
+    const fn near_limit(&self) -> bool {
+        self.next >= MAX_RECORDS / 8 * 7 || self.bytes >= MAX_BYTES / 8 * 7
+    }
+
     /// Run one library call with the next nonce. The number moves before the call, so no error can
     /// lead to a second use of a nonce.
     fn step<T>(
@@ -256,9 +261,8 @@ impl<B: Backend> Sealer<B> {
         Records::new(key, base_nonce).map(Self)
     }
 
-    /// Number of the next record.
-    pub(crate) fn next(&self) -> u64 {
-        self.0.next
+    pub(crate) const fn near_limit(&self) -> bool {
+        self.0.near_limit()
     }
 
     pub(crate) fn seal(&mut self, aad: &[u8], buffer: &mut [u8]) -> Result<[u8; TAG_LEN], Error> {
@@ -275,9 +279,8 @@ impl<B: Backend> Opener<B> {
         Records::new(key, base_nonce).map(Self)
     }
 
-    /// Number of the next record.
-    pub(crate) fn next(&self) -> u64 {
-        self.0.next
+    pub(crate) const fn near_limit(&self) -> bool {
+        self.0.near_limit()
     }
 
     /// Decrypt in place. After an error the buffer holds only zeros.

@@ -15,10 +15,11 @@
 
 #[path = "../../native/src/boundary.rs"]
 mod boundary;
+mod socket;
 
 use boundary::{
-    Fault, consumed_error, key_pairs, limits, parse_headers, parse_method, serialize_headers, text,
-    unix_seconds,
+    Fault, PartData, consumed_error, key_pairs, limits, parse_headers, read, request_head,
+    serialize_headers, socket_head, text, unix_seconds,
 };
 use hpke_http as engine;
 use napi::{
@@ -27,6 +28,7 @@ use napi::{
     sys,
 };
 use napi_derive::napi;
+use socket::{AuthenticatedSocket, SocketOpening};
 use zeroize::Zeroizing;
 
 type Result<T> = napi::Result<T>;
@@ -37,8 +39,8 @@ impl From<Fault> for napi::Error {
     }
 }
 
-fn fail(error: engine::Error) -> napi::Error {
-    Fault::from(error).into()
+fn fail(error: impl Into<Fault>) -> napi::Error {
+    error.into().into()
 }
 
 /// Bytes that go into memory of JavaScript, as from the WASM module. The type of
@@ -66,11 +68,7 @@ fn optional<T>(value: Option<T>) -> Either<T, Undefined> {
     value.map_or(Either::B(()), Either::A)
 }
 
-fn optional_bytes(value: Option<Vec<u8>>) -> Either<Uint8Array, Undefined> {
-    optional(value.map(Uint8Array::from))
-}
-
-/// Borrow the content of an object that has no one-use stage.
+/// Borrow the content of an object. It has none after `free` and after its last call.
 #[allow(clippy::ref_option)]
 fn live<T>(value: &Option<T>) -> Result<&T> {
     Ok(value.as_ref().ok_or_else(consumed_error)?)
@@ -84,23 +82,9 @@ fn take<T>(value: &mut Option<T>) -> Result<T> {
     Ok(value.take().ok_or_else(consumed_error)?)
 }
 
-fn size(value: usize) -> Result<u32> {
-    u32::try_from(value).map_err(|_| fail(engine::Error::LimitExceeded))
-}
-
-#[napi(js_name = "engine_version")]
-pub fn engine_version() -> &'static str {
-    engine::build_info().version
-}
-
-#[napi(js_name = "protocol_id")]
-pub fn protocol_id() -> &'static str {
-    engine::build_info().protocol
-}
-
-#[napi(js_name = "binding_abi")]
-pub fn binding_abi() -> u32 {
-    engine::build_info().binding_abi
+#[napi]
+pub fn facts() -> String {
+    boundary::facts()
 }
 
 #[napi]
@@ -154,7 +138,7 @@ impl KeyPair {
 }
 
 #[napi(catch_unwind)]
-pub fn generate_key_pair(key_id: &[u8]) -> Result<KeyPair> {
+pub fn generate_key_pair(key_id: u8) -> Result<KeyPair> {
     let (private_key, public_key) = engine::generate_key_pair(key_id)
         .map_err(fail)?
         .into_parts();
@@ -165,7 +149,7 @@ pub fn generate_key_pair(key_id: &[u8]) -> Result<KeyPair> {
 }
 
 #[napi(catch_unwind)]
-pub fn public_key_from_private(private_key: String, key_id: &[u8]) -> Result<String> {
+pub fn public_key_from_private(private_key: String, key_id: u8) -> Result<String> {
     let private_key = Zeroizing::new(private_key);
     engine::public_key_from_private(&private_key, key_id).map_err(fail)
 }
@@ -207,8 +191,8 @@ impl ServerKey {
     }
 
     #[napi(getter, js_name = "key_id")]
-    pub fn key_id(&self) -> Uint8Array<&[u8]> {
-        self.0.key_id().into()
+    pub fn key_id(&self) -> u8 {
+        self.0.key_id()
     }
 
     #[napi(getter, js_name = "expires_at")]
@@ -240,30 +224,6 @@ impl Client {
         .map_err(fail)
     }
 
-    #[napi(catch_unwind, js_name = "begin_stream")]
-    pub fn begin_stream(
-        &self,
-        method: String,
-        authority: String,
-        path: String,
-        headers_json: String,
-        now_unix_s: f64,
-    ) -> Result<StreamRequestSealer> {
-        let head = engine::RequestHead {
-            method: parse_method(&method)?,
-            authority: authority.into_bytes(),
-            path: path.into_bytes(),
-            headers: parse_headers(&headers_json)?,
-        };
-        let (inner, first) = live(&self.0)?
-            .begin_stream_at(&head, unix_seconds(now_unix_s)?)
-            .map_err(fail)?;
-        Ok(StreamRequestSealer {
-            inner: Some(inner),
-            first,
-        })
-    }
-
     #[napi(catch_unwind)]
     pub fn protect(
         &self,
@@ -273,21 +233,53 @@ impl Client {
         headers_json: String,
         body: &[u8],
         now_unix_s: f64,
-    ) -> Result<ProtectedRequest> {
-        let request = engine::Request {
-            method: parse_method(&method)?,
-            authority: authority.into_bytes(),
-            path: path.into_bytes(),
-            headers: parse_headers(&headers_json)?,
-            body: body.to_vec(),
-        };
-        let (envelope, token) = live(&self.0)?
-            .protect_at(&request, unix_seconds(now_unix_s)?)
-            .map_err(fail)?
-            .into_parts();
-        Ok(ProtectedRequest {
-            envelope,
-            token: Some(token),
+    ) -> Result<Outgoing> {
+        let head = request_head(&method, authority, path, &headers_json)?;
+        let (bytes, reader) = live(&self.0)?
+            .protect_at(&head, body, unix_seconds(now_unix_s)?)
+            .map_err(fail)?;
+        Ok(Outgoing {
+            bytes,
+            reader: Some(reader),
+            writer: None,
+        })
+    }
+
+    #[napi(catch_unwind)]
+    pub fn begin(
+        &self,
+        method: String,
+        authority: String,
+        path: String,
+        headers_json: String,
+        now_unix_s: f64,
+    ) -> Result<Outgoing> {
+        let head = request_head(&method, authority, path, &headers_json)?;
+        let (writer, reader, bytes) = live(&self.0)?
+            .begin_at(&head, unix_seconds(now_unix_s)?)
+            .map_err(fail)?;
+        Ok(Outgoing {
+            bytes,
+            reader: Some(reader),
+            writer: Some(writer),
+        })
+    }
+
+    #[napi(catch_unwind)]
+    pub fn connect(
+        &self,
+        authority: String,
+        path: String,
+        headers_json: String,
+        now_unix_s: f64,
+    ) -> Result<SocketOpening> {
+        let head = socket_head(authority, path, &headers_json)?;
+        let (opening, bytes) = live(&self.0)?
+            .connect_at(&head, unix_seconds(now_unix_s)?)
+            .map_err(fail)?;
+        Ok(SocketOpening {
+            bytes,
+            opening: Some(opening),
         })
     }
 
@@ -298,60 +290,28 @@ impl Client {
 }
 
 #[napi]
-pub struct StreamRequestSealer {
-    inner: Option<engine::StreamRequestSealer>,
-    first: Vec<u8>,
-}
-
-#[napi]
-impl StreamRequestSealer {
-    #[napi(js_name = "take_start")]
-    pub fn take_start(&mut self) -> Uint8Array {
-        std::mem::take(&mut self.first).into()
-    }
-
-    #[napi(catch_unwind)]
-    pub fn push(&mut self, input: &[u8]) -> Result<StreamPush> {
-        let (consumed, record) = live_mut(&mut self.inner)?.push(input).map_err(fail)?;
-        Ok(StreamPush {
-            consumed: size(consumed)?,
-            record,
-        })
-    }
-
-    #[napi(catch_unwind)]
-    pub fn finish(&mut self) -> Result<ProtectedRequest> {
-        let (envelope, token) = take(&mut self.inner)?.finish().map_err(fail)?;
-        Ok(ProtectedRequest {
-            envelope,
-            token: Some(token),
-        })
-    }
-
-    #[napi]
-    pub fn free(&mut self) {
-        self.inner = None;
-        self.first = Vec::new();
-    }
-}
-
-#[napi]
 #[derive(Default)]
-pub struct StreamPush {
-    consumed: u32,
-    record: Option<Vec<u8>>,
+pub struct Outgoing {
+    bytes: Vec<u8>,
+    reader: Option<engine::ResponseReader>,
+    writer: Option<engine::RequestWriter>,
 }
 
 #[napi]
-impl StreamPush {
-    #[napi(getter)]
-    pub fn consumed(&self) -> u32 {
-        self.consumed
+impl Outgoing {
+    #[napi(js_name = "take_bytes")]
+    pub fn take_bytes(&mut self) -> Uint8Array {
+        std::mem::take(&mut self.bytes).into()
     }
 
-    #[napi(js_name = "take_record")]
-    pub fn take_record(&mut self) -> Either<Uint8Array, Undefined> {
-        optional_bytes(self.record.take())
+    #[napi(js_name = "take_reader")]
+    pub fn take_reader(&mut self) -> Result<ResponseReader> {
+        Ok(ResponseReader(Some(take(&mut self.reader)?)))
+    }
+
+    #[napi(js_name = "take_writer")]
+    pub fn take_writer(&mut self) -> Result<RequestWriter> {
+        Ok(RequestWriter(Some(take(&mut self.writer)?)))
     }
 
     #[napi]
@@ -361,45 +321,20 @@ impl StreamPush {
 }
 
 #[napi]
-pub struct ProtectedRequest {
-    envelope: Vec<u8>,
-    token: Option<engine::ResponseToken>,
-}
+pub struct RequestWriter(Option<engine::RequestWriter>);
 
 #[napi]
-impl ProtectedRequest {
-    #[napi(js_name = "take_envelope")]
-    pub fn take_envelope(&mut self) -> Uint8Array {
-        std::mem::take(&mut self.envelope).into()
-    }
-
-    #[napi(js_name = "into_opener")]
-    pub fn into_opener(&mut self) -> Result<ResponseOpener> {
-        Ok(ResponseOpener(Some(take(&mut self.token)?.into_opener())))
-    }
-
-    #[napi]
-    pub fn free(&mut self) {
-        self.token = None;
-        self.envelope = Vec::new();
-    }
-}
-
-#[napi]
-pub struct ResponseOpener(Option<engine::ResponseOpener>);
-
-#[napi]
-impl ResponseOpener {
+impl RequestWriter {
     #[napi(catch_unwind)]
-    pub fn feed(&mut self, input: &[u8]) -> Result<FeedResult> {
-        let (consumed, record) = live_mut(&mut self.0)?.feed(input).map_err(fail)?;
-        FeedResult::new(consumed, record)
+    pub fn push(&mut self, part: &[u8]) -> Result<Uint8Array> {
+        let bytes = live_mut(&mut self.0)?.push(part).map_err(fail)?;
+        Ok(bytes.into())
     }
 
-    #[napi(catch_unwind, js_name = "finish_eof")]
-    pub fn finish_eof(&mut self) -> Result<Either<Response, Undefined>> {
-        let response = live_mut(&mut self.0)?.finish_eof().map_err(fail)?;
-        Ok(optional(response.map(Response::from_engine).transpose()?))
+    #[napi(catch_unwind)]
+    pub fn finish(&mut self) -> Result<Uint8Array> {
+        let bytes = take(&mut self.0)?.finish().map_err(fail)?;
+        Ok(bytes.into())
     }
 
     #[napi]
@@ -414,72 +349,33 @@ impl ResponseOpener {
 // changes the `NativeModule` members of both modules. Source: https://napi.rs/docs/concepts/class
 #[napi]
 #[derive(Default)]
-pub struct FeedResult {
-    consumed: u32,
-    kind: u32,
-    status: u32,
-    headers_json: String,
-    mode: u32,
-    block: Vec<u8>,
-}
-
-impl FeedResult {
-    fn new(consumed: usize, record: Option<engine::ResponseRecord>) -> Result<Self> {
-        let mut result = Self {
-            consumed: size(consumed)?,
-            ..Self::default()
-        };
-        match record {
-            Some(engine::ResponseRecord::Start(head)) => {
-                result.kind = 1;
-                result.status = head.status.into();
-                result.headers_json = serialize_headers(&head.headers)?;
-                result.mode = match head.mode {
-                    engine::ResponseMode::Finite => 1,
-                    engine::ResponseMode::Sse => 2,
-                };
-            }
-            Some(engine::ResponseRecord::SseData(block)) => {
-                result.kind = 2;
-                result.block = block;
-            }
-            Some(engine::ResponseRecord::End) => result.kind = 3,
-            None => {}
-        }
-        Ok(result)
-    }
-}
+pub struct Part(PartData);
 
 #[napi]
-impl FeedResult {
+impl Part {
     #[napi(getter)]
-    pub fn consumed(&self) -> u32 {
-        self.consumed
+    pub fn used(&self) -> u32 {
+        self.0.used
     }
 
     #[napi(getter)]
     pub fn kind(&self) -> u32 {
-        self.kind
+        self.0.kind
     }
 
     #[napi(getter)]
     pub fn status(&self) -> u32 {
-        self.status
+        self.0.status
     }
 
     #[napi(getter, js_name = "headers_json")]
     pub fn headers_json(&self) -> &str {
-        &self.headers_json
+        &self.0.headers_json
     }
 
     #[napi(getter)]
-    pub fn mode(&self) -> u32 {
-        self.mode
-    }
-
-    #[napi(getter)]
-    pub fn block(&self) -> Uint8Array<&[u8]> {
-        self.block.as_slice().into()
+    pub fn bytes(&self) -> Uint8Array<&[u8]> {
+        self.0.bytes.as_slice().into()
     }
 
     #[napi]
@@ -488,44 +384,37 @@ impl FeedResult {
     }
 }
 
-#[napi]
-#[derive(Default)]
-pub struct Response {
-    status: u32,
-    headers_json: String,
-    body: Vec<u8>,
+fn clear_part(output: Option<(u32, Vec<u8>)>) -> Either<Part, Undefined> {
+    optional(output.map(|(used, bytes)| Part(PartData::clear(used, bytes))))
 }
 
-impl Response {
-    fn from_engine(response: engine::Response) -> Result<Self> {
-        Ok(Self {
-            status: response.status.into(),
-            headers_json: serialize_headers(&response.headers)?,
-            body: response.body,
-        })
+#[napi]
+pub struct ResponseReader(Option<engine::ResponseReader>);
+
+impl ResponseReader {
+    fn part(output: Option<(u32, engine::ResponsePart)>) -> Result<Either<Part, Undefined>> {
+        let part = output.map(|(used, part)| PartData::reply(used, part));
+        Ok(optional(part.transpose()?.map(Part)))
     }
 }
 
 #[napi]
-impl Response {
-    #[napi(getter)]
-    pub fn status(&self) -> u32 {
-        self.status
+impl ResponseReader {
+    #[napi(catch_unwind)]
+    pub fn feed(&mut self, input: &[u8]) -> Result<Either<Part, Undefined>> {
+        let reader = live_mut(&mut self.0)?;
+        Self::part(read(input, |rest| reader.feed(rest))?)
     }
 
-    #[napi(getter, js_name = "headers_json")]
-    pub fn headers_json(&self) -> &str {
-        &self.headers_json
-    }
-
-    #[napi(getter)]
-    pub fn body(&self) -> Uint8Array<&[u8]> {
-        self.body.as_slice().into()
+    #[napi(catch_unwind)]
+    pub fn finish(&mut self) -> Result<Either<Part, Undefined>> {
+        let reader = live_mut(&mut self.0)?;
+        Self::part(read(&[], |_| reader.finish())?)
     }
 
     #[napi]
     pub fn free(&mut self) {
-        *self = Self::default();
+        self.0 = None;
     }
 }
 
@@ -556,33 +445,68 @@ impl Server {
     }
 
     #[napi(catch_unwind)]
-    pub fn preparse(&self, envelope: &[u8]) -> Result<PreparsedRequest> {
-        let request = live(&self.0)?.preparse(envelope).map_err(fail)?;
-        Ok(PreparsedRequest {
-            psk_id: request.credential.psk_id,
-            token: Some(request.token),
-        })
+    pub fn authenticate(
+        &self,
+        start: &mut RequestStart,
+        psk: Option<Uint8ArraySlice<'_>>,
+        now_unix_s: f64,
+    ) -> Result<Authenticated> {
+        let server = live(&self.0)?;
+        let now = unix_seconds(now_unix_s)?;
+        server
+            .authenticate_at(take(&mut start.start)?, psk.as_deref(), now)
+            .map(|authenticated| Authenticated(Some(authenticated)))
+            .map_err(fail)
     }
 
-    #[napi(js_name = "max_complete_envelope_len")]
-    #[allow(clippy::cast_precision_loss)]
-    pub fn max_complete_envelope_len(&self) -> Result<f64> {
-        let length = live(&self.0)?.max_complete_envelope_len().map_err(fail)?;
-        Ok(length as f64)
+    #[napi(catch_unwind, js_name = "authenticate_socket")]
+    pub fn authenticate_socket(
+        &self,
+        start: &mut RequestStart,
+        psk: Option<Uint8ArraySlice<'_>>,
+        now_unix_s: f64,
+    ) -> Result<AuthenticatedSocket> {
+        let server = live(&self.0)?;
+        let now = unix_seconds(now_unix_s)?;
+        server
+            .authenticate_socket_at(take(&mut start.start)?, psk.as_deref(), now)
+            .map(|authenticated| AuthenticatedSocket(Some(authenticated)))
+            .map_err(fail)
     }
 
-    #[napi(catch_unwind, js_name = "stream_start_length")]
-    pub fn stream_start_length(&self, input: &[u8]) -> Result<Either<u32, Undefined>> {
-        let length = live(&self.0)?.stream_start_length(input).map_err(fail)?;
-        Ok(optional(length.map(size).transpose()?))
+    #[napi]
+    pub fn free(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[napi]
+pub struct StartReader(Option<engine::StartReader>);
+
+#[napi]
+impl StartReader {
+    #[napi(constructor)]
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self(Some(engine::StartReader::default()))
     }
 
-    #[napi(catch_unwind, js_name = "preparse_stream")]
-    pub fn preparse_stream(&self, first: &[u8]) -> Result<PreparsedStreamRequest> {
-        let request = live(&self.0)?.preparse_stream(first).map_err(fail)?;
-        Ok(PreparsedStreamRequest {
-            psk_id: request.credential.psk_id,
-            token: Some(request.token),
+    #[napi(catch_unwind)]
+    pub fn feed(&mut self, input: &[u8]) -> Result<Either<RequestStart, Undefined>> {
+        let reader = live_mut(&mut self.0)?;
+        let output = read(input, |rest| reader.feed(rest))?;
+        Ok(optional(output.map(|(used, start)| RequestStart {
+            used,
+            start: Some(start),
+        })))
+    }
+
+    #[napi(catch_unwind)]
+    pub fn finish(&mut self) -> Result<RequestStart> {
+        let start = take(&mut self.0)?.finish().map_err(fail)?;
+        Ok(RequestStart {
+            used: 0,
+            start: Some(start),
         })
     }
 
@@ -593,279 +517,97 @@ impl Server {
 }
 
 #[napi]
-pub struct PreparsedRequest {
-    psk_id: Vec<u8>,
-    token: Option<engine::StartToken>,
+pub struct RequestStart {
+    used: u32,
+    start: Option<engine::RequestStart>,
 }
 
 #[napi]
-impl PreparsedRequest {
-    #[napi(getter, js_name = "psk_id")]
-    pub fn psk_id(&self) -> Uint8Array<&[u8]> {
-        self.psk_id.as_slice().into()
-    }
-
-    #[napi(catch_unwind)]
-    pub fn authenticate(
-        &mut self,
-        server: &Server,
-        psk: &[u8],
-        now_unix_s: f64,
-    ) -> Result<AuthenticatedRequest> {
-        let token = take(&mut self.token)?;
-        let request = live(&server.0)?
-            .authenticate_at(token, psk, unix_seconds(now_unix_s)?)
-            .map_err(fail)?;
-        Ok(AuthenticatedRequest {
-            replay: request.replay,
-            token: Some(request.token),
-        })
-    }
-
-    #[napi]
-    pub fn free(&mut self) {
-        self.token = None;
-    }
-}
-
-#[napi]
-pub struct PreparsedStreamRequest {
-    psk_id: Vec<u8>,
-    token: Option<engine::StreamStartToken>,
-}
-
-#[napi]
-impl PreparsedStreamRequest {
-    #[napi(getter, js_name = "psk_id")]
-    pub fn psk_id(&self) -> Uint8Array<&[u8]> {
-        self.psk_id.as_slice().into()
-    }
-
-    #[napi(catch_unwind)]
-    pub fn authenticate(
-        &mut self,
-        server: &Server,
-        psk: &[u8],
-        now_unix_s: f64,
-    ) -> Result<AuthenticatedStreamRequest> {
-        let token = take(&mut self.token)?;
-        let request = live(&server.0)?
-            .authenticate_stream_at(token, psk, unix_seconds(now_unix_s)?)
-            .map_err(fail)?;
-        Ok(AuthenticatedStreamRequest {
-            replay: request.replay,
-            token: Some(request.token),
-        })
-    }
-
-    #[napi]
-    pub fn free(&mut self) {
-        self.token = None;
-    }
-}
-
-#[napi]
-pub struct AuthenticatedRequest {
-    replay: engine::ReplayRequest,
-    token: Option<engine::ReplayToken>,
-}
-
-#[napi]
-impl AuthenticatedRequest {
-    #[napi(getter, js_name = "replay_id")]
-    pub fn replay_id(&self) -> Uint8Array {
-        self.replay.id.to_vec().into()
-    }
-
-    #[napi(getter, js_name = "retain_until_exclusive")]
-    #[allow(clippy::cast_precision_loss)]
-    pub fn retain_until_exclusive(&self) -> f64 {
-        self.replay.retain_until_exclusive as f64
-    }
-
-    #[napi(catch_unwind)]
-    pub fn admit(&mut self, accepted: bool, now_unix_s: f64) -> Result<OpenedRequest> {
-        let opened = take(&mut self.token)?
-            .admit_at(self.replay.decision(accepted), unix_seconds(now_unix_s)?)
-            .map_err(fail)?;
-        OpenedRequest::from_engine(opened.request, opened.response)
-    }
-
-    #[napi]
-    pub fn free(&mut self) {
-        self.token = None;
-    }
-}
-
-#[napi]
-pub struct AuthenticatedStreamRequest {
-    replay: engine::ReplayRequest,
-    token: Option<engine::StreamReplayToken>,
-}
-
-#[napi]
-impl AuthenticatedStreamRequest {
-    #[napi(getter, js_name = "replay_id")]
-    pub fn replay_id(&self) -> Uint8Array {
-        self.replay.id.to_vec().into()
-    }
-
-    #[napi(getter, js_name = "retain_until_exclusive")]
-    #[allow(clippy::cast_precision_loss)]
-    pub fn retain_until_exclusive(&self) -> f64 {
-        self.replay.retain_until_exclusive as f64
-    }
-
-    #[napi(catch_unwind)]
-    pub fn admit(&mut self, accepted: bool, now_unix_s: f64) -> Result<OpenedStreamRequest> {
-        let opened = take(&mut self.token)?
-            .admit_at(self.replay.decision(accepted), unix_seconds(now_unix_s)?)
-            .map_err(fail)?;
-        OpenedStreamRequest::from_engine(opened.head, opened.reader)
-    }
-
-    #[napi]
-    pub fn free(&mut self) {
-        self.token = None;
-    }
-}
-
-#[napi]
-#[derive(Default)]
-pub struct OpenedStreamRequest {
-    method: &'static str,
-    authority: String,
-    path: String,
-    headers_json: String,
-    reader: Option<engine::StreamRequestOpener>,
-}
-
-impl OpenedStreamRequest {
-    fn from_engine(head: engine::RequestHead, reader: engine::StreamRequestOpener) -> Result<Self> {
+impl RequestStart {
+    #[napi(factory, catch_unwind, js_name = "from_message")]
+    pub fn from_message(message: &[u8]) -> Result<Self> {
+        let start = engine::RequestStart::from_message(message).map_err(fail)?;
         Ok(Self {
+            used: 0,
+            start: Some(start),
+        })
+    }
+
+    #[napi(getter)]
+    pub fn used(&self) -> u32 {
+        self.used
+    }
+
+    #[napi(getter, js_name = "psk_id")]
+    pub fn psk_id(&self) -> Result<Uint8Array<&[u8]>> {
+        Ok(live(&self.start)?.psk_id().into())
+    }
+
+    #[napi]
+    pub fn free(&mut self) {
+        self.start = None;
+    }
+}
+
+#[napi]
+pub struct Authenticated(Option<engine::Authenticated>);
+
+#[napi]
+impl Authenticated {
+    #[napi(getter, js_name = "replay_id")]
+    pub fn replay_id(&self) -> Result<Uint8Array> {
+        Ok(live(&self.0)?.replay_id.to_vec().into())
+    }
+
+    #[napi(getter, js_name = "retain_until")]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn retain_until(&self) -> Result<f64> {
+        Ok(live(&self.0)?.retain_until as f64)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn admit(&mut self, accepted: bool, now_unix_s: f64) -> Result<Admitted> {
+        let now = unix_seconds(now_unix_s)?;
+        let engine::Admitted {
+            head,
+            reader,
+            right,
+        } = take(&mut self.0)?.admit_at(accepted, now).map_err(fail)?;
+        Ok(Admitted {
             method: head.method.as_str(),
             authority: text(head.authority)?,
             path: text(head.path)?,
             headers_json: serialize_headers(&head.headers)?,
             reader: Some(reader),
+            right: Some(right),
         })
-    }
-}
-
-#[napi]
-impl OpenedStreamRequest {
-    #[napi(getter)]
-    pub fn method(&self) -> &str {
-        self.method
-    }
-
-    #[napi(getter)]
-    pub fn authority(&self) -> &str {
-        &self.authority
-    }
-
-    #[napi(getter)]
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    #[napi(getter, js_name = "headers_json")]
-    pub fn headers_json(&self) -> &str {
-        &self.headers_json
     }
 
     #[napi(catch_unwind)]
-    pub fn feed(&mut self, input: &[u8]) -> Result<RequestFeed> {
-        let (consumed, record) = live_mut(&mut self.reader)?.feed(input).map_err(fail)?;
-        let (kind, block) = match record {
-            None => (0, Vec::new()),
-            Some(engine::StreamRequestRecord::Data(block)) => (1, block),
-            Some(engine::StreamRequestRecord::End) => (2, Vec::new()),
-        };
-        Ok(RequestFeed {
-            consumed: size(consumed)?,
-            kind,
-            block,
-        })
-    }
-
-    #[napi(catch_unwind, js_name = "finish_eof")]
-    pub fn finish_eof(&mut self) -> Result<OpenedRequest> {
-        let capability = take(&mut self.reader)?.finish_eof().map_err(fail)?;
-        // The head moves to the new object, so that its fields stay true.
-        Ok(OpenedRequest {
-            method: self.method,
-            authority: std::mem::take(&mut self.authority),
-            path: std::mem::take(&mut self.path),
-            headers_json: std::mem::take(&mut self.headers_json),
-            body: Vec::new(),
-            response: Some(capability),
-        })
+    pub fn refuse(&mut self, status: u16) -> Result<Uint8Array> {
+        let reply = take(&mut self.0)?.refuse(status).map_err(fail)?;
+        Ok(reply.into())
     }
 
     #[napi]
     pub fn free(&mut self) {
-        *self = Self::default();
+        self.0 = None;
     }
 }
 
 #[napi]
 #[derive(Default)]
-pub struct RequestFeed {
-    consumed: u32,
-    kind: u32,
-    block: Vec<u8>,
-}
-
-#[napi]
-impl RequestFeed {
-    #[napi(getter)]
-    pub fn consumed(&self) -> u32 {
-        self.consumed
-    }
-
-    #[napi(getter)]
-    pub fn kind(&self) -> u32 {
-        self.kind
-    }
-
-    #[napi(getter)]
-    pub fn block(&self) -> Uint8Array<&[u8]> {
-        self.block.as_slice().into()
-    }
-
-    #[napi]
-    pub fn free(&mut self) {
-        *self = Self::default();
-    }
-}
-
-#[napi]
-#[derive(Default)]
-pub struct OpenedRequest {
+pub struct Admitted {
     method: &'static str,
     authority: String,
     path: String,
     headers_json: String,
-    body: Vec<u8>,
-    response: Option<engine::ResponseCapability>,
-}
-
-impl OpenedRequest {
-    fn from_engine(request: engine::Request, response: engine::ResponseCapability) -> Result<Self> {
-        Ok(Self {
-            method: request.method.as_str(),
-            authority: text(request.authority)?,
-            path: text(request.path)?,
-            headers_json: serialize_headers(&request.headers)?,
-            body: request.body,
-            response: Some(response),
-        })
-    }
+    reader: Option<engine::RequestReader>,
+    right: Option<engine::ResponseRight>,
 }
 
 #[napi]
-impl OpenedRequest {
+impl Admitted {
     #[napi(getter)]
     pub fn method(&self) -> &str {
         self.method
@@ -886,79 +628,128 @@ impl OpenedRequest {
         &self.headers_json
     }
 
-    #[napi(js_name = "take_body")]
-    pub fn take_body(&mut self) -> Uint8Array {
-        std::mem::take(&mut self.body).into()
+    #[napi(js_name = "take_reader")]
+    pub fn take_reader(&mut self) -> Result<RequestReader> {
+        Ok(RequestReader(Some(take(&mut self.reader)?)))
     }
 
-    #[napi(catch_unwind, js_name = "protect_response")]
-    pub fn protect_response(
+    #[napi(js_name = "take_right")]
+    pub fn take_right(&mut self) -> Result<ResponseRight> {
+        Ok(ResponseRight(Some(take(&mut self.right)?)))
+    }
+
+    #[napi]
+    pub fn free(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[napi]
+pub struct RequestReader(Option<engine::RequestReader>);
+
+#[napi]
+impl RequestReader {
+    #[napi(catch_unwind)]
+    pub fn feed(&mut self, input: &[u8]) -> Result<Either<Part, Undefined>> {
+        let reader = live_mut(&mut self.0)?;
+        Ok(clear_part(read(input, |rest| reader.feed(rest))?))
+    }
+
+    #[napi(catch_unwind)]
+    pub fn finish(&mut self) -> Result<Either<Part, Undefined>> {
+        let reader = live_mut(&mut self.0)?;
+        Ok(clear_part(read(&[], |_| reader.finish())?))
+    }
+
+    #[napi(catch_unwind, js_name = "read_to_end")]
+    pub fn read_to_end(&mut self, input: &[u8]) -> Result<Uint8Array> {
+        let body = take(&mut self.0)?.read_to_end(input).map_err(fail)?;
+        Ok(body.into())
+    }
+
+    #[napi]
+    pub fn free(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[napi]
+pub struct ResponseRight(Option<engine::ResponseRight>);
+
+impl ResponseRight {
+    fn use_up<R>(
+        &mut self,
+        work: impl FnOnce(
+            engine::ResponseRight,
+        ) -> std::result::Result<R, (engine::Error, engine::ResponseRight)>,
+    ) -> Result<R> {
+        work(take(&mut self.0)?).map_err(|(error, right)| {
+            self.0 = Some(right);
+            fail(error)
+        })
+    }
+}
+
+#[napi]
+impl ResponseRight {
+    #[napi(catch_unwind)]
+    pub fn protect(
         &mut self,
         status: u16,
         headers_json: String,
         body: &[u8],
     ) -> Result<Uint8Array> {
-        let envelope = take(&mut self.response)?
-            .protect_finite_parts(status, parse_headers(&headers_json)?, body)
-            .map_err(fail)?;
-        Ok(envelope.into())
+        let headers = parse_headers(&headers_json)?;
+        let bytes = self.use_up(|right| right.protect(status, &headers, body))?;
+        Ok(bytes.into())
     }
 
-    #[napi(catch_unwind, js_name = "start_response")]
-    pub fn start_response(&mut self, status: u16, headers_json: String) -> Result<ResponseSealer> {
-        let (inner, first) = take(&mut self.response)?
-            .into_sealer(status, parse_headers(&headers_json)?)
-            .map_err(fail)?;
-        Ok(ResponseSealer {
-            inner: Some(inner),
-            first,
+    #[napi(catch_unwind)]
+    pub fn begin(&mut self, status: u16, headers_json: String) -> Result<ResponseWriter> {
+        let headers = parse_headers(&headers_json)?;
+        let (writer, bytes) = self.use_up(|right| right.begin(status, &headers))?;
+        Ok(ResponseWriter {
+            bytes,
+            writer: Some(writer),
         })
     }
 
     #[napi]
     pub fn free(&mut self) {
-        *self = Self::default();
+        self.0 = None;
     }
 }
 
 #[napi]
-pub struct ResponseSealer {
-    inner: Option<engine::ResponseSealer>,
-    first: Vec<u8>,
+pub struct ResponseWriter {
+    bytes: Vec<u8>,
+    writer: Option<engine::ResponseWriter>,
 }
 
 #[napi]
-impl ResponseSealer {
-    #[napi(js_name = "take_start")]
-    pub fn take_start(&mut self) -> Uint8Array {
-        std::mem::take(&mut self.first).into()
+impl ResponseWriter {
+    #[napi(js_name = "take_bytes")]
+    pub fn take_bytes(&mut self) -> Uint8Array {
+        std::mem::take(&mut self.bytes).into()
     }
 
-    #[napi(catch_unwind, js_name = "seal_finite_body")]
-    pub fn seal_finite_body(&mut self, body: &[u8]) -> Result<Either<Uint8Array, Undefined>> {
-        let record = live_mut(&mut self.inner)?
-            .seal_finite_body(body)
+    #[napi(catch_unwind, js_name = "seal_event")]
+    pub fn seal_event(&mut self, event: &[u8]) -> Result<Uint8Array> {
+        let bytes = live_mut(&mut self.writer)?
+            .seal_event(event)
             .map_err(fail)?;
-        Ok(optional_bytes(record))
-    }
-
-    #[napi(catch_unwind, js_name = "seal_sse_block")]
-    pub fn seal_sse_block(&mut self, block: &[u8]) -> Result<Uint8Array> {
-        let record = live_mut(&mut self.inner)?
-            .seal_sse_block(block)
-            .map_err(fail)?;
-        Ok(record.into())
+        Ok(bytes.into())
     }
 
     #[napi(catch_unwind)]
     pub fn finish(&mut self) -> Result<Uint8Array> {
-        let record = live_mut(&mut self.inner)?.finish().map_err(fail)?;
-        Ok(record.into())
+        let bytes = take(&mut self.writer)?.finish().map_err(fail)?;
+        Ok(bytes.into())
     }
 
     #[napi]
     pub fn free(&mut self) {
-        self.inner = None;
-        self.first = Vec::new();
+        self.writer = None;
+        self.bytes = Vec::new();
     }
 }
