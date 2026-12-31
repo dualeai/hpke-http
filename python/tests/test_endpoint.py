@@ -875,6 +875,68 @@ async def test_a_cancelled_close_leaves_no_connection_open(library: str, owner: 
 
 @pytest.mark.asyncio
 @each_library
+@pytest.mark.parametrize("turns", range(1, 11))
+async def test_a_cancel_in_the_exit_of_a_live_reply_lets_the_next_call_start(library: str, turns: int) -> None:
+    # The next call waits for the one connection before the exit.
+    async with _service() as service, _connected(library, service, connections=1, **PINNED) as (_, client):
+        service.on_post = service.send_live
+        inside, leave = asyncio.Event(), asyncio.Event()
+
+        async def use() -> None:
+            async with client.stream("GET", service.origin + "/items") as reply:
+                await anext(reply.iter_sse())
+                inside.set()
+                await leave.wait()
+
+        using = asyncio.create_task(use())
+        await asyncio.wait_for(inside.wait(), 5)
+        service.on_post = service.send_ok
+        following = asyncio.create_task(_get(client, service.origin + "/items"))
+        await asyncio.sleep(0.05)
+        leave.set()
+        await _cancel_after(turns, using)
+        assert await asyncio.wait_for(following, 5) == b"ok"
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_a_whole_reply_gives_its_connection_back_before_its_exit(library: str) -> None:
+    async with _service() as service, _connected(library, service, connections=1, **PINNED) as (_, client):
+        url = service.origin + "/items"
+        async with client.stream("GET", url) as reply:
+            assert await reply.read() == b"ok"
+            assert await asyncio.wait_for(_get(client, url), 5) == b"ok"
+
+
+@pytest.mark.asyncio
+@each_library
+@pytest.mark.parametrize("connection", ["kept", "new"])
+async def test_a_cancelled_call_lets_the_next_call_start(library: str, connection: str) -> None:
+    # The next call waits for the one connection from the start. The cancel comes one turn of the loop later each time,
+    # until a call ends before its cancel. With HTTPX (httpcore 1.0.9), most runs of "new" fail.
+    async with _service() as service, _connected(library, service, connections=1, **PINNED) as (_, client):
+
+        async def reply(request: web.Request) -> web.Response:
+            answer = await service.send_ok(request)
+            if connection == "new":
+                answer.force_close()
+            return answer
+
+        service.on_post = reply
+        url = service.origin + "/items"
+        turns, cancelled = 0, True
+        while cancelled:
+            turns += 1
+            call = asyncio.create_task(_get(client, url))
+            following = asyncio.create_task(_get(client, url))
+            await _cancel_after(turns, call)
+            cancelled = call.cancelled()
+            assert await asyncio.wait_for(following, 5) == b"ok", f"after a cancel at turn {turns}"
+        assert turns > 5
+
+
+@pytest.mark.asyncio
+@each_library
 @pytest.mark.parametrize("owner", ["client", "endpoint"])
 async def test_a_close_during_start_sends_no_request(library: str, owner: str, monkeypatch: pytest.MonkeyPatch) -> None:
     async with _service() as service, _connected(library, service, **PINNED) as (endpoint, client):

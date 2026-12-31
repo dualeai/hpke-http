@@ -296,7 +296,10 @@ async def _send(
         response.headers.get_list("content-type"),
         response.headers.get_list("content-encoding"),
         _raw_chunks(response),
-        response.aclose,
+        # NOTE: If a cancel stops the close of a reply, httpx2 before 2.18.4 keeps the request in its pool for good, and
+        # a call that waits for the connection does not start. When the lower limit in pyproject.toml is 2.18.4, remove
+        # this finish(), and read aiter_raw() in _raw_chunks. Source: https://github.com/pydantic/httpx2/pull/1447
+        lambda: finish(response.aclose()),
     )
 
 
@@ -305,8 +308,11 @@ async def _raw_chunks(response: httpx2.Response) -> AsyncIterator[bytes]:
     if response.is_stream_consumed:
         yield response.content
     else:
-        async for chunk in response.aiter_raw():
+        # Not aiter_raw(): at the end of the body, it closes the reply with no finish(). See _send.
+        async for chunk in cast("httpx2.AsyncByteStream", response.stream):
             yield chunk
+        # Close here too, as aiter_raw() does: another call can then use the connection before the exit of stream().
+        await finish(response.aclose())
 
 
 async def _request_chunks(source: httpx2.SyncByteStream | httpx2.AsyncByteStream) -> AsyncGenerator[bytes, None]:

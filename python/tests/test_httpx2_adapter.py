@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncIterator
 
 import httpx2
 import pytest
@@ -17,6 +19,7 @@ from hpke_http.middleware.httpx2 import HPKEAsyncClient, HPKEEndpoint
 from hpke_http.protocol import ResponseReader
 from hpke_http.testing import make_local_keys
 from hpke_http.transport import RESPONSE_MEDIA_TYPE
+from tests.cancelled_call import CancelledCall, Canceller, with_each_canceller
 from tests.exchange import open_request
 from tests.worker_gate import WorkerGate
 
@@ -101,3 +104,66 @@ async def test_httpx2_a_bad_reply_after_the_upload_closes_its_reader(monkeypatch
         with pytest.raises(TransportError):
             await client.post("https://api.example.test/upload", content=b"small")
     assert gate.closed
+
+
+class _SlowClose(httpx2.AsyncByteStream):
+    """A reply that needs time to close, and closes only once.
+
+    The pool of HTTPX2 2.18.2 does the same: if a cancel stops that close, a second one does nothing.
+    """
+
+    def __init__(self) -> None:
+        self.body = b""
+        self.closing = asyncio.Event()
+        self.release = asyncio.Event()
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.body
+
+    async def aclose(self) -> None:
+        if not self.closing.is_set():
+            self.closing.set()
+            await self.release.wait()
+            self.closed = True
+
+
+@with_each_canceller
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["finite", "live, read to its end", "live, left early"])
+async def test_a_cancel_does_not_stop_the_close_of_a_reply(canceller: Canceller, reply: str) -> None:
+    key_pair = make_local_keys(KEY_ID)
+    server = Server(key_pair.server_private_key, key_pair.key_record)
+    stream = _SlowClose()
+
+    async def transport(request: httpx2.Request) -> httpx2.Response:
+        right = open_request(server, await request.aread(), PSK).right
+        if reply == "finite":
+            stream.body = right.protect(200, (), b"ok")
+        else:
+            writer, start = right.begin(200, (Header("content-type", "text/event-stream"),))
+            stream.body = start + writer.seal_event(b"data: 1\n\n") + writer.finish()
+        return httpx2.Response(200, headers={"content-type": RESPONSE_MEDIA_TYPE}, stream=stream)
+
+    async with (
+        HPKEEndpoint(
+            "https://api.example.test/protected",
+            pinned_key=key_pair.server_public_key,
+            transport=httpx2.MockTransport(transport),
+        ) as endpoint,
+        HPKEAsyncClient(endpoint, PSK, PSK_ID) as client,
+    ):
+
+        async def use() -> None:
+            async with client.stream("GET", "https://api.example.test/items") as response:
+                if response.mode == "sse":
+                    async for _event in response.iter_sse():
+                        if reply == "live, left early":
+                            break
+
+        call = CancelledCall(use())
+        await asyncio.wait_for(stream.closing.wait(), 5)
+        await call.cancel(canceller)
+        stream.release.set()
+        assert await call.was_cancelled()
+        assert stream.closed
