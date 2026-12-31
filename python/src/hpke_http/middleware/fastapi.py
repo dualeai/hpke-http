@@ -268,6 +268,19 @@ class HPKEMiddleware:
             await self._run_request(scope, receive, send)
         except (_RefusedError, RefusalError) as refusal:
             _log_refusal(refusal)
+            # TODO: Send the reply after this except block. If a send in it raises, Python attaches the refusal to that
+            # error as its context, and the ASGI server gets both. After a wrong or a short PSK, the frames of the
+            # refusal (run_native, Server.authenticate) hold the PSK that the callback gave. A tool that stores the
+            # local variables of each frame, as Sentry does by default, then stores this PSK.
+            # It is still open because it is rare: the server must fail in this one send. ASGI asks for an OSError if
+            # the client left, but uvicorn 0.58.0 returns with no error. A WebSocket does not have this fault, because
+            # HostSocket.refuse drops the error.
+            # We tried the repair: the error then has no context. Test it with a send that fails, next to
+            # test_no_frame_of_a_logged_error_holds_the_psk.
+            # Sources: https://docs.python.org/3/reference/simple_stmts.html#the-raise-statement
+            # https://asgi.readthedocs.io/en/latest/specs/www.html#disconnected-client-send-exception
+            # https://docs.sentry.io/platforms/python/configuration/options/#include_local_variables
+
             # NOTE: This reply can go out before the end of the body, and only the ASGI server can then drop the rest.
             # Hypercorn up to 0.19.2 can wait for a read of the app instead, which blocks the connection, and over
             # HTTP/3 all clients. Do not add this read: on Python 3.14, 0.19.2 then closes the connection after each
