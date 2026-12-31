@@ -366,6 +366,8 @@ export interface HpkeFetch {
    * A failed call rejects with an `HpkeError`, except in these cases:
    *
    * - A call that `fetch` would refuse too: a `TypeError`.
+   * - A `Request` whose body other code read, before the call or while it waits for its key: a `TypeError`. A call reads
+   *   the body, so to call again, make a `clone()` before the first call.
    * - A key GET over its time limit: a `DOMException` named `TimeoutError`.
    * - An abort: the reason of your `signal`.
    * - A body stream that fails: its own error.
@@ -424,10 +426,6 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
     const stream = init?.body instanceof ReadableStream && !("body" in globalThis.Request.prototype)
       ? init.body
       : undefined;
-    // TODO: A Request with a used body goes out with an empty body, but fetch() throws a TypeError for it.
-    // This shortcut skips the Request constructor and its check for a used body, and a used body with no
-    // lock reads as empty below. Throw a TypeError when request.bodyUsed is true.
-    // Source: https://fetch.spec.whatwg.org/#dom-request
     const request = input instanceof globalThis.Request && init === undefined
       ? input
       : new globalThis.Request(input, stream === undefined ? init : { ...init, body: new Uint8Array() });
@@ -459,6 +457,7 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
     };
     // Without a key, the call must not read the body.
     await core.endpoint.getKey(signal);
+    checkUnread(request);
     const inspected: InspectedBody = request.body !== null && isNodeRuntime()
       ? { kind: "stream", source: request.body }
       : await inspectBody(stream === undefined ? request : new globalThis.Response(stream), maxRequestLength, signal);
@@ -476,7 +475,7 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
           writer.close();
           reader.close();
         }, signal);
-        envelope = makeStreamEnvelope(started, source, signal, lease, read);
+        envelope = makeStreamEnvelope(started, request, source, signal, lease, read);
       } catch (error: unknown) {
         // Only a browser body has parts that are read. For a wrong head, a body that nothing read stays usable.
         if ("releaseLock" in source) {
@@ -643,7 +642,8 @@ function makeFiniteEnvelope({ bytes, reader }: ReturnType<Client["protect"]>): R
 
 function makeStreamEnvelope(
   { first, writer, reader: reply }: ReturnType<Client["begin"]>,
-  /** A body, or the reader of a browser body that the adapter already holds. */
+  request: globalThis.Request,
+  /** The body of `request`, or the reader of a browser body that the adapter already holds. */
   source: ReadableStream<Uint8Array> | ReadableStreamDefaultReader<Uint8Array>,
   signal: AbortSignal,
   lease: HpkeKeyLease,
@@ -652,7 +652,12 @@ function makeStreamEnvelope(
 ): RequestEnvelope {
   let reader: ReadableStreamDefaultReader<Uint8Array>;
   try {
-    reader = "getReader" in source ? source.getReader() : source;
+    if ("getReader" in source) {
+      checkUnread(request);
+      reader = source.getReader();
+    } else {
+      reader = source;
+    }
   } catch (error: unknown) {
     writer.close();
     reply.close();
@@ -731,6 +736,20 @@ function makeStreamEnvelope(
       reply.close();
     },
   };
+}
+
+/**
+ * Refuse a body that other code read. It would go out empty, or without the part that was read, and no side would see an
+ * error.
+ *
+ * Call this just before each lock of a request body, with no `await` between the two. The Request constructor makes this
+ * check too, but only at the start of the call, and a Request with no `init` does not go through it. Native Fetch takes
+ * the body at the start. This module waits for the key first, and other code can read the body in that time.
+ *
+ * Source: https://fetch.spec.whatwg.org/#dom-request
+ */
+function checkUnread(request: globalThis.Request): void {
+  if (request.bodyUsed) { throw new TypeError("the body of this Request was already read"); }
 }
 
 /**

@@ -593,7 +593,7 @@ A failed call rejects with one of these:
 | --- | --- |
 | `HpkeError` | An error of the package. Its `code` is one of the [error codes](https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes), and the type `HpkeErrorCode` lists them. `statusCode` is set for `discovery_status`, `outer_status`, and `socket_refused`, and `closeCode` for `outer_closed`. |
 | `RefusalError` | A kind of `HpkeError`, for low-level servers: `status` and `reply` are what you send. For a WebSocket, `closeCode` is the code of the outer WebSocket. |
-| `TypeError`, `RangeError` | An argument has the wrong type, or a time limit is out of range. Native Fetch can also refuse the input with a `TypeError`. |
+| `TypeError`, `RangeError` | An argument has the wrong type, or a time limit is out of range. Native Fetch can also refuse the input with a `TypeError`. A `Request` whose body was already read gives one too: to call again, make a `clone()` before the first call. |
 | The reason of your `signal` | Often `AbortError` or `TimeoutError`. See [timeouts](#timeouts). |
 | `DOMException` named `TimeoutError` | The key GET reached `getTimeoutMs`, or a WebSocket reached `openTimeoutMs` |
 | Each other error | An error of your body stream comes out unchanged |

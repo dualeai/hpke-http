@@ -1218,6 +1218,132 @@ test("Browser Fetch sends a body when the browser has no Request.body", {
   }
 });
 
+/** A Request with the body "hello" in two parts. */
+function requestInParts() {
+  return new Request("https://api.example.test/items", {
+    method: "POST",
+    body: new ReadableStream({
+      start(controller) {
+        for (const part of ["hel", "lo"]) { controller.enqueue(new TextEncoder().encode(part)); }
+        controller.close();
+      },
+    }),
+    duplex: "half",
+  });
+}
+
+/** Read the first part of a body, then give the lock back, as other code can do. */
+async function readOnePart(body) {
+  const reader = body.getReader();
+  await reader.read();
+  reader.releaseLock();
+}
+
+test("Fetch refuses a Request whose body was already read", async () => {
+  await initialize();
+  const keys = generateKeyPair(KEY_ID);
+  const server = new Server(keys.privateKey, keys.publicKey);
+  const bodies = [];
+  const hpkeFetch = createHpkeFetch({
+    endpoint: new HpkeEndpoint("https://api.example.test/protected", {
+      pinnedKey: keys.publicKey,
+      fetch: async (_input, init) => {
+        const opened = openRequest(server, new Uint8Array(await new Response(init.body).arrayBuffer()), PSK);
+        bodies.push(new TextDecoder().decode(opened.body));
+        return new Response(opened.right.protect(503), { headers: { "content-type": RESPONSE_MEDIA_TYPE } });
+      },
+    }),
+    psk: PSK,
+    pskId: PSK_ID,
+  });
+  const process = Object.getOwnPropertyDescriptor(globalThis, "process");
+  try {
+    for (const browser of [false, true]) {
+      if (browser) { Object.defineProperty(globalThis, "process", { configurable: true, get: () => undefined }); }
+      bodies.length = 0;
+      // A retry with the same object fails, and with the clone it works.
+      const request = requestInParts();
+      const clone = request.clone();
+      assert.equal((await hpkeFetch(request)).status, 503);
+      await assert.rejects(hpkeFetch(request), TypeError);
+      assert.equal((await hpkeFetch(clone)).status, 503);
+      const partRead = requestInParts();
+      await readOnePart(partRead.body);
+      await assert.rejects(hpkeFetch(partRead), TypeError);
+      // The server got each whole body, and nothing for a refused call.
+      assert.deepEqual(bodies, ["hello", "hello"]);
+    }
+  } finally {
+    Object.defineProperty(globalThis, "process", process);
+    hpkeFetch.close();
+    server.close();
+  }
+});
+
+test("Fetch refuses a Request whose body other code reads during the key GET", async () => {
+  await initialize();
+  const process = Object.getOwnPropertyDescriptor(globalThis, "process");
+  for (const browser of [false, true]) {
+    const request = requestInParts();
+    const calls = [];
+    const client = createDiscoveredFetch({
+      endpoint: "https://api.example.test/protected", psk: PSK, pskId: PSK_ID,
+      fetch: async (_input, init) => {
+        calls.push(init.method);
+        await readOnePart(request.body);
+        return new Response(signedKey.record, { headers: { "content-type": "application/octet-stream" } });
+      },
+    });
+    try {
+      if (browser) { Object.defineProperty(globalThis, "process", { configurable: true, get: () => undefined }); }
+      await assert.rejects(client(request), TypeError);
+      assert.deepEqual(calls, ["GET"]);
+    } finally {
+      Object.defineProperty(globalThis, "process", process);
+      client.close();
+    }
+  }
+});
+
+test("Fetch refuses a Request whose body other code reads during the GET of a second key", async (context) => {
+  await initialize();
+  const start = Math.floor(Date.now() / 1000) * 1000;
+  let left = 0;
+  context.mock.method(Date, "now", () => (left -= 1) < 0 ? start + signedKey.useForSeconds * 1000 : start);
+  let secondGets = 0;
+  // The first lease ends at a later read of the clock in each round, so the call notices it at another step. Only an end
+  // before or during the seal gives a second GET.
+  for (let reads = 1; reads <= 6; reads += 1) {
+    const request = requestInParts();
+    const calls = [];
+    const client = createDiscoveredFetch({
+      endpoint: "https://api.example.test/protected", psk: PSK, pskId: PSK_ID,
+      fetch: async (_input, init) => {
+        calls.push(init.method);
+        if (init.method !== "GET") { throw new Error("no server"); }
+        if (calls.length === 1) {
+          left = reads;
+        } else {
+          secondGets += 1;
+          await readOnePart(request.body);
+        }
+        return new Response(signedKey.record, { headers: { "content-type": "application/octet-stream" } });
+      },
+    });
+    left = Number.POSITIVE_INFINITY;
+    try {
+      await assert.rejects(client(request), (error) => {
+        if (calls[1] === "GET") {
+          assert.ok(error instanceof TypeError, String(error));
+          assert.deepEqual(calls, ["GET", "GET"]);
+        }
+        return true;
+      });
+    } finally { client.close(); }
+  }
+  assert.ok(secondGets > 0);
+});
+
 test("Fetch refuses a body stream with a part that is not a Uint8Array", async () => {
   await initialize();
   const keys = generateKeyPair(KEY_ID);
