@@ -238,7 +238,9 @@ class HPKEMiddleware:
             await self._run_request(scope, receive, send)
         except (_RefusedError, RefusalError) as refusal:
             if refusal.reply is not None:
-                await _send_reply(send, 200, _PROTECTED_HEADERS, refusal.reply)
+                # The same outer fields as a reply of the app. A content-length would show a proxy the refusal.
+                await send({"type": "http.response.start", "status": 200, "headers": _PROTECTED_HEADERS})
+                await send({"type": "http.response.body", "body": refusal.reply, "more_body": False})
             else:
                 allow = [(b"allow", b"GET, POST")] if refusal.status == _METHOD_NOT_ALLOWED_STATUS else []
                 await _send_reply(send, refusal.status, [_NO_STORE, *allow], b"")

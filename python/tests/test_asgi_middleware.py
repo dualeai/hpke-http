@@ -1133,6 +1133,20 @@ async def test_asgi_middleware_turns_boundary_failures_into_protected_replies(
 
 
 @pytest.mark.asyncio
+async def test_the_outer_fields_do_not_show_a_refusal() -> None:
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    with _exchange(app) as (middleware, wire, _reader):
+        accepted, refused = [await _invoke(middleware, wire) for _ in range(2)]
+    # The same message, but for the encrypted bytes. No padding hides the size, but the size of these two is the same.
+    assert accepted[0] == refused[0]
+    assert len(accepted[1].pop("body")) == len(refused[1].pop("body"))
+    assert accepted[1:] == refused[1:]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("authority", "status", "expected_calls"),
     [
