@@ -186,10 +186,11 @@ class HPKEMiddleware:
     a protected socket. The app gets the normal ASGI WebSocket events and can
     refuse it with a whole reply. A client message over ``limits.max_body_len``
     ends the socket with code 1009. The middleware ends a socket with code 1001
-    before it is one hour old. The app gets code 1006 for a lost socket. When the
-    app ends, the socket ends with code 1000, or with 1011 after an error. If the
-    app gave no answer yet, the client gets a reply with status 500. The resolver
-    and the admitter get the WebSocket scope.
+    before it is one hour old. The app gets code 1006 for a lost socket, and if the
+    client does not read, so that no Close can go out. When the app ends, the
+    socket ends with code 1000, or with 1011 after an error. If the app gave no
+    answer yet, the client gets a reply with status 500. The resolver and the
+    admitter get the WebSocket scope.
 
     Each status of a refusal, with its cause, is in
     https://github.com/dualeai/hpke-http/blob/main/README.md#refusals-of-the-server.

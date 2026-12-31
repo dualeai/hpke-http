@@ -56,6 +56,16 @@ class SocketEndedError(OSError):
     """The socket is closed or lost, so it sends no more messages."""
 
 
+def silence_secs() -> int:
+    """Return the time after which a silent peer is lost: one quiet time before each ping, and one after the last."""
+    return _native.SOCKET_PING_SECS * (_native.SOCKET_PINGS + 1)
+
+
+def ending_secs() -> int:
+    """Return the longest end of a socket: the Close of this side, the one of the peer, and the outer close."""
+    return 3 * _native.SOCKET_CLOSE_SECS
+
+
 def _cost(message: str | bytes) -> int:
     return len(message) + _MESSAGE_COST
 
@@ -103,6 +113,9 @@ class SocketCore:
 
     One task reads and one writes. The reader never waits for a write, so two sides that both send much cannot
     block each other. It waits only for an app that does not take its messages.
+
+    A peer that does not read can block the writer, so the writer cannot end the socket then. Two more tasks do
+    this: one looks for a silent peer, and one for a Close that cannot go out.
     """
 
     def __init__(
@@ -132,6 +145,9 @@ class SocketCore:
         self._pings = 0
         # The reader waits for the app, so it cannot hear the peer.
         self._full = False
+        # The time limit of a Close that waits behind messages counts from here. The event says that the limit changed.
+        self._since = 0.0
+        self._closing = asyncio.Event()
 
     @property
     def result(self) -> SocketClose | None:
@@ -162,6 +178,8 @@ class SocketCore:
     def close(self, code: int | None, reason: str = "") -> None:
         """Send a Close after the messages that :meth:`send` took. The first Close counts.
 
+        If the peer takes no message for :func:`silence_secs`, the socket ends as a lost one.
+
         Raises:
             ProtocolError: ``invalid_configuration`` for a code that no side can send, and for a long reason.
         """
@@ -169,6 +187,15 @@ class SocketCore:
         self._finish(code, reason, hurry=False)
 
     def _finish(self, code: int | None, reason: str = "", *, hurry: bool = True) -> None:
+        """Decide to close. The first Close counts, and a second call gives it no more time.
+
+        An app that closes wants its messages out, so each one gets the time of a silent peer. In a ``hurry``, the
+        messages that wait do not go out, and the Close must be out after the close time. This also replaces a longer
+        limit that runs already.
+        """
+        if self._end is None or (hurry and not self._hurry):
+            self._since = asyncio.get_running_loop().time()
+            self._closing.set()
         if self._end is None:
             self._end = code, reason
         self._hurry = self._hurry or hurry
@@ -189,15 +216,17 @@ class SocketCore:
         loop = asyncio.get_running_loop()
         self._heard = loop.time()
         look = asyncio.create_task(self._look_for_silence())
+        stuck = asyncio.create_task(self._look_for_a_stuck_close())
         life = None
         if self._server:
-            life = loop.call_later(_native.SOCKET_LIFETIME_SECS - _native.SOCKET_CLOSE_SECS, self._finish, GOING_AWAY)
+            # The socket is closed within its hour, also if each wait of the end is long.
+            life = loop.call_later(_native.SOCKET_LIFETIME_SECS - ending_secs(), self._finish, GOING_AWAY)
         reading, writing = asyncio.create_task(self._read()), asyncio.create_task(self._write())
         both = {reading, writing}
         error: BaseException | None = None
         try:
-            await asyncio.wait({*both, look}, return_when=asyncio.FIRST_COMPLETED)
-            if not look.done():
+            await asyncio.wait({*both, look, stuck}, return_when=asyncio.FIRST_COMPLETED)
+            if not look.done() and not stuck.done():
                 # One side sent its Close. An error ends the wait.
                 await asyncio.wait(both, timeout=_native.SOCKET_CLOSE_SECS, return_when=asyncio.FIRST_EXCEPTION)
             done = [task for task in both if task.done()]
@@ -208,7 +237,7 @@ class SocketCore:
             if life is not None:
                 life.cancel()
             try:
-                cancel = await cancel_and_wait(*both, look)
+                cancel = await cancel_and_wait(*both, look, stuck)
             finally:
                 self._ended(SocketClose(CUT))
                 self._reader.close()
@@ -271,7 +300,7 @@ class SocketCore:
 
     async def _write(self) -> None:
         """Send until the Close is out."""
-        turn = Turn()
+        loop, turn = asyncio.get_running_loop(), Turn()
         if self._first is not None:
             await self._outer.send(self._first)
         while True:
@@ -283,6 +312,9 @@ class SocketCore:
                 await self._outgoing.ready.wait()
                 continue
             await self._outer.send(message)
+            if not self._hurry:
+                # The peer reads. In a hurry, this gives no more time, so that the end has a fixed limit.
+                self._since = loop.time()
             self._check_keys()
             await turn.used(len(message))
 
@@ -331,3 +363,21 @@ class SocketCore:
             self._ping = True
             self._outgoing.ready.set()
             await asyncio.sleep(quiet_s)
+
+    async def _look_for_a_stuck_close(self) -> None:
+        """End if this side decided to close, but its Close cannot go out, because the peer takes no message.
+
+        A peer that sends is not silent, so nothing else ends the socket then.
+        """
+        loop = asyncio.get_running_loop()
+        await self._closing.wait()
+        while True:
+            self._closing.clear()
+            # A healthy peer stops its reads while its app is slow, so the close time is too short for it.
+            limit_s = _native.SOCKET_CLOSE_SECS if self._hurry else silence_secs()
+            left_s = self._since + limit_s - loop.time()
+            if left_s <= 0:
+                return
+            with suppress(TimeoutError):
+                async with asyncio.timeout(left_s):
+                    await self._closing.wait()

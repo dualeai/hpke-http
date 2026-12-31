@@ -710,8 +710,14 @@ end of a direction: the final chunk = the RFC 6455 Close frame in a content chun
 | 10 seconds **[own O9]** | The outer opening | If chunk 0 of the client did not come, the server closes the outer WebSocket with 4408. |
 | Set by the client | The start of the outer opening | The client ends its wait for server chunk 0, and closes the outer WebSocket with 1000. |
 | 20 seconds **[own O9]** | The last outer message from the peer, from server chunk 0 on | A side sends an RFC 6455 Ping inside, and then one each 20 seconds until a message comes. If none came 20 seconds after the third Ping, it closes the outer WebSocket with 4408 **[own O9]**, and the app sees a cut. |
+| 80 seconds **[own O9]** | The Close of the app, and then each message that goes out before the final chunk | If the peer takes no message in this time, the side closes the outer WebSocket with 4408. The app of the peer can be slow, so this is the time for a silent peer. |
+| 10 seconds **[own O9]** | A Close or a fault of the peer, a message that is too long, or the Close 1001 of the last row | The side sends no more messages of the app. If its final chunk does not go out in this time, it closes the outer WebSocket with 4408, or with 4400 after a fault. This limit replaces the 80 seconds. |
 | 10 seconds **[own O9]** | The final chunk that a side sent | If the final chunk of the peer did not come, the side closes the outer WebSocket with 4408. A protocol fault ends the wait. |
-| One hour **[own O9]** | The start of the socket | Before this limit, or the key limits of [Cipher suite](#cipher-suite), the server sends Close 1001 inside. The client can then open a new socket. |
+| One hour **[own O9]** | Server chunk 0 | Before this limit, or the key limits of [Cipher suite](#cipher-suite), the server sends Close 1001 inside. The Python middleware starts 30 seconds before the hour: 10 for its final chunk, 10 for that of the peer, and 10 for the outer close. The client can then open a new socket. |
+
+A side that cannot see when a message goes out, such as a client in a browser, gives all messages
+and the final chunk to its platform at once. Then only the time for the final chunk of the peer
+counts. If the peer does not read, its connection can stay open until it leaves.
 
 ### Protocol faults
 
@@ -835,7 +841,7 @@ October 2026 for a correction, because one seed makes the ML-KEM key and the P-3
 | Fields | A 48 KiB head; stricter field name and value rules; 12 refused field names; one Content-Type field in a reply; the test for an SSE reply; only the `:protocol` pseudo-field; no trailers |
 | content-length and content-encoding | No leading zero; no content-length and no content-encoding on a socket; the app's content-length for HEAD and 304; no content-encoding for them, 204, and 205 |
 | zstd | The only content coding; no use of `accept-encoding`; app fields that describe the decoded content; no dictionary; no skippable frame; one frame for each finite body and for each SSE event; no chunk with bytes of two SSE frames; at most `2 * limit + 1 MiB` of coded content and padding |
-| Socket | Status 200 as the only 2xx; no `origin` from the library; no other Close codes; outer codes 1011 and 4400 to 4499; 10 s for chunk 0 and for the final chunk of the peer; a Ping after each 20 s and a close after three; one hour |
+| Socket | Status 200 as the only 2xx; no `origin` from the library; no other Close codes; outer codes 1011 and 4400 to 4499; 10 s for chunk 0, for a final chunk that must go out at once, and for the final chunk of the peer; 80 s for each message that waits in front of the Close of an app; a Ping after each 20 s and a close after three; one hour |
 
 ## Test data
 

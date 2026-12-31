@@ -298,7 +298,8 @@ uvicorn service:protected_app --ws-max-size 67485 --ws-per-message-deflate false
   route gets code 1006, and the middleware writes no log. It does not cancel the route. But
   some ASGI servers end the route at their stop with no event.
 - The middleware ends a socket with code 1001 before it is one hour old, so that no key
-  is in use for longer. Your client must then open a new one.
+  is in use for longer. Your client must then open a new one. If a client does not read, your
+  route gets code 1006, and the ASGI server can keep the connection until the client leaves.
 - `max_body_len` limits each message of the client. A longer one ends the socket with
   code 1009.
 - The two callbacks run once for each socket, with its outer WebSocket scope.
@@ -425,6 +426,8 @@ if socket.close_code == 1006:
   that loses no message.
 - If the app refuses the socket, you get an `HPKEWebSocketRefusedError` with the `status`,
   `headers`, and `body` of its reply. It is an `aiohttp.WSServerHandshakeError`.
+- Receive also if your app only sends. When about 1 MiB of messages from the server wait, the
+  library stops reading. `send_str()` can then wait, and not see the end of the socket.
 - The library sends pings, but does not connect again. A server ends each socket with
   code 1001 before it is one hour old: then open a new one. After a lost socket, first wait
   a random time, and longer after each new failure (RFC 6455, section 7.2.3).

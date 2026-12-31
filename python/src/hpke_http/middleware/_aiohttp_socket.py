@@ -237,10 +237,11 @@ class HPKEWebSocket:
     async def close(self, *, code: int = 1000, message: bytes = b"") -> bool:
         """Send a Close after the messages that wait, and wait for the Close of the server.
 
-        ``message`` is the reason as UTF-8, with at most 123 bytes. The wait has
-        limits, so the call ends also with a server that does not answer. After
-        it, :meth:`receive` gives no message that arrived before.
-        Return ``False`` if the socket was closed before.
+        ``message`` is the reason as UTF-8, with at most 123 bytes. The call ends
+        also if the server takes no message for 80 seconds, or sends no Close for 10
+        seconds after this one. Then :attr:`close_code` is 1006, and the server may
+        not have all messages. After the call, :meth:`receive` gives no message that
+        arrived before. Return ``False`` if the socket was closed before.
 
         Raises:
             ProtocolError: ``invalid_configuration`` for a code that no side can send, or a long reason.

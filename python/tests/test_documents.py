@@ -14,6 +14,7 @@ from aiohttp import web
 
 from hpke_http import Limits, Server, _native
 from hpke_http.middleware._client import DEFAULT_GET_TIMEOUT_S
+from hpke_http.middleware._socket import ending_secs, silence_secs
 from hpke_http.middleware.aiohttp import DEFAULT_OPEN_TIMEOUT_S
 from hpke_http.testing import make_local_keys
 
@@ -158,6 +159,9 @@ def test_each_number_in_the_text_is_that_of_the_code() -> None:
             f"vec, 1..{psk_id} bytes",
             f"| {psk_id} bytes | {psk_id} bytes |",
             f"| {start} seconds **[own O9]** | The outer opening |",
+            f"| {silence_secs()} seconds **[own O9]** | The Close of the app, and then each message",
+            f"| {end} seconds **[own O9]** | A Close or a fault of the peer, a message that is too long,",
+            f"middleware starts {ending_secs()} seconds before the hour: {end} for its final chunk, {end} for that",
             f"| {end} seconds **[own O9]** | The final chunk that a side sent |",
             f"| {ping} seconds **[own O9]** | The last outer message",
             f"{ping} seconds after the {pings[0]} Ping",
@@ -172,6 +176,9 @@ def test_each_number_in_the_text_is_that_of_the_code() -> None:
             f"| {get} seconds |",
             f"| {wait} seconds, from",
             f"aiohttp.web reads the rest for {rest} seconds after your handler returns",
+        ),
+        "python/src/hpke_http/middleware/_aiohttp_socket.py": (
+            f"takes no message for {silence_secs()} seconds, or sends no Close for {end} seconds",
         ),
         "typescript/README.md": (f"| {get} seconds", f"| {wait} seconds, from"),
     }
