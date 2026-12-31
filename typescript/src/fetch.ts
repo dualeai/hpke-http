@@ -64,7 +64,7 @@ interface HpkeEndpointTransportOptions {
   /**
    * Time limit of one key GET in milliseconds, above 0 and at most 2,147,483,647.
    * The default is 10,000. After this time the call rejects with a `DOMException`
-   * named `TimeoutError`, as `AbortSignal.timeout` gives.
+   * named `TimeoutError`.
    */
   readonly getTimeoutMs?: number;
 }
@@ -358,6 +358,9 @@ export interface HpkeFetch {
    * a transport failure, or a cut body makes a later body read fail. The body ends
    * normally only after its checked end.
    *
+   * Read the body of an SSE reply to its end, or cancel it. A reply that you drop stays in memory until an abort of
+   * your `signal` or `close()`.
+   *
    * The server can reply before the end of an upload, for example to refuse the request. The upload then stops.
    *
    * A failed call rejects with an `HpkeError`, except in these cases:
@@ -398,8 +401,8 @@ export interface HpkeFetch {
  * request even if the call fails.
  *
  * @throws `HpkeError` with `invalid_target`, or with `invalid_configuration` for
- * an invalid PSK, ID, or limit, or `TypeError` if `endpoint` is not an
- * `HpkeEndpoint`.
+ * an invalid PSK, ID, or limit, or `TypeError` for an `endpoint`, a PSK, or an ID
+ * of the wrong type.
  */
 export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFetch {
   const core = new ClientCore(configuration);
@@ -414,8 +417,9 @@ export function createHpkeFetch(configuration: HpkeClientConfiguration): HpkeFet
       throw stateError();
     }
 
-    // Firefox before 162 takes no stream in a Request: it makes the text "[object ReadableStream]" of it. So its
-    // Request gets an empty body for the checks, and this call reads the stream.
+    // Chrome before 105 and Firefox before 162 have no `Request.body`, and take no stream in a Request: they make the
+    // text "[object ReadableStream]" of it. So the Request gets an empty body for the checks, and this call reads the
+    // stream.
     // Source: https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests
     const stream = init?.body instanceof ReadableStream && !("body" in globalThis.Request.prototype)
       ? init.body
@@ -774,7 +778,8 @@ async function inspectBody(
 ): Promise<InspectedBody> {
   signal.throwIfAborted();
   const { body } = message;
-  // Firefox before 162 has no `Request.body`: it is `undefined` for each request, also for one with no body.
+  // Chrome before 105 and Firefox before 162 have no `Request.body`: it is `undefined` for each request, also for one
+  // with no body.
   // Source: https://github.com/mdn/browser-compat-data/blob/main/api/Request.json
   if (body === undefined) {
     const whole = new Uint8Array(await waitForCaller(message.arrayBuffer(), signal));

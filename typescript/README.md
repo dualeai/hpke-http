@@ -139,7 +139,7 @@ Use `Blob`, `FormData`, or a body stream. `maxBodyLength` and `maxRequestBytes` 
 | Runtime | Body | How it goes out |
 | --- | --- | --- |
 | Browser | Up to `maxBodyLength` | From memory. Works over HTTP/1.1. |
-| Browser | Larger, up to `maxRequestBytes` | As a stream. Needs Fetch stream support and HTTP/2 or HTTP/3: [Chrome refuses request streams over HTTP/1.1](https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests). |
+| Browser | Larger, up to `maxRequestBytes` | As a stream. Needs Fetch stream support, as in Chrome 105 or Firefox 162: without it, the call fails with `request_too_large`. Needs HTTP/2 or HTTP/3 too: [Chrome refuses request streams over HTTP/1.1](https://developer.chrome.com/docs/capabilities/web-apis/fetch-streaming-requests). |
 | Node.js | Up to `maxRequestBytes` | As a stream |
 
 For a `ReadableStream` body, pass `duplex: "half"`. If your DOM `RequestInit` type
@@ -185,6 +185,8 @@ try {
   after the last blank line for the next part.
 - A later read can fail after earlier parts reached your app. Only a read to the
   end proves that the reply is complete.
+- Read the body to its end, or cancel it, as here. A reply that you drop stays in memory
+  until an abort of its `signal` or `hpkeFetch.close()`.
 - To continue after the stream ends or fails, send a new request: the package does
   not reconnect. The `EventSource` of the browser cannot send a protected call.
 
@@ -313,6 +315,10 @@ For your own transport, `await endpoint.getKey(signal)` returns an `HpkeKeyLease
 | Key GET | `getTimeoutMs` of `HpkeEndpoint` | 10 seconds | `DOMException` named `TimeoutError` |
 | Whole Fetch call, with each later read of an SSE reply | `signal`, as in the [pinned key example](#pinned-keys) | Only the limits of the platform: Node.js ends a call after 5 minutes with no reply data, also in an SSE reply. | The reason of your `signal`, or `network_error` for a limit of the platform |
 | Opening of a WebSocket | `openTimeoutMs` of `createHpkeWebSocket` | 30 seconds, from the end of the key GET to the answer of the app | `error` event with a `DOMException` named `TimeoutError` |
+
+`AbortSignal.timeout()` is newer than some browsers that this package supports: it needs
+Chrome 103, Firefox 100, or Safari 16, and before Chrome 124 its error is an `AbortError`.
+For an older browser, use an `AbortController` with `setTimeout`.
 
 ### Cleanup and retries
 
