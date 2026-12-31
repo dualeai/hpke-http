@@ -266,6 +266,11 @@ class HPKEMiddleware:
             await self._run_request(scope, receive, send)
         except (_RefusedError, RefusalError) as refusal:
             _log_refusal(refusal)
+            # NOTE: This reply can go out before the end of the body, and only the ASGI server can then drop the rest.
+            # Hypercorn up to 0.19.2 can wait for a read of the app instead, which blocks the connection, and over
+            # HTTP/3 all clients. Do not add this read: on Python 3.14, 0.19.2 then closes the connection after each
+            # refusal that comes before the first receive, such as a 405.
+            # Source: https://github.com/pgjones/hypercorn/issues/431
             if refusal.reply is not None:
                 # The same outer fields as a reply of the app. A content-length would show a proxy the refusal.
                 await send({"type": "http.response.start", "status": 200, "headers": _PROTECTED_HEADERS})

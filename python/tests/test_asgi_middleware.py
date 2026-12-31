@@ -1498,6 +1498,38 @@ async def test_a_refusal_frees_the_receive_of_the_host_at_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "changes", "expected"),
+    [
+        ({}, {"query_string": b"a=1"}, 0),
+        ({}, {"method": "PUT"}, 0),
+        ({}, {"headers": [(b"content-type", b"a/b")]}, 0),
+        ({"resolve": _gives(bytes(48))}, {}, 1),
+        ({"admit": _gives(None)}, {}, 1),
+        ({"expected_authority": "other.example.test"}, {}, 1),
+    ],
+    ids=["query", "method", "type", "wrong PSK", "replay", "authority"],
+)
+async def test_a_refusal_does_not_read_the_rest_of_the_body(
+    options: dict[str, Any], changes: dict[str, object], expected: int
+) -> None:
+    # The rest is the work of the ASGI server. The NOTE in HPKEMiddleware.__call__ says what such a read breaks.
+    reads = 0
+    with _exchange(_no_app, _POST, os.urandom(300 * 1024), **options) as (middleware, wire, _reader):
+
+        async def receive() -> Message:
+            nonlocal reads
+            reads += 1
+            if reads > expected:
+                return {"type": "http.disconnect"}  # so that a loop that reads the rest ends
+            return {"type": "http.request", "body": wire[:200_000], "more_body": True}
+
+        messages = await _invoke(middleware, wire, receive=receive, changes=changes)
+    assert messages[-1]["more_body"] is False
+    assert reads == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("callback", ["resolve", "admit"])
 async def test_the_error_of_a_callback_that_gives_a_task_goes_away_at_once(
     callback: str, caplog: pytest.LogCaptureFixture
