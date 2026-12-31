@@ -642,6 +642,31 @@ async def test_a_refusal_before_the_end_of_an_upload_reaches_the_app(library: st
         assert await asyncio.wait_for(_post(client, service.origin + "/items", body()), 5) == 503
 
 
+@pytest.mark.asyncio
+@each_library
+async def test_an_upload_that_loses_its_connection_is_a_network_error(library: str) -> None:
+    # As for a client that misses a refusal, because the server closed the connection first.
+    async with _service() as service, _connected(library, service, **PINNED) as (_, client):
+        closed = asyncio.Event()
+
+        async def lose(request: web.Request) -> web.Response:
+            await request.content.readany()
+            assert request.transport is not None
+            request.transport.abort()
+            closed.set()
+            return web.Response()
+
+        async def body() -> AsyncIterator[bytes]:
+            await closed.wait()
+            yield b"no server reads this"
+
+        service.on_post = lose
+        with pytest.raises(TransportError) as captured:
+            await asyncio.wait_for(_post(client, service.origin + "/items", body()), 5)
+        assert captured.value.code == "network_error"
+        assert service.methods == ["POST"]
+
+
 # The request body
 
 
