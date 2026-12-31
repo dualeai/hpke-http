@@ -248,6 +248,11 @@ These rules are for each server, in any language:
   of server memory, but a client with other code can make it hold about 9 MB. An open SSE
   reply with small events holds about 1 KB. See the [upload storage of the Python
   middleware](https://github.com/dualeai/hpke-http/blob/main/python/README.md#limits-and-upload-storage).
+  - The outer POST often has no `Content-Length`, and the app body in it can be compressed:
+    5 KB can hold 64 MiB of clear data. So a limit on the outer body does not limit the
+    clear body. Set the [request body
+    limit](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits)
+    of the library on the server: it is 1 GiB by default.
 
 ### Retry safety
 
