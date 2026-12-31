@@ -200,7 +200,7 @@ impl SocketReader {
     #[napi(catch_unwind)]
     pub fn read(&mut self, message: &[u8]) -> Result<Either<Part, Undefined>> {
         let event = live_mut(&mut self.0)?.read(message).map_err(fail)?;
-        Ok(optional(event.map(|event| Part(PartData::event(event)))))
+        Ok(optional(event.map(|event| PartData::event(event).into())))
     }
 
     #[napi(getter, js_name = "near_limit")]

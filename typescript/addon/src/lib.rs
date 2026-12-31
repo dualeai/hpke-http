@@ -1,7 +1,7 @@
 //! Private Node-API boundary. The WASM module in `typescript/native` describes each
 //! function.
 //!
-//! The two have the same functions and errors, but only this one has `seed_random`.
+//! The two have the same functions and errors, but only this one has `seed_random`, and its `Part` is a plain object.
 //! `free` drops the content now, because JavaScript frees the object later.
 
 // Only the macros of napi and the `Uint8Array` conversion below have unsafe code.
@@ -374,49 +374,32 @@ impl RequestWriter {
     }
 }
 
-// TODO: A `feed` has a fixed cost of 1.3 to 2.9 microseconds, about 10 times that of WASM. The
-// call itself is 10 % of it. The rest is this class object, its GC finalizer, and 3 more calls to
-// read it (getters, `free`). Return plain values: `#[napi(object)]` or `#[napi(array)]`. This
-// changes the `NativeModule` members of both modules. Source: https://napi.rs/docs/concepts/class
-#[napi]
-#[derive(Default)]
-pub struct Part(PartData);
+/// What a reader gives: see `PartData`. This is a plain object, because a class object costs more than a small chunk:
+/// it needs a finalizer, and one call for each value. Source: <https://napi.rs/docs/concepts/class>
+#[napi(object, object_from_js = false)]
+pub struct Part {
+    pub used: u32,
+    pub kind: u32,
+    pub status: u32,
+    #[napi(js_name = "headers_json")]
+    pub headers_json: String,
+    pub bytes: Uint8Array,
+}
 
-#[napi]
-impl Part {
-    #[napi(getter)]
-    pub fn used(&self) -> u32 {
-        self.0.used
-    }
-
-    #[napi(getter)]
-    pub fn kind(&self) -> u32 {
-        self.0.kind
-    }
-
-    #[napi(getter)]
-    pub fn status(&self) -> u32 {
-        self.0.status
-    }
-
-    #[napi(getter, js_name = "headers_json")]
-    pub fn headers_json(&self) -> &str {
-        &self.0.headers_json
-    }
-
-    #[napi(getter)]
-    pub fn bytes(&self) -> Uint8Array<&[u8]> {
-        self.0.bytes.as_slice().into()
-    }
-
-    #[napi]
-    pub fn free(&mut self) {
-        *self = Self::default();
+impl From<PartData> for Part {
+    fn from(part: PartData) -> Self {
+        Self {
+            used: part.used,
+            kind: part.kind,
+            status: part.status,
+            headers_json: part.headers_json,
+            bytes: part.bytes.into(),
+        }
     }
 }
 
 fn clear_part(output: Option<(u32, Vec<u8>)>) -> Either<Part, Undefined> {
-    optional(output.map(|(used, bytes)| Part(PartData::clear(used, bytes))))
+    optional(output.map(|(used, bytes)| PartData::clear(used, bytes).into()))
 }
 
 #[napi]
@@ -425,7 +408,7 @@ pub struct ResponseReader(Option<engine::ResponseReader>);
 impl ResponseReader {
     fn part(output: Option<(u32, engine::ResponsePart)>) -> Result<Either<Part, Undefined>> {
         let part = output.map(|(used, part)| PartData::reply(used, part));
-        Ok(optional(part.transpose()?.map(Part)))
+        Ok(optional(part.transpose()?.map(Part::from)))
     }
 }
 
