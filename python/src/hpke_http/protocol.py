@@ -379,7 +379,8 @@ class Client:
         """Start an upload in parts. Return the writer, the reader of the reply, and the first bytes to send.
 
         The first bytes hold the whole head, so the server can refuse the
-        request before the upload. Read the reply also while you send.
+        request before the upload. Read the reply also while you send. If a
+        refusal comes first, stop the upload.
 
         Raises:
             ProtocolError: ``expired_key`` after the lease or the end date of the key,

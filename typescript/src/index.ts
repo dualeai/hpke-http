@@ -482,7 +482,7 @@ export class Client {
    * Start an upload in parts. Send `first`, then the bytes of `writer`. `reader` reads the reply.
    *
    * `first` holds the whole head, so the server can refuse the request before the upload. Read the reply also while
-   * you send.
+   * you send. If a refusal comes first, stop the upload.
    *
    * @throws {@link HpkeError} with `expired_key`, `unsupported_method`,
    * `invalid_configuration` for an invalid field, or `limit_exceeded`.

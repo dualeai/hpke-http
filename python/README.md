@@ -564,9 +564,12 @@ empty, your app gets its clear size in `Content-Length`, also if the client sent
 
 The limits of your app for forms, files, and replies still apply, but your app runs only
 after the whole upload arrived. To refuse a large upload before its end, set
-`max_request_bytes` on the server. The middleware then stores no more, and the client gets
-a 400, or raises `limit_exceeded` itself if it has the same limit. Over HTTP/1.1, HTTPX
-sends the whole upload before it reads the 400.
+`max_request_bytes` on the server. The middleware then stores no more, and refuses the call
+with a 400. A client with the same limit raises `limit_exceeded` itself. Over HTTP/1.1, HTTPX
+sends the whole upload before it reads the 400. If your ASGI server closes the connection
+before a client reads the 400, this client can raise `network_error`. Then only the [log of
+the middleware](https://github.com/dualeai/hpke-http/blob/main/README.md#log-of-the-refusals)
+has the reason.
 
 ## Low-level API
 

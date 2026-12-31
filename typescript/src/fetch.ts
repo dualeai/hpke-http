@@ -362,7 +362,9 @@ export interface HpkeFetch {
    * Read the body of an SSE reply to its end, or cancel it. A reply that you drop stays in memory until an abort of
    * your `signal` or `close()`.
    *
-   * The server can reply before the end of an upload, for example to refuse the request. The upload then stops.
+   * The server can refuse an upload before its end. The upload then stops, and you get the reply. But a browser can send
+   * the whole upload before it gives you the reply. If the server closes the connection before you get the reply, the
+   * call fails with `network_error`.
    *
    * A failed call rejects with an `HpkeError`, except in these cases:
    *

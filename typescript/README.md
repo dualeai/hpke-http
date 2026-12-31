@@ -287,8 +287,9 @@ sends no credentials and no referrer. You get an app redirect as its 3xx `Respon
 - An abort or `hpkeFetch.close()` stops a call at each step: the key wait, the upload, the
   POST, and the live reply. If you cancel the body of a live reply, the reply stops.
   `endpoint.close()` stops only the calls and WebSockets that still need the key.
-- The server can refuse an upload before its end. Then you get the reply, and the
-  upload stops. A browser can wait for the end of the upload first.
+- The server can refuse an upload before its end. Then the upload stops, and you get the
+  reply. If the server closes the connection before you get it, the call fails with
+  `network_error`. A browser can send the whole upload before it gives you the reply.
 
 ### Keys and transport
 

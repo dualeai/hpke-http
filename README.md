@@ -382,7 +382,7 @@ all error types of
 | `untrusted_key` | No root of the client signed the record. See [find the wrong record](#find-the-wrong-record). |
 | `expired_key` | The end date of the record passed: check the client clock, then sign and install a new record. A low-level client from a record also gives it when its lease ends: make a new client from a new GET. |
 | `unsupported_key_record` | The record has another record format or key type. Check that the endpoint runs the same major version. |
-| `network_error` | The POST or its reply failed or timed out, or a WebSocket failed. In TypeScript, a redirect and each refused outer WebSocket also give this code. The app may have run: read [retry safety](#retry-safety) before a new call. A WebSocket that takes too long to open raises `TimeoutError` with no code. |
+| `network_error` | The POST or its reply failed or timed out, or a WebSocket failed. Or the server refused an upload, and closed the connection before the client read the reply: see the [log of the server](#log-of-the-refusals). In TypeScript, a redirect and each refused outer WebSocket also give this code. The app may have run: read [retry safety](#retry-safety) before a new call. A WebSocket that takes too long to open raises `TimeoutError` with no code. |
 | `outer_status` | The outer status is not 200, or in Python not 101 for a WebSocket, so the reply is not encrypted. See [refusals](#refusals-of-the-server). |
 | `socket_refused` | TypeScript only: the app or the server refused the WebSocket. `response` has the whole reply. |
 | `outer_subprotocol` | Another WebSocket server replied. Check the endpoint path and the version of the server. |
@@ -417,7 +417,8 @@ on the installed record and on the [saved body of GET](#watch-the-end-date):
 ### Refusals of the server
 
 The tables below are for the Python middleware, which also [logs its
-refusals](#log-of-the-refusals). A proxy can return its own outer status.
+refusals](#log-of-the-refusals). A proxy can return its own outer status. A client can miss
+the refusal of an upload: it then raises `network_error`.
 
 A server cannot encrypt a reply before it has decrypted the start of the request. So these
 refusals have a plain outer status and no body, and the client raises `outer_status`:
