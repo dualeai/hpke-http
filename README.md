@@ -352,9 +352,11 @@ longer uses the old PSK, remove that PSK and its ID.
 
 ### Stolen or lost secrets
 
-- **Stolen server key:** install another signed key at once, do not accept the old one, and
-  change the PSKs. Do not take a key that you made before in the same place: the thief can
-  have it too. Keep the old PSKs secret: with one, the thief can read the saved calls of its
+- **Stolen server key:** install another signed key at once, do not accept the old one,
+  and change the PSKs. Do not take a key that you made before in the same place: the thief
+  can have it too. Then restart all workers, with a short time limit for the stop. If not,
+  each open call and WebSocket goes on, and a thief who also has its PSK can read and
+  change it. Keep the old PSKs secret: with one, the thief can read the saved calls of its
   client. Clients accept the old record until its end date, but the thief also needs a PSK
   to read or answer calls. Clients that hold the old key fail until their lease ends, and
   clients that pin it fail until you give them the new one.
@@ -363,10 +365,11 @@ longer uses the old PSK, remove that PSK and its ID.
   this client accepts, but also needs a PSK to read or answer its calls.
 - **Lost key:** for a server key, install another signed key. For a root key,
   change the root before the end date of the live record.
-- **Stolen PSK:** remove the PSK and its ID from your servers, and restart all workers, at
-  once. The server checks a PSK only at the start of a call: with no restart, an open SSE
-  reply goes on, and an open WebSocket can go on for one hour. Until the restart, a thief
-  can send calls as this client, but cannot read its calls. Then add a [new PSK](#new-psk).
+- **Stolen PSK:** at once, remove the PSK and its ID from your servers. Then restart all
+  workers, with a short time limit for the stop. The server checks a PSK only at the start
+  of a call: with no restart, an open SSE reply goes on, and an open WebSocket can go on
+  for one hour. Until the restart, a thief can send calls as this client, but cannot read
+  its calls. Then add a [new PSK](#new-psk).
 
 ## Error codes
 
