@@ -400,6 +400,7 @@ class HPKEMiddleware:
         if not self._allows(scope, admitted.head.authority):
             raise _RefusedError(421, _OTHER_AUTHORITY)
         inner_scope = _inner_scope(scope, admitted.head)
+        stored = False
         try:
             with tempfile.SpooledTemporaryFile(max_size=_SPOOL_MEMORY_LEN, mode="w+b") as spool:
                 await _store_request(admitted.reader, receive, rest, more=more, spool=spool)
@@ -416,6 +417,7 @@ class HPKEMiddleware:
                     spool.seek(0)
                 else:
                     await run_native(spool.seek, 0)
+                stored = True
                 await self._run_application(
                     inner_scope, admitted.right, receive, send, spooled_body=spool, in_memory=in_memory
                 )
@@ -425,6 +427,9 @@ class HPKEMiddleware:
         except ProtocolError as error:
             raise _RefusedError(400, error.code) from error
         except OSError as error:
+            if stored:
+                # The client can have its reply already, so do not send a second one. The host gets the error.
+                raise
             # The temporary file failed, or the receive of the host raised this.
             raise _RefusedError(503, "the request body could not be received or stored") from error
 
@@ -484,6 +489,9 @@ async def _await_application(
         if not sink.end_attempted:
             raise _ResponseCaptureError("application did not send a final body part")
     except Exception as error:
+        if sink.end_attempted:
+            # Not the error itself: the caller takes a ProtocolError as a bad request, and would send a second reply.
+            raise RuntimeError("the app failed at or after the end of its reply") from error
         if sink.outer_start_attempted:
             await sink.abort()
             raise RuntimeError("protected response ended before its last chunk") from error

@@ -658,7 +658,7 @@ async def test_an_app_error_after_a_cancel_of_the_last_send_sends_no_second_last
             await asyncio.sleep(10)
 
     with _exchange(app) as (middleware, wire, _reader):
-        with pytest.raises(RuntimeError, match="protected response ended before its last chunk"):
+        with pytest.raises(RuntimeError, match="the app failed at or after the end of its reply"):
             await _invoke(middleware, wire, send=outer_send)
     assert [message.get("more_body") for message in outer[1:]] == [True, True, False]
 
@@ -1304,6 +1304,28 @@ async def test_no_frame_of_a_logged_error_holds_the_psk(
 
 
 @pytest.mark.asyncio
+async def test_a_failed_close_of_the_storage_sends_no_second_reply(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def failed_close(_spool: object) -> None:
+        raise OSError("a fault of the disk")
+
+    monkeypatch.setattr(tempfile.SpooledTemporaryFile, "close", failed_close)
+    messages: list[Message] = []
+
+    async def send(message: Message) -> None:
+        messages.append(message)
+
+    app = _reply_of(200, b"x-a", b"b")
+    with _exchange(app, _POST, os.urandom(300 * 1024)) as (middleware, wire, reader):
+        with pytest.raises(OSError, match="a fault of the disk"):
+            await _invoke(middleware, wire, send=send)
+        assert [message["type"] for message in messages] == ["http.response.start", "http.response.body"]
+        assert read_reply(reader, messages[1]["body"]).status == 200
+    assert logged_refusals(caplog.records) == []
+
+
+@pytest.mark.asyncio
 async def test_the_log_has_an_error_of_the_host_during_the_upload(caplog: pytest.LogCaptureFixture) -> None:
     with _exchange(_no_app, _POST, os.urandom(300 * 1024)) as (middleware, wire, reader):
         parts: Iterator[Message] = iter([{"type": "http.request", "body": wire[:200_000], "more_body": True}])
@@ -1331,6 +1353,27 @@ async def test_a_client_that_leaves_gives_no_log(caplog: pytest.LogCaptureFixtur
 
         await _invoke(middleware, wire, receive=receive)
     assert logged_refusals(caplog.records) == []
+
+
+@pytest.mark.asyncio
+async def test_an_app_error_after_the_whole_reply_goes_to_the_host() -> None:
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+        # An OSError must not look like a fault of the temporary storage, which gives a second reply.
+        raise OSError("a fault of the app")
+
+    messages: list[Message] = []
+
+    async def outer_send(message: Message) -> None:
+        messages.append(message)
+
+    with _exchange(app) as (middleware, wire, reader):
+        with pytest.raises(RuntimeError, match="after the end of its reply") as raised:
+            await _invoke(middleware, wire, send=outer_send)
+        assert isinstance(raised.value.__cause__, OSError)
+        assert read_reply(reader, messages[1]["body"]) == Response(200, (), b"ok")
+    assert len(messages) == 2
 
 
 @pytest.mark.asyncio
