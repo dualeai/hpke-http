@@ -1498,6 +1498,34 @@ async def test_a_refusal_frees_the_receive_of_the_host_at_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("callback", ["resolve", "admit"])
+async def test_the_error_of_a_callback_that_gives_a_task_goes_away_at_once(
+    callback: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # On Python 3.12, such an error can hold the receive of the host too. The other versions show the fault only in the
+    # error itself, so look at the error.
+    caplog.set_level(logging.CRITICAL, "hpke_http")
+    errors: list[weakref.ref[Exception]] = []
+
+    class UnavailableError(Exception):
+        def __init__(self) -> None:
+            super().__init__()
+            errors.append(weakref.ref(self))
+
+    async def fail() -> NoReturn:
+        raise UnavailableError
+
+    def give_a_task(*_: object) -> asyncio.Task[NoReturn]:
+        return asyncio.create_task(fail())
+
+    options: dict[str, Any] = {callback: give_a_task}
+    with _exchange(_no_app, **options) as (middleware, wire, _reader), without_the_collector():
+        await _invoke(middleware, wire)
+        [seen] = errors
+        assert await is_freed(seen)
+
+
+@pytest.mark.asyncio
 async def test_a_failed_close_of_the_storage_sends_no_second_reply(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
