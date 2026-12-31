@@ -15,9 +15,11 @@ use hpke_http::{
 use pyo3::{
     create_exception,
     exceptions::{PyException, PyRuntimeError, PyValueError},
+    intern,
     prelude::*,
     pybacked::PyBackedBytes,
-    types::{PyBytes, PyModule},
+    sync::PyOnceLock,
+    types::{PyBytes, PyDict, PyModule},
 };
 use socket::{
     NativeAdmittedSocket, NativeAuthenticatedSocket, NativeSocketOpening, NativeSocketReader,
@@ -365,13 +367,13 @@ impl NativeRequestWriter {
     #[allow(clippy::needless_pass_by_value)]
     fn push(&self, py: Python<'_>, part: PyBackedBytes) -> PyResult<Vec<u8>> {
         self.inner
-            .call(|writer| py.detach(|| writer.push(&part)))?
+            .call(|writer| run_engine(py, part.len(), || writer.push(&part)))?
             .map_err(native_error)
     }
 
     fn finish(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
         self.inner
-            .consume(|writer| py.detach(move || writer.finish()))?
+            .consume(|writer| run_engine(py, 0, move || writer.finish()))?
             .map_err(native_error)
     }
 
@@ -382,13 +384,14 @@ impl NativeRequestWriter {
 
 #[pyclass(name = "ResponseReader", module = "hpke_http._native", frozen)]
 struct NativeResponseReader {
-    inner: Shared<ResponseReader>,
+    /// The engine reader, and whether the reply is an event stream.
+    inner: Shared<(ResponseReader, bool)>,
 }
 
 impl NativeResponseReader {
     fn new(reader: ResponseReader) -> Self {
         Self {
-            inner: Shared::new(reader),
+            inner: Shared::new((reader, false)),
         }
     }
 }
@@ -405,7 +408,14 @@ impl NativeResponseReader {
     ) -> PyResult<(usize, Option<NativePart>)> {
         let (used, part) = read(&input, offset, |rest| {
             self.inner
-                .call(|reader| py.detach(|| reader.feed(rest)))?
+                .call(|(reader, sse)| {
+                    // One call gives at most 128 KiB of an event stream. But it decodes all that it can of a
+                    // finite reply: 16 KiB of input can give 64 MiB, in 7 ms.
+                    let len = if *sse { rest.len() } else { usize::MAX };
+                    let part = run_engine(py, len, || reader.feed(rest))?;
+                    *sse |= matches!(part, Some(ResponsePart::Head(_)));
+                    Ok(part)
+                })?
                 .map_err(native_error)
         })?;
         Ok((used, part.map(export_part).transpose()?))
@@ -413,7 +423,7 @@ impl NativeResponseReader {
 
     fn finish(&self, py: Python<'_>) -> PyResult<Option<NativePart>> {
         self.inner
-            .call(|reader| py.detach(|| reader.finish()))?
+            .call(|(reader, _)| py.detach(|| reader.finish()))?
             .map_err(native_error)?
             .map(export_part)
             .transpose()
@@ -626,15 +636,16 @@ impl NativeRequestReader {
         offset: usize,
     ) -> PyResult<(usize, Option<Vec<u8>>)> {
         read(&input, offset, |rest| {
+            // One call gives at most 128 KiB, also from a few bytes of input.
             self.inner
-                .call(|reader| py.detach(|| reader.feed(rest)))?
+                .call(|reader| run_engine(py, rest.len(), || reader.feed(rest)))?
                 .map_err(native_error)
         })
     }
 
     fn finish(&self, py: Python<'_>) -> PyResult<Option<Vec<u8>>> {
         self.inner
-            .call(|reader| py.detach(|| reader.finish()))?
+            .call(|reader| run_engine(py, 0, || reader.finish()))?
             .map_err(native_error)
     }
 
@@ -668,7 +679,7 @@ impl NativeResponseRight {
     ) -> PyResult<Vec<u8>> {
         let headers = import_headers(headers);
         self.inner
-            .use_up(|right| py.detach(|| right.protect(status, &headers, &body)))
+            .use_up(|right| run_engine(py, body.len(), || right.protect(status, &headers, &body)))
     }
 
     fn begin(
@@ -680,7 +691,7 @@ impl NativeResponseRight {
         let headers = import_headers(headers);
         let (writer, first) = self
             .inner
-            .use_up(|right| py.detach(|| right.begin(status, &headers)))?;
+            .use_up(|right| run_engine(py, 0, || right.begin(status, &headers)))?;
         let writer = NativeResponseWriter {
             inner: Shared::new(writer),
         };
@@ -702,7 +713,7 @@ impl NativeResponseWriter {
     #[allow(clippy::needless_pass_by_value)]
     fn seal_event(&self, py: Python<'_>, event: PyBackedBytes) -> PyResult<Vec<u8>> {
         self.inner
-            .call(|writer| py.detach(|| writer.seal_event(&event)))?
+            .call(|writer| run_engine(py, event.len(), || writer.seal_event(&event)))?
             .map_err(native_error)
     }
 
@@ -742,7 +753,7 @@ impl NativeSseSplitter {
         let input = unread(&input, offset)?;
         let input = &input[..max_bytes.unwrap_or(input.len()).min(input.len())];
         self.inner
-            .call(|splitter| py.detach(|| splitter.feed(input)))?
+            .call(|splitter| run_engine(py, input.len(), || splitter.feed(input)))?
             .map_err(native_error)
     }
 
@@ -751,6 +762,40 @@ impl NativeSseSplitter {
     fn close(&self) {
         self.inner.close();
     }
+}
+
+/// An event loop keeps the GIL for work on this many bytes or fewer. To seal 16 KiB takes 10 to 50 us on a laptop.
+/// The switch interval is 5 ms. hashlib keeps the GIL too, for up to 2047 bytes.
+/// `INLINE_LEN` in `_native_async.py` has the same value, because the middleware and the clients give longer work to
+/// a worker thread: change both.
+/// Source: <https://docs.python.org/3/library/hashlib.html#hash-algorithms>
+const KEEP_GIL_LEN: usize = 16 * 1024;
+
+/// Run engine work on `len` input bytes. It releases the GIL, except for short work in the thread of an event loop.
+///
+/// A Python thread that computes takes a free GIL at once, and gives it back only after the switch interval of 5 ms.
+/// The loop would wait that long for each SSE event. Other threads release the GIL for short work too: a worker that
+/// seals many events must let the loop run, and threads must be able to seal at the same time.
+/// Source: <https://docs.python.org/3/library/sys.html#sys.setswitchinterval>
+fn run_engine<R: Send>(py: Python<'_>, len: usize, work: impl FnOnce() -> R + Send) -> R {
+    if len <= KEEP_GIL_LEN && runs_event_loop(py).unwrap_or(false) {
+        work()
+    } else {
+        py.detach(work)
+    }
+}
+
+/// Whether this thread runs an asyncio event loop. uvloop tells asyncio about its loops too.
+fn runs_event_loop(py: Python<'_>) -> PyResult<bool> {
+    static MODULES: PyOnceLock<Py<PyDict>> = PyOnceLock::new();
+    static GET_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    // Do not import asyncio for a program that does not use it: the import takes milliseconds.
+    let modules = MODULES.import(py, "sys", "modules")?;
+    if !modules.contains(intern!(py, "asyncio"))? {
+        return Ok(false);
+    }
+    let get_loop = GET_LOOP.import(py, "asyncio", "_get_running_loop")?;
+    Ok(!get_loop.call0()?.is_none())
 }
 
 /// The engine checks them when it makes a client or a server.

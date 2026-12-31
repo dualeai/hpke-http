@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 
 import pytest
 from starlette.applications import Starlette
@@ -26,6 +26,7 @@ from hpke_http import (
     SocketOpening,
     _native,
 )
+from hpke_http.middleware import _native_async
 from hpke_http.middleware._socket import SocketCore
 from hpke_http.middleware.fastapi import HPKEMiddleware
 from hpke_http.testing import make_local_keys
@@ -173,6 +174,70 @@ async def test_an_app_gets_the_close_of_the_client() -> None:
         assert await client.receive() == SocketClose(3000)
         await host.call
     assert [(end.code, end.reason) for end in ends] == [(3000, "bye")]
+
+
+async def _run_with_waiting_messages(app: Callable[[Receive], Awaitable[None]], count: int) -> None:
+    """Start ``app`` when ``count`` messages and the Close of the client wait in the queue of its socket."""
+    waiting = asyncio.Event()
+
+    async def open_app(_scope: Scope, receive: Receive, send: Send) -> None:
+        await receive()
+        await send({"type": "websocket.accept"})
+        await waiting.wait()
+        await app(receive)
+
+    host = _Host(_middleware(open_app))
+    async with asyncio.timeout(20):
+        answer = await _answer(host)
+        assert isinstance(answer, OpenSocket)
+        for number in range(count):
+            await host.send(answer.writer.send(str(number))[0])
+        await host.send(answer.writer.end())
+        await _settle(host.to_app.empty)
+        waiting.set()
+        await host.call
+
+
+async def test_an_app_that_takes_waiting_messages_lets_other_tasks_run() -> None:
+    taken: list[str] = []
+    turns = 0
+
+    async def others() -> None:
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    async def app(receive: Receive) -> None:
+        other = asyncio.create_task(others())
+        while (message := await receive())["type"] == "websocket.receive":
+            taken.append(message["text"])
+        other.cancel()
+
+    await _run_with_waiting_messages(app, 900)
+    assert taken == [str(number) for number in range(900)]
+    # A loop turn for each message would cost more than the message.
+    assert 0 < turns < 10
+
+
+async def test_a_cancelled_receive_of_the_app_loses_no_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Each receive lets the other tasks run first, and the cancel comes at that moment.
+    monkeypatch.setattr(_native_async, "_TURN_LEN", 0)
+    taken: list[str] = []
+
+    async def app(receive: Receive) -> None:
+        for _ in range(3):
+            stopped = asyncio.ensure_future(receive())
+            await asyncio.sleep(0)
+            stopped.cancel()
+            with suppress(asyncio.CancelledError):
+                await stopped
+            # If the receive had no wait, it would be done here, and this test would prove nothing.
+            assert stopped.cancelled()
+            taken.append((await receive())["text"])
+
+    await _run_with_waiting_messages(app, 3)
+    assert taken == ["0", "1", "2"]
 
 
 async def test_the_scope_of_the_app_comes_from_the_protected_head() -> None:

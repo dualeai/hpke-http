@@ -279,8 +279,8 @@ class HPKEMiddleware:
             _log_refusal(refusal)
             # TODO: Send the reply after this except block. If a send in it raises, Python attaches the refusal to that
             # error as its context, and the ASGI server gets both. After a wrong or a short PSK, the frames of the
-            # refusal (run_native, Server.authenticate) hold the PSK that the callback gave. A tool that stores the
-            # local variables of each frame, as Sentry does by default, then stores this PSK.
+            # refusal (_authenticate, run_native, Server.authenticate) hold the PSK that the callback gave. A tool that
+            # stores the local variables of each frame, as Sentry does by default, then stores this PSK.
             # It is still open because it is rare: the server must fail in this one send. ASGI asks for an OSError if
             # the client left, but uvicorn 0.58.0 returns with no error. A WebSocket does not have this fault, because
             # HostSocket.refuse drops the error.
@@ -417,7 +417,7 @@ class HPKEMiddleware:
             # close() ran while the start arrived. The app can have closed its PSK source too, so do not ask it.
             raise _RefusedError(503, _CLOSED)
         try:
-            authenticated = await run_native(authenticate, start, await self._find_psk(start, scope))
+            authenticated = await self._authenticate(start, scope, authenticate)
         except StateError:
             # close() ran during the callback, or just before the worker thread took the server.
             raise _RefusedError(503, _CLOSED) from None
@@ -431,6 +431,22 @@ class HPKEMiddleware:
             return authenticated.admit(accepted=accepted is True)
         finally:
             authenticated.close()
+
+    async def _authenticate(
+        self,
+        start: RequestStart,
+        scope: Scope,
+        authenticate: Callable[[RequestStart, bytes | None], _Authentic[_AdmittedT_co]],
+    ) -> _Authentic[_AdmittedT_co]:
+        """Find the PSK and authenticate the start.
+
+        This is a method of its own, because ``psk`` must not be in the frame of ``_admit``: see there.
+        """
+        psk = await self._find_psk(start, scope)
+        if psk is None:
+            # The engine refuses this start before the key exchange, so it needs no worker thread. Anybody can send one.
+            return authenticate(start, None)
+        return await run_native(authenticate, start, psk)
 
     async def _find_psk(self, start: RequestStart, scope: Scope) -> bytes | None:
         """Return the PSK of the start, or ``None`` for an unknown ID."""
@@ -650,10 +666,8 @@ class _ResponseSink:
                 await self._send_outer(self._right.protect(self._status, filtered, b""), more_body=False)
                 return
             filtered = tuple(field for field in filtered if field.name != "content-length")
-            writer, first = await run_native(self._right.begin, self._status, filtered)
-            # The call ended during the worker call. Nobody else gets this writer, so close it. Then _send_outer raises.
-            if self._closed:
-                writer.close()
+            # This seals only the head, so it needs no worker thread.
+            writer, first = self._right.begin(self._status, filtered)
             self._sse = SseSplitter(self._maximum), writer
             await self._send_outer(first, more_body=True)
 

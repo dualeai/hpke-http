@@ -729,6 +729,7 @@ dependencies = [
 name = "hpke-http-node"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "hpke-http",
  "napi",
  "napi-build",

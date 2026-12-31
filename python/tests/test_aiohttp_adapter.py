@@ -420,10 +420,13 @@ async def _parts(count: int) -> AsyncIterator[bytes]:
 
 async def _read_start(request: web.Request) -> RequestStart:
     """Read no more of the upload than its first parts."""
-    reader, start = StartReader(), None
-    while start is None:
-        _, start = reader.feed(await request.content.readany())
-    return start
+    reader = StartReader()
+    while part := await request.content.readany():
+        _, start = reader.feed(part)
+        if start is not None:
+            return start
+    # A short request is one last chunk, and only the end of the body ends that chunk.
+    return reader.finish()
 
 
 def _refuse_early(server: Server, after: asyncio.Event | None = None) -> _Handler:

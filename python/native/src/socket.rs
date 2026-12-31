@@ -11,7 +11,8 @@ use pyo3::{
 };
 
 use crate::{
-    NativeHeaders, NativeSocketError, Shared, export_headers, import_headers, native_error, refusal,
+    NativeHeaders, NativeSocketError, Shared, export_headers, import_headers, native_error,
+    refusal, run_engine,
 };
 
 /// Authority, path, and headers.
@@ -196,7 +197,10 @@ impl NativeSocketReader {
         // The reader closes itself after a fault. Keep the object, so that a later call gives a fault too.
         let event = self
             .inner
-            .run(|mut reader| (py.detach(|| reader.read(&message)), Some(reader)))?
+            .run(|mut reader| {
+                let event = run_engine(py, message.len(), || reader.read(&message));
+                (event, Some(reader))
+            })?
             .map_err(fault)?;
         Ok(event.map(|event| export_event(py, event)))
     }
@@ -241,7 +245,8 @@ impl NativeSocketWriter {
         text: PyBackedStr,
         at: usize,
     ) -> PyResult<(Vec<u8>, Option<usize>)> {
-        self.write(|writer| py.detach(|| writer.send(SocketMessage::Text(&text), at)))
+        let message = SocketMessage::Text(&text);
+        self.write(|writer| run_engine(py, text.len(), || writer.send(message, at)))
     }
 
     #[allow(clippy::needless_pass_by_value)]
@@ -251,7 +256,8 @@ impl NativeSocketWriter {
         data: PyBackedBytes,
         at: usize,
     ) -> PyResult<(Vec<u8>, Option<usize>)> {
-        self.write(|writer| py.detach(|| writer.send(SocketMessage::Binary(&data), at)))
+        let message = SocketMessage::Binary(&data);
+        self.write(|writer| run_engine(py, data.len(), || writer.send(message, at)))
     }
 
     #[allow(clippy::needless_pass_by_value)]

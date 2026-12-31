@@ -214,8 +214,14 @@ export function stateError(): HpkeError {
   return new HpkeError("state_consumed", "the object is closed or already used");
 }
 
-/** What the WASM module and the Node add-on both have. */
-type NativeModule = Omit<typeof Native, "__napiBindingTarget">;
+/**
+ * What the WASM module and the Node add-on both have. Only the add-on has `seedRandom`: a client calls it early, so
+ * that its first request does not wait for the random source. See `seed_random` in `addon/src/lib.rs`.
+ */
+type NativeModule = Omit<typeof Native, "__napiBindingTarget" | "seedRandom"> & { seedRandom?(): void };
+
+/** What a reader gives. In the WASM module it is a class object, which holds memory until `free`. */
+type Part = Native.Part & { free?(): void };
 
 /** Values of the Rust engine, see `facts` in `boundary.rs`. */
 interface Facts {
@@ -311,11 +317,11 @@ class Handle<T extends { free(): void }> {
 }
 
 /** Read an object that has only values to take, then free it. */
-function unpack<T extends { free(): void }, R>(native: T, read: (native: T) => R): R {
+function unpack<T extends { free?(): void }, R>(native: T, read: (native: T) => R): R {
   try {
     return callNative(() => read(native));
   } finally {
-    native.free();
+    native.free?.();
   }
 }
 
@@ -405,12 +411,15 @@ export class ServerKey {
    */
   public static pinned(publicKey: string): ServerKey {
     const module = requireNative();
+    module.seedRandom?.();
     return new ServerKey(callNative(() => module.ServerKey.pinned(text(publicKey, "publicKey"))));
   }
 }
 
 function nativeRoots(module: NativeModule, trustedRoots: readonly string[]): Native.TrustedRoots {
   const roots = textList(trustedRoots, "trustedRoots");
+  // Each client that has no pinned key comes here before its key GET, and a server never does.
+  module.seedRandom?.();
   return callNative(() => new module.TrustedRoots(roots));
 }
 
@@ -551,8 +560,8 @@ export class RequestWriter {
 
 /** A reader of the engine that gives one part for each call. */
 interface PartReader {
-  feed(input: Uint8Array): Native.Part | undefined;
-  finish(): Native.Part | undefined;
+  feed(input: Uint8Array): Part | undefined;
+  finish(): Part | undefined;
   free(): void;
 }
 
@@ -1131,7 +1140,7 @@ export class SocketReader {
    */
   public read(message: Uint8Array): SocketEvent | undefined {
     const bytes = bodyBytes(message);
-    const part = this.#handle.step((reader) => reader.read(bytes));
+    const part: Part | undefined = this.#handle.step((reader) => reader.read(bytes));
     return part === undefined ? undefined : unpack(part, socketEvent);
   }
 

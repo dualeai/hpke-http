@@ -322,11 +322,11 @@ _BIG_SSE = (b"data: " + b"y" * (16 * 1024 - 8) + b"\n\n") * 32
 
 
 # Each site holds another worker call.
-@pytest.mark.parametrize("site", ["sse", "finite", "begin", "spool"])
+@pytest.mark.parametrize("site", ["sse", "finite", "spool"])
 @with_each_canceller
 @pytest.mark.asyncio
 async def test_cancelled_call_waits_for_the_app_task_before_any_close(
-    site: Literal["sse", "finite", "begin", "spool"], canceller: Canceller, monkeypatch: pytest.MonkeyPatch
+    site: Literal["sse", "finite", "spool"], canceller: Canceller, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The host cancels the middleware call while the app task waits for a worker thread. No close may run while
     # the worker holds the object, and the app task must not outlive the call.
@@ -334,7 +334,6 @@ async def test_cancelled_call_waits_for_the_app_task_before_any_close(
     held: dict[str, tuple[Any, str]] = {
         "sse": (ResponseWriter, "seal_event"),
         "finite": (ResponseRight, "protect"),
-        "begin": (ResponseRight, "begin"),
         "spool": (tempfile.SpooledTemporaryFile, "read"),
     }
     owner, name = held[site]
@@ -357,10 +356,9 @@ async def test_cancelled_call_waits_for_the_app_task_before_any_close(
         if site == "spool":
             while (await receive()).get("more_body", False):
                 pass
-        sse = site in {"sse", "begin"}
-        headers = [(b"content-type", b"text/event-stream")] if sse else []
+        headers = [(b"content-type", b"text/event-stream")] if site == "sse" else []
         await send({"type": "http.response.start", "status": 200, "headers": headers})
-        if not sse:
+        if site != "sse":
             await send({"type": "http.response.body", "body": os.urandom(256 * 1024), "more_body": False})
             return
         while True:
@@ -429,7 +427,7 @@ async def test_a_cancel_after_the_reply_lets_the_app_clean_up(canceller: Cancell
     assert work.cleaned_up
 
 
-@pytest.mark.parametrize("site", ["begin", "outer_send"])
+@pytest.mark.parametrize("site", ["protect", "outer_send"])
 @pytest.mark.asyncio
 async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
     site: str, monkeypatch: pytest.MonkeyPatch
@@ -437,8 +435,8 @@ async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
     # A task that the app starts can outlive the app and the call. Its worker call, or its outer send, ends after
     # the call ended. The next outer send must raise OSError, and nothing may go out after the end.
     gate = WorkerGate()
-    if site == "begin":
-        monkeypatch.setattr(ResponseRight, "begin", gate.hold_after(ResponseRight.begin))
+    if site == "protect":
+        monkeypatch.setattr(ResponseRight, "protect", gate.hold_after(ResponseRight.protect))
     monkeypatch.setattr(ResponseWriter, "close", gate.watch("ResponseWriter.close", ResponseWriter.close))
     outer_held = asyncio.Event()
     outer_release = asyncio.Event()
@@ -456,7 +454,10 @@ async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
             await outer_release.wait()
 
     async def child(send: Send) -> None:
-        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]})
+        headers = [(b"content-type", b"text/event-stream")] if site == "outer_send" else []
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        # Over 16 KiB, so that a worker thread seals it.
+        await send({"type": "http.response.body", "body": bytes(20_000), "more_body": False})
 
     async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
         children.append(asyncio.ensure_future(child(send)))
@@ -478,11 +479,11 @@ async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(
     assert isinstance(outcome, OSError), repr(outcome)
     assert str(outcome) == "protected response is closed"
     assert late == []
-    if site == "begin":
+    if site == "protect":
         # The task used the reply right up, so the call could send a plain status only.
         assert [message.get("status") for message in outer] == [500, None]
-        writer, _ = cast("tuple[ResponseWriter, bytes]", gate.results[0])
-        assert writer in gate.closed
+    else:
+        assert [type(item) for item in gate.closed] == [ResponseWriter]
 
 
 @pytest.mark.asyncio
@@ -565,20 +566,38 @@ class _CountedJobs(ThreadPoolExecutor):
         return super().submit(fn, *args, **kwargs)
 
 
+@pytest.mark.parametrize("mode", ["finite", "sse"])
 @pytest.mark.asyncio
-async def test_a_small_call_needs_one_worker_job() -> None:
+async def test_a_small_call_needs_one_worker_job(mode: Literal["finite", "sse"]) -> None:
     # A move to a worker thread takes more time than the work on a small body. Only the key exchange goes there.
+    body = b"data: " + b"y" * 1000 + b"\n\n"
+
     async def app(_scope: Scope, receive: Receive, send: Send) -> None:
         assert (await receive())["body"] == b"x" * 1000
-        await send({"type": "http.response.start", "status": 200, "headers": []})
-        await send({"type": "http.response.body", "body": b"y" * 1000, "more_body": False})
+        headers = [(b"content-type", b"text/event-stream")] if mode == "sse" else []
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": body, "more_body": False})
 
     executor = _CountedJobs(max_workers=1)
     asyncio.get_running_loop().set_default_executor(executor)
     with _exchange(app, _POST, b"x" * 1000) as (middleware, wire, reader):
         messages = await _invoke(middleware, wire)
-        assert read_reply(reader, messages[1]["body"]).body == b"y" * 1000
+        if mode == "sse":
+            assert _events(reader, messages) == [body]
+        else:
+            assert read_reply(reader, messages[1]["body"]).body == body
     assert executor.jobs == 1
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_psk_id_needs_no_worker_job() -> None:
+    # Anybody can send such a request, with no PSK.
+    executor = _CountedJobs(max_workers=1)
+    asyncio.get_running_loop().set_default_executor(executor)
+    with _exchange(_no_app, resolve=_unknown_id) as (middleware, wire, _reader):
+        messages = await _invoke(middleware, wire)
+    assert (messages[0]["status"], messages[1]["body"]) == (422, b"")
+    assert executor.jobs == 0
 
 
 @pytest.mark.asyncio
@@ -1302,6 +1321,10 @@ def _source_fails(*_: object) -> NoReturn:
     raise ConnectionError("the source is down")
 
 
+def _unknown_id(*_: object) -> NoReturn:
+    raise LookupError
+
+
 def _gives(answer: object) -> Callable[..., Any]:
     def callback(*_: object) -> object:
         return answer
@@ -1401,12 +1424,13 @@ async def test_the_outer_fields_do_not_show_a_refusal() -> None:
         ({"resolve": _source_fails}, {}, 503, "ERROR", ConnectionError, "PSK callback"),
         ({"resolve": _gives(b"short")}, {}, 503, "ERROR", None, "invalid_credential"),
         ({"resolve": _gives(bytes(48))}, {}, 422, "INFO", None, "authentication_failed"),
+        ({"resolve": _unknown_id}, {}, 422, "INFO", None, "authentication_failed"),
         ({}, {"query_string": b"a=1"}, 400, "INFO", None, "query"),
         ({}, {"method": "PUT"}, 405, "INFO", None, "method"),
         ({}, {"headers": [(b"content-type", b"a/b")] * 2}, 400, "INFO", None, "header fields"),
         ({}, {"headers": [(b"content-type", b"a/b")]}, 415, "INFO", None, "content type"),
     ],
-    ids=["source", "short PSK", "wrong PSK", "query", "method", "fields", "type"],
+    ids=["source", "short PSK", "wrong PSK", "unknown PSK ID", "query", "method", "fields", "type"],
 )
 async def test_a_proxy_and_the_log_have_a_plain_refusal(
     options: dict[str, Any],
@@ -1434,7 +1458,7 @@ async def test_the_log_has_the_refusal_of_a_closed_middleware(caplog: pytest.Log
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("moment", ["start", "callback"])
+@pytest.mark.parametrize("moment", ["start", "callback", "callback for an unknown ID"])
 async def test_a_close_refuses_an_open_call_whose_psk_has_no_check_yet(
     moment: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1442,6 +1466,8 @@ async def test_a_close_refuses_an_open_call_whose_psk_has_no_check_yet(
         # After the close, the app can have closed its PSK source too.
         assert not middleware.closed
         middleware.close()
+        if moment == "callback for an unknown ID":
+            raise LookupError
         return PSK
 
     with _exchange(_no_app, resolve=resolve) as (middleware, wire, _reader):
@@ -1510,10 +1536,6 @@ async def test_no_frame_of_a_logged_error_holds_the_psk(
     text = "".join(traceback.TracebackException(kind, error, trace, capture_locals=True).format())
     assert "scope = " in text
     assert repr(PSK) not in text
-
-
-def _unknown_id(*_: object) -> NoReturn:
-    raise LookupError
 
 
 @pytest.mark.asyncio

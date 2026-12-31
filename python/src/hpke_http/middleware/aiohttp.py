@@ -37,7 +37,6 @@ from hpke_http.middleware._aiohttp_socket import (
 )
 from hpke_http.middleware._client import (
     DEFAULT_GET_TIMEOUT_S,
-    POST_FIELDS,
     CheckedReply,
     ClientCore,
     Closable,
@@ -617,9 +616,6 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
                         raise ValueError("content-type does not match the form boundary")
                     fields["content-type"] = payload_content_type
                     head = self._head(method, str(target), target.raw_authority, target.raw_path_qs, fields.items())
-            source: bytes | AsyncIterable[bytes] | aiohttp.payload.Payload = (
-                payload if payload is not None else cast(AsyncIterable[bytes], data) if source_backed else body
-            )
             chosen_timeout = timeout or self._http.timeout
             if live and timeout is None:
                 session_timeout = self._http.timeout
@@ -630,19 +626,20 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
                     sock_read=None,
                 )
 
-            async def send(body: AsyncGenerator[bytes, None]) -> OuterReply:
+            async def send(body: AsyncGenerator[bytes, None], fields: dict[str, str]) -> OuterReply:
                 try:
-                    return await self._send("POST", self._endpoint, POST_FIELDS, body, chosen_timeout)
+                    return await self._send("POST", self._endpoint, fields, body, chosen_timeout)
                 except asyncio.CancelledError:
                     self._explain_cancel()
                     raise
                 except _NETWORK_ERRORS as error:
                     raise TransportError("network_error", "protected HTTP request failed") from error
 
-            chunks = _request_chunks(source)
+            content: bytes | AsyncGenerator[bytes, None] = body
             if source_backed:
-                chunks = self._track_source(chunks)
-            driver, checked = await self._exchange(client, lease, head, chunks, send)
+                source = payload if payload is not None else cast(AsyncIterable[bytes], data)
+                content = self._track_source(_request_chunks(source))
+            driver, checked = await self._exchange(client, lease, head, content, send)
         finally:
             client.close()
             if payload is not None:
@@ -696,7 +693,7 @@ async def _read_finite(open_stream: Callable[[], Awaitable[HPKEStreamResponse]])
 
 
 async def _request_chunks(
-    source: bytes | AsyncIterable[bytes] | aiohttp.payload.Payload,
+    source: AsyncIterable[bytes] | aiohttp.payload.Payload,
 ) -> AsyncGenerator[bytes, None]:
     if isinstance(source, aiohttp.payload.Payload):
         # An aiohttp payload can only write to a writer. This queue turns its writes into an iterator.
@@ -733,8 +730,6 @@ async def _request_chunks(
             # close it then, because aiohttp keeps it in a private field. A close of the endpoint does not wait for it.
             if (cancel := await cancel_and_wait(producer)) is not None:
                 raise cancel
-    elif isinstance(source, bytes):
-        yield source
     else:
         chunks = aiter(source)
         try:

@@ -98,7 +98,8 @@ Observers can also learn this:
 - **Review:** no outside reviewer has checked hpke-http, and it uses no FIPS-validated
   module.
 - **Size and timing:** the format adds no padding. Message sizes and timing can
-  help an observer guess the operation.
+  help an observer guess the operation. The time of a 422 can show if the server knows
+  a PSK ID, which is a public name.
 - **Compression:** each side compresses bodies and SSE events with zstd, but not
   headers. No option turns this off. A whole request body or finite reply is one
   unit; each SSE event is a unit of its own. If one unit holds a secret and text
@@ -262,7 +263,7 @@ These rules are for each server, in any language:
   of server memory, but a client with other code can make it hold about 9 MB. An open SSE
   reply with small events holds about 1 KB. See the [upload storage of the Python
   middleware](https://github.com/dualeai/hpke-http/blob/main/python/README.md#limits-and-upload-storage).
-  - The outer POST often has no `Content-Length`, and the app body in it can be compressed:
+  - The outer POST can have no `Content-Length`, and the app body in it can be compressed:
     5 KB can hold 64 MiB of clear data. So a limit on the outer body does not limit the
     clear body. Set the [request body
     limit](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits)

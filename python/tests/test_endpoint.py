@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import ssl
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
@@ -73,11 +73,11 @@ async def _get(client: Any, url: str, **options: Any) -> bytes:
     return reply.content if isinstance(reply, httpx2.Response) else await reply.read()
 
 
-async def _post(client: Any, url: str, body: AsyncIterator[bytes]) -> int:
-    """Return the status of the reply."""
+async def _post(client: Any, url: str, body: bytes | Iterator[bytes] | AsyncIterator[bytes], **options: Any) -> int:
+    """Return the status of the reply. Only HTTPX2 takes a plain iterator."""
     if isinstance(client, httpx2_adapter.HPKEAsyncClient):
-        return (await client.post(url, content=body)).status_code
-    return (await client.post(url, data=body)).status
+        return (await client.post(url, content=body, **options)).status_code
+    return (await client.post(url, data=body, **options)).status
 
 
 async def _cancel_after(turns: int, task: asyncio.Task[Any]) -> None:
@@ -475,6 +475,22 @@ async def test_a_key_that_ends_before_the_start_is_replaced_before_a_read_of_the
 
 
 @pytest.mark.asyncio
+async def test_a_new_key_does_not_read_a_plain_body_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The HTTPX2 client reads the first bytes of a plain iterator before the start of the request.
+    async with _service() as service, _connected("httpx2", service, **ROOTS) as (_, client):
+        clock = _Clock(monkeypatch)
+
+        def body() -> Iterator[bytes]:
+            yield b"for one "
+            clock.passed = 61  # The lease ends.
+            yield b"use"
+
+        assert await _post(client, service.origin + "/items", body()) == 200
+        assert service.methods == ["GET", "GET", "POST"]
+        assert service.bodies == [b"for one use"]
+
+
+@pytest.mark.asyncio
 @each_library
 async def test_a_key_that_ends_after_the_start_sends_no_protected_byte(
     library: str, monkeypatch: pytest.MonkeyPatch
@@ -484,7 +500,7 @@ async def test_a_key_that_ends_after_the_start_sends_no_protected_byte(
 
     async def end_after_the_start(*arguments: Any) -> Any:
         started = await start(*arguments)
-        clock.passed = 61
+        clock.passed += 61
         return started
 
     async def body() -> AsyncIterator[bytes]:
@@ -501,9 +517,11 @@ async def test_a_key_that_ends_after_the_start_sends_no_protected_byte(
     monkeypatch.setattr(_client, "start", end_after_the_start)
     async with _service() as service, _connected(library, service, **ROOTS) as (_, client):
         service.on_post = receive
-        with pytest.raises(TransportError) as captured:
-            await _post(client, service.origin + "/items", body())
-        assert captured.value.code == "discovery_expired"
+        # An upload in parts, and a whole request.
+        for call in (_post(client, service.origin + "/items", body()), _get(client, service.origin + "/items")):
+            with pytest.raises(TransportError) as captured:
+                await call
+            assert captured.value.code == "discovery_expired"
     assert (reads, received) == (0, b"")
 
 
@@ -699,6 +717,124 @@ async def test_an_upload_that_loses_its_connection_is_a_network_error(library: s
 
 
 # The request body
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_each_part_of_a_live_upload_goes_out_at_once(library: str) -> None:
+    async with _service() as service, _connected(library, service, **PINNED) as (_, client):
+        received, arrived = bytearray(), asyncio.Event()
+
+        async def read(request: web.Request) -> web.Response:
+            starts, start, rest = StartReader(), None, b""
+            while start is None:
+                rest = await request.content.readany()
+                assert rest, "the head of a live upload is a chunk of its own"
+                used, start = starts.feed(rest)
+                rest = rest[used:]
+            _, reader, right = service.server.authenticate(start, PSK).admit(accepted=True)
+
+            def take(wire: bytes) -> None:
+                received.extend(b"".join(reader.feed(wire)))
+                if received:
+                    arrived.set()
+
+            take(rest)
+            async for wire in request.content.iter_any():
+                take(wire)
+            received.extend(b"".join(reader.finish()))
+            return web.Response(headers={"content-type": RESPONSE_MEDIA_TYPE}, body=right.protect(200, (), b"ok"))
+
+        async def body() -> AsyncIterator[bytes]:
+            yield b"one"
+            await asyncio.wait_for(arrived.wait(), 2)
+            yield b"two"
+
+        service.on_post = read
+        assert await _post(client, service.origin + "/items", body()) == 200
+        assert received == b"onetwo"
+
+
+@pytest.mark.asyncio
+@each_library
+@pytest.mark.parametrize(("size", "whole"), [(0, True), (1000, True), (1024 * 1024, False)])
+async def test_a_small_body_goes_out_as_one_whole_request(library: str, size: int, whole: bool) -> None:  # noqa: FBT001
+    async with _service() as service, _connected(library, service, **PINNED) as (_, client):
+        assert await _post(client, service.origin + "/items", bytes(size)) == 200
+        [request] = service.requests
+        assert ("content-length" in request.headers, "transfer-encoding" in request.headers) == (whole, not whole)
+        assert service.bodies == [bytes(size)]
+
+
+@pytest.mark.asyncio
+@each_library
+async def test_a_small_body_has_the_limits_and_the_errors_of_an_upload(library: str) -> None:
+    async with _service() as service, _connected(library, service, **PINNED) as (endpoint, _):
+
+        async def send_nothing(request: web.Request) -> web.Response:
+            opened = await service.open(request)
+            return web.Response(headers={"content-type": RESPONSE_MEDIA_TYPE}, body=opened.right.protect(204))
+
+        service.on_post = send_nothing
+        # max_body_len is not a limit of an upload.
+        small = _new_client(library, endpoint, limits=Limits(max_body_len=1, max_request_bytes=2))
+        url = service.origin + "/items"
+        assert await _post(small, url, b"12") == 204
+        for body, length, code in (
+            (b"123", None, "limit_exceeded"),
+            (b"1", "0", "limit_exceeded"),
+            (b"1", "2", "invalid_configuration"),
+        ):
+            with pytest.raises(ProtocolError) as captured:
+                await _post(small, url, body, headers={} if length is None else {"content-length": length})
+            assert captured.value.code == code
+        assert service.bodies == [b"12"]
+        await _close(small)
+
+
+@pytest.mark.asyncio
+async def test_a_plain_body_that_fails_sends_nothing_and_closes_its_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _service() as service, _connected("httpx2", service, **PINNED) as (_, client):
+        closed, close = list[Client](), Client.close
+
+        def watched(key_client: Client) -> None:
+            closed.append(key_client)
+            close(key_client)
+
+        def fails() -> Iterator[bytes]:
+            yield b"first"
+            raise OSError("the app cannot read its file")
+
+        monkeypatch.setattr(Client, "close", watched)
+        with pytest.raises(OSError, match="cannot read its file"):
+            await _post(client, service.origin + "/items", fails())
+        # An open one would keep the PSK for as long as the app keeps the error.
+        assert len(closed) == 1
+        assert service.methods == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "code"),
+    [({"content-length": "x"}, "invalid_configuration"), ({}, "network_error")],
+    ids=["no start", "no connection"],
+)
+async def test_an_error_before_the_upload_does_not_keep_a_plain_source_open(headers: dict[str, str], code: str) -> None:
+    states = list[str]()
+
+    def source() -> Iterator[bytes]:
+        states.append("open")
+        try:
+            for _ in range(6):
+                yield bytes(100_000)
+        finally:
+            states.append("closed")
+
+    async with httpx2_adapter.HPKEEndpoint(NO_SERVER, **PINNED) as endpoint, _new_client("httpx2", endpoint) as client:
+        with pytest.raises((ProtocolError, TransportError)) as captured:
+            await _post(client, NO_SERVER, source(), headers=headers)
+        # ``captured`` holds the error and its frames, as an app that logs it later does.
+        assert (captured.value.code, states) == (code, ["open", "closed"])
 
 
 @pytest.mark.asyncio

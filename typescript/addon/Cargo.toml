@@ -13,6 +13,8 @@ repository.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+# Only for the random source of the engine. rust/hpke-http/Cargo.toml chooses the version and the features.
+aws-lc-rs = { version = "1", default-features = false }
 hpke-http = { path = "../../rust/hpke-http" }
 napi = { version = "3.17.0", default-features = false, features = ["napi8"] }
 napi-derive = { version = "3.8.0", default-features = false, features = ["strict", "type-def"] }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import test from "node:test";
 import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
@@ -376,12 +376,22 @@ test("text and number lists are never taken for secret bytes", async () => {
   server.close();
 });
 
-/** Run `initialize` in a new process, because it keeps its result. */
-async function initializeError(setup) {
-  const script = `${setup}; const { initialize } = await import("./dist/node.js");
-    try { await initialize(); console.log("loaded"); } catch (error) { console.log(error.name, error.code, error.message); }`;
+/** Run `initialize` in a new process, because it keeps its result. Then run the code of `next`. */
+async function initializeError(setup, next = "") {
+  const script = `${setup}; const api = await import("./dist/node.js");
+    try { await api.initialize(); console.log("loaded"); } catch (error) { console.log(error.name, error.code, error.message); }
+    ${next}`;
   const options = { cwd: new URL("..", import.meta.url), encoding: "utf8" };
   return (await execFileAsync(process.execPath, ["--input-type=module", "-e", script], options)).stdout;
+}
+
+/** Give what a new process prints, with "asked" for each start of the random source. */
+async function randomStarts(next) {
+  const addon = (await readdir(new URL("../_native/", import.meta.url))).find((name) => name.endsWith(".node"));
+  // The two `require` calls of one file give one object, so the package gets this function.
+  return initializeError(`const { createRequire } = await import("node:module");
+    createRequire(process.cwd() + "/")("./_native/${addon}").seedRandom = () => { console.log("asked"); };
+    const { signedKey } = await import("./test/keys.mjs"); const { serverSteps } = await import("./test/whole-request.mjs")`, next);
 }
 
 test("a missing Node add-on gives an initialization error", async () => {
@@ -393,6 +403,36 @@ test("a missing Node add-on gives an initialization error", async () => {
   ]);
   assert.equal(loaded, "loaded\n");
   assert.match(missing, /^HpkeError initialization_failed could not initialize the hpke-http Node add-on: .*Cannot find native binding/);
+});
+
+test("a client starts the random source before its key GET", async () => {
+  const [pinned, discovered] = await Promise.all([
+    randomStarts("api.ServerKey.pinned(signedKey.publicKey)"),
+    randomStarts(`const fetch = async () => {
+        console.log("GET");
+        return new Response(signedKey.record, { headers: { "content-type": "application/octet-stream" } });
+      };
+      const endpoint = new api.HpkeEndpoint("https://api.example.test/protected", { trustedRoots: [signedKey.root], fetch });
+      await endpoint.getKey(new AbortController().signal)`),
+  ]);
+  assert.equal(pinned, "loaded\nasked\n");
+  assert.match(discovered, /^loaded\nasked\nGET\n/);
+});
+
+test("a server never starts the random source", async () => {
+  await initialize();
+  const client = new Client(ServerKey.pinned(signedKey.publicKey), PSK, PSK_ID);
+  const [psk, request, stream, socket] = [
+    PSK, client.protect(head()).bytes, client.protect(head()).bytes,
+    client.connect({ authority: "api.example.test", path: "/socket" }).first,
+  ].map((bytes) => `Buffer.from("${Buffer.from(bytes).toString("hex")}", "hex")`);
+  client.close();
+  assert.equal(await randomStarts(`const { openRequest } = serverSteps(api.StartReader);
+    const server = new api.Server(signedKey.privateKey, signedKey.recordPem);
+    openRequest(server, ${request}, ${psk}).right.protect(200);
+    openRequest(server, ${stream}, ${psk}).right.begin(200, ${JSON.stringify(SSE)}).writer.finish();
+    server.authenticateSocket(api.RequestStart.fromMessage(${socket}), ${psk}).admit({ accepted: true }).accept();
+    console.log("answered")`), "loaded\nanswered\n");
 });
 
 test("native byte results are plain arrays that own their memory", async () => {
@@ -496,9 +536,9 @@ test("free drops the clear content of the add-on objects now", async () => {
   assert.equal(reader.feed(right.protect(200, headers, PSK)), undefined);
   const reply = reader.finish();
   assert.deepEqual([reply.headers_json, reply.bytes.length], [headers, PSK.length]);
-  for (const one of [admitted, part, reply, keys]) { one.free(); }
+  for (const one of [admitted, keys]) { one.free(); }
   assert.deepEqual([admitted.authority, admitted.path, admitted.headers_json], ["", "", ""]);
-  assert.deepEqual([part.bytes.length, reply.headers_json, reply.bytes.length, keys.private_key], [0, "", 0, ""]);
+  assert.equal(keys.private_key, "");
 
   const upload = client.begin("POST", "a.example.test", "/", "[]", now);
   const writer = upload.take_writer();
