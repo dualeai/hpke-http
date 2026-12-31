@@ -30,6 +30,7 @@ RFC or draft that the sentence names.
 | [RFC 9113](https://www.rfc-editor.org/rfc/rfc9113.html) | The field rules of HTTP/2, which Binary HTTP uses |
 | [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986.html), [RFC 5891](https://www.rfc-editor.org/rfc/rfc5891.html), [RFC 5322](https://www.rfc-editor.org/rfc/rfc5322.html), [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457.html), [RFC 7468](https://www.rfc-editor.org/rfc/rfc7468.html) | Authority and path, IDNA2008 names, the day name in a date, the content of the date refusal, PEM text |
 | [RFC 6838](https://www.rfc-editor.org/rfc/rfc6838.html), [RFC 9540](https://www.rfc-editor.org/rfc/rfc9540.html) | Named in [Own parts](#own-parts) only: the vendor tree of media types, another way to get the key configuration |
+| [RFC 9846](https://www.rfc-editor.org/rfc/rfc9846.html) | Named in [deviation D1](#deviation-d1) only: TLS 1.3 |
 
 The [repository README](README.md) has the installation and the guides.
 
@@ -755,21 +756,44 @@ socket opens, no outer code reaches the app.
 
 ### Deviation D1
 
-chunked-08, section 7.2, says that interactive use "SHOULD avoid" chunked Oblivious HTTP, names TLS
-in CONNECT as another way, and recommends an analysis. Section 1.1 says that it is "not intended to
-be used for long-lived sessions" or in place of a proxied TLS session. This is the analysis:
+chunked-08, section 7.2, says that applications that need interactivity "SHOULD avoid" chunked
+Oblivious HTTP, and names TLS in CONNECT as another way. For each interactive application, it
+recommends an analysis that says why the loss of privacy is acceptable. Section 1.1 says that
+chunked Oblivious HTTP is "not intended to be used for long-lived sessions" or in place of a proxied
+TLS session.
 
-- **Round-trip time:** the reason in section 7.2 is that the gateway and a network observer can
-  measure the round-trip time of the client. Here the gateway of RFC 9458 is the application server,
-  there is no relay (D2), and an observer of the outer HTTPS connection can already measure it.
+This is the part of the analysis that is the same for all apps:
+
+- **Round-trip time:** in section 7.2, the gateway and a network observer can measure the round-trip
+  time of the client. RFC 9458, section 6.5.2, says that such a delay might show something about the
+  location of the client. Here the gateway is the application server, and there is no relay (D2).
+  The proxy, and an observer of the connection of the client, can already measure this time and see
+  the IP address of the client. Behind a proxy, interactive use also shows this time to the server,
+  which knows the client by its PSK ID, and to an observer between the proxy and the server.
 - **Linking:** the server can link the requests of a client; see D2 in [Own parts](#own-parts).
-- **Long sessions:** each direction has one key for the whole socket, and chunked-08, section 7, says
-  that it "does not add forward secrecy between chunks". So the one-hour limit and the limits of
-  [Cipher suite](#cipher-suite) bound its use. A thief of the server key and the PSK can
-  read a saved socket, as each saved call; [Key rotation](#key-rotation) bounds this.
-- **TLS inside:** it needs a second handshake and a TLS library in the browser. With the PSK alone,
-  each holder of the PSK could act as the server; to prevent this, it needs one more server
-  credential.
+- **Upload:** a client that reads a refusal before the end of its upload stops the upload. This is
+  interactive too: the server and an observer can measure the round-trip time from it.
+- **Replay:** section 7.2 says that interactive use does not reduce the risk of a replay, unless the
+  server checks that the client is live. This format does not check it: the client chunks do not
+  depend on the response nonce. Only the `date` field and the replay store stop a copy of a request
+  or of a whole socket, so the [server duties](README.md#server-duties) say what to do if the store
+  loses IDs. An app that needs more can send a random value on the socket, and wait until the client
+  sends it back.
+- **Forward secrecy:** each direction has one key for the whole socket, and chunked-08, section 7,
+  says that it "does not add forward secrecy between chunks". A thief of the server key and the PSK
+  can read each saved socket, short or long, just as it can read each saved call. [Key
+  rotation](#key-rotation) bounds this, and so does a new PSK if both sides delete the old one.
+- **Long use:** the one-hour limit and the limits of [Cipher suite](#cipher-suite) bound the use of
+  one key. The one-hour limit also bounds the time that a socket goes on after you remove its PSK or
+  its server key. An SSE reply can be long too, and has only the limits of Cipher suite. But it is
+  not interactive: the server calls the app after the whole request, so the client sends nothing
+  more.
+- **TLS inside:** a TLS 1.3 connection in the content, with a fresh key exchange and no 0-RTT data,
+  has forward secrecy, and stops a replay with the random value of the server ([RFC
+  9846](https://www.rfc-editor.org/rfc/rfc9846.html), section 2.3 and appendix F.1). The outer TLS
+  does not help: the proxy that ends it is our attacker. But TLS inside needs a second handshake and
+  a TLS library in the browser. If it uses only the PSK, a thief of the server key and the PSK can
+  still act as the server on a new socket. To prevent this, it needs one more server credential.
 
 ## Errors
 
@@ -813,7 +837,7 @@ app that joins an event sets its own limit.
 | O7 | One chunk for each outer WebSocket message, one frame for each chunk, the Close frame in the final chunk, only the head in chunk 0, and one Binary HTTP form with no padding | chunked-08, section 6, and RFC 9292, section 3, permit other layouts. Two rules go against a MUST: a reader refuses a message that leaves out its last zeros (RFC 9292, section 3.8), and a side sends no Pong after its own Close (RFC 6455, section 5.5.2). |
 | O8 | A signed key record with a lease and an end date | RFC 9458, section 3: the key configuration MUST be authenticated, and the way is open. The key GET of RFC 9540, section 6, has no signature, so only TLS can protect it, and our attacker can change what TLS carries. |
 | O9 | Parameters: see [the list](#parameters-of-o9) | The RFCs and drafts leave these values open, or permit more. Where one goes against its source, the text at its mark says so. |
-| D1 | Interactive and long use of chunked OHTTP: a socket, and an upload that stops when a reply comes | A SHOULD of chunked-08, section 7.2, and the scope in its section 1.1, with the analysis in [Deviation D1](#deviation-d1) |
+| D1 | Interactive and long use of chunked OHTTP: a socket, an upload that stops when a reply comes, and a long SSE reply | A SHOULD of chunked-08, section 7.2, and the scope in its section 1.1, with the analysis in [Deviation D1](#deviation-d1) |
 | D2 | No relay | RFC 9458, section 2.1, and chunked-08, section 1.1, need an Oblivious Relay. Here the client sends to the server itself, so the server sees the address of the client and can link its requests. The PSK ID names the client in any case, also to a proxy: RFC 9458, section 6.1, says that the request to the relay MUST NOT hold such information unless the relay removes it. For the same reason, nothing here stops a server key made for one client only, but RFC 9458, section 7, says that an application MUST mitigate tracking by such client configurations. |
 
 ### State of the analysis

@@ -112,6 +112,10 @@ Observers can also learn this:
   over a connection that the proxy cannot read or change.
 - **Saved messages:** to decrypt them, a thief needs both the server private key and
   the PSK.
+- **WebSockets and long SSE replies:** the draft of chunked Oblivious HTTP, which the format
+  uses, advises against interactive use and long sessions. Read [our
+  analysis](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#deviation-d1), and check
+  that it is also true for your app.
 - **Copies of a process:** two copies of one process can use the same secret values.
   So do not run two copies of a virtual machine snapshot that holds a client or a
   server. After a fork, do not continue an open request or reply in both processes.
