@@ -132,7 +132,8 @@ class EndpointCore(ABC):
 
     async def _shutdown(self) -> None:
         self._key.check_loop()
-        # Each step can run twice, so a second close completes one that was cancelled.
+        # A cancel can stop a close, so a second close runs each step again. HTTPX then does nothing, because it marks
+        # its client as closed before it closes the connections.
         try:
             await self._key.aclose()
         finally:
