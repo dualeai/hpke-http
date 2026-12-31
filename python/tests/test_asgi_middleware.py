@@ -396,6 +396,37 @@ async def test_cancelled_call_waits_for_the_app_task_before_any_close(
     assert app_running_at_end == [False]  # so no app task can seal or send after the call
 
 
+@with_each_canceller
+@pytest.mark.asyncio
+async def test_a_cancel_after_the_reply_lets_the_app_clean_up(canceller: Canceller) -> None:
+    work = SlowEnd()
+    replied = asyncio.Event()
+
+    async def app(_scope: Scope, _receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+        replied.set()
+        await work.wait()  # as a background task of Starlette
+
+    with _exchange(app) as (middleware, wire, _reader):
+        parts = iter([{"type": "http.request", "body": wire, "more_body": False}])
+
+        async def receive() -> Message:
+            if (part := next(parts, None)) is not None:
+                return part
+            await replied.wait()
+            return {"type": "http.disconnect"}  # as uvicorn after the end of the reply
+
+        call = CancelledCall(_invoke(middleware, wire, receive=receive))
+        await asyncio.wait_for(work.started.wait(), 2)
+        for _ in range(10):  # the call gets the disconnect, and then waits only for the app
+            await asyncio.sleep(0)
+        await call.cancel(canceller)
+        work.release.set()
+        assert await call.was_cancelled()
+    assert work.cleaned_up
+
+
 @pytest.mark.parametrize("site", ["begin", "outer_send"])
 @pytest.mark.asyncio
 async def test_a_task_that_the_app_starts_gets_nothing_from_a_late_call(

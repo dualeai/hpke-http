@@ -348,6 +348,9 @@ class HPKEMiddleware:
             # The app gets the end of the socket as an event, and can then do its own work. So nothing cancels it here.
             await asyncio.wait((app,))
             inner.finish(failed=app.cancelled() or app.exception() is not None)
+            # Not only "await link": that passes each cancel of this call on. The finally cancels the task once.
+            if not link.done():
+                await asyncio.wait((link,))
             await link
             # The host logs an error of the app.
             await app
@@ -491,6 +494,11 @@ async def _await_application(
                 raise cancel
             # The peer left, for example at the end of an SSE read. This is no fault, and nobody reads a reply.
             return
+        # The app can still work after its reply, for example in a background task of Starlette. Not only "await app":
+        # that passes each cancel of this call on to the app. _run_application cancels it once.
+        # NOTE: asyncio.wait suspends also if the app ended, and a cancel in that time would hide the error of the app.
+        if not app.done():
+            await asyncio.wait((app,))
         await app
         # A cancelled last send can still have reached the host, so the app that handles the cancel ends the call.
         if not sink.end_attempted:

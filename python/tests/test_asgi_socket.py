@@ -29,6 +29,7 @@ from hpke_http import (
 from hpke_http.middleware._socket import SocketCore
 from hpke_http.middleware.fastapi import HPKEMiddleware
 from hpke_http.testing import make_local_keys
+from tests.cancelled_call import CancelledCall, Canceller, SlowEnd, with_each_canceller
 from tests.refusal_log import logged_refusals
 
 PSK = b"a 32-byte minimum test credential!"
@@ -202,6 +203,36 @@ async def test_the_scope_of_the_app_comes_from_the_protected_head() -> None:
 
 
 # The app does not open the socket, or it fails
+
+
+@with_each_canceller
+async def test_a_cancel_after_a_refusal_lets_the_send_of_the_host_clean_up(canceller: Canceller) -> None:
+    host_send = SlowEnd()
+    calls: list[CancelledCall[None]] = []
+
+    async def app(_scope: Scope, receive: Receive, send: Send) -> None:
+        await receive()
+        await send({"type": "websocket.close"})
+
+    # _Host starts the call that it gets. So give it this app, which starts the middleware as a call to cancel.
+    async def start(scope: Scope, receive: Receive, send: Send) -> None:
+        async def slow_send(message: Message) -> None:
+            await (host_send.wait() if message["type"] == "websocket.send" else send(message))
+
+        calls.append(CancelledCall(middleware(scope, receive, slow_send)))
+
+    middleware = _middleware(app)
+    host = _Host(start)
+    _opening, first = _connect()
+    await host.accepted()
+    await host.send(first)
+    await asyncio.wait_for(host_send.started.wait(), 2)
+    for _ in range(10):  # the app ended, and the call waits only for the send of the refusal
+        await asyncio.sleep(0)
+    await calls[0].cancel(canceller)
+    host_send.release.set()
+    assert await calls[0].was_cancelled()
+    assert host_send.cleaned_up
 
 
 def _log(caplog: pytest.LogCaptureFixture) -> list[tuple[int | None, str]]:
