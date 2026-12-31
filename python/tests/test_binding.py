@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.machinery
 import os
 import runpy
+import sys
+import threading
 import time
 from array import array
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any, cast
 
@@ -36,7 +39,7 @@ from hpke_http.keys import sign_key_record
 from hpke_http.testing import make_local_keys
 from tests.exchange import admit, open_request, read_reply, read_start
 from tests.local_keys import record_body
-from tests.worker_gate import NativeCall, during_native_call
+from tests.worker_gate import NativeCall, during_native_call, this_thread_keeps_the_gil
 
 KEY_ID = 7
 PSK = b"a 32-byte minimum test credential!"
@@ -503,3 +506,62 @@ def test_close_from_another_thread_during_a_native_call_does_not_raise(make: Cal
     assert closed == "object is in use by another call"
     # The call in flight ends with the library's own error, and gives no output after close().
     assert isinstance(outcome, StateError), repr(outcome)
+
+
+def _frees_the_gil(calls: Iterable[Callable[[], object]]) -> bool:
+    """Whether another thread gets the GIL while this thread makes the calls."""
+    go = threading.Event()
+    ran: list[bool] = []
+
+    def other() -> None:
+        go.wait()
+        ran.append(True)
+
+    thread = threading.Thread(target=other)
+    thread.start()
+    with this_thread_keeps_the_gil():
+        go.set()
+        for call in calls:
+            call()
+            if ran:
+                break
+        freed = bool(ran)
+    thread.join(5)
+    assert not thread.is_alive()
+    return freed
+
+
+def _short_input_with_long_work(body: bytes) -> Callable[[], object]:
+    client, server = _engines()
+    wire, reader = client.protect(HEAD)
+    reply = open_request(server, wire, PSK).right.protect(200, (), body)
+    # These bytes complete the first chunk, which has 64 KiB. The reader then decodes about 0.7 MB.
+    held, end = reply[: 60 * 1024], reply[60 * 1024 : 68 * 1024]
+    assert len(end) == 8 * 1024
+    assert list(reader.feed(held)) == []
+    return lambda: list(reader.feed(end))
+
+
+@pytest.mark.skipif(not getattr(sys, "_is_gil_enabled", lambda: True)(), reason="needs the GIL")
+def test_only_an_event_loop_keeps_the_gil_and_only_for_short_work() -> None:
+    client, server = _engines()
+    upload = client.begin(HEAD)[0]
+    wire, reader = client.protect(HEAD)
+    writer, first = open_request(server, wire, PSK).right.begin(200, SSE)
+    assert list(reader.feed(first)) == [ResponseHead(200, SSE)]
+    splitter = SseSplitter(64)
+
+    def short() -> None:
+        upload.push(b"x")
+        _, event = splitter.feed(b"data: 1\n\n")
+        assert event is not None
+        assert list(reader.feed(writer.seal_event(event))) == [event]
+
+    async def in_a_loop() -> tuple[bool, bool]:
+        return _frees_the_gil([short] * 1000), _frees_the_gil(long)
+
+    body = b"".join(b"%d\n" % number for number in range(150_000))
+    long = [_short_input_with_long_work(body) for _ in range(20)]
+    # Without a loop this can be a worker thread, and it must not stop the loop.
+    assert _frees_the_gil([short] * 100_000)
+    assert asyncio.run(in_a_loop()) == (False, True)

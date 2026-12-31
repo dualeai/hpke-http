@@ -23,6 +23,7 @@ _T = TypeVar("_T")
 
 # Native work on this many bytes or fewer takes less time than a move to a worker thread. Measured on an Apple Silicon
 # Mac: 11 us to seal a reply of 16 KiB, and 36 us for an empty job in a worker thread.
+# KEEP_GIL_LEN in native/src/lib.rs has the same value: change both.
 # NOTE: Native work that does not use run_native does not suspend the task, so a cancel takes effect at the next await
 # that suspends, not at a thread hop. asyncio raises CancelledError only where a task waits. Results, errors, and order
 # stay the same. A loop of such work needs an await that suspends to let a cancel in: use Turn.
