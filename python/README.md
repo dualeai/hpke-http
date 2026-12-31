@@ -666,6 +666,10 @@ async def handle_post(body):
    Put the clear bytes in temporary storage. Your code limits the memory that it uses.
 4. After the end of the HTTP body, loop over `reader.finish()`. Only then call the app.
 
+If you reply before the end of the HTTP body, read the rest and drop it. If not, the next
+call on this connection can wait, and then fail. If you close the connection instead, the
+client can lose your reply.
+
 #### Write an SSE reply
 
 1. Call `right.begin(200, headers)`. It returns a writer and the first bytes to send.
