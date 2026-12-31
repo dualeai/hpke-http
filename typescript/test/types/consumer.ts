@@ -7,6 +7,8 @@ import type { FetchTransport } from "@dualeai/hpke-http/node";
 import type { BrowserWasmInput } from "@dualeai/hpke-http/browser";
 
 declare global {
+  // The types of Bun add this function to `fetch`. A Fetch function of the app does not have it.
+  namespace fetch { function preconnect(url: string): void; }
   // The one name that `/browser` needs and the types of Node.js do not have.
   namespace WebAssembly { interface Module { readonly brand: unique symbol } }
 }

@@ -15,8 +15,9 @@ const FETCH_HIDDEN_RESPONSE_HEADERS = new Set(["set-cookie", "set-cookie2"]);
 
 const BODYLESS_RESPONSE_STATUSES = new Set([204, 205, 304]);
 
-/** The type of your own Fetch function for the key GET and the POST. */
-export type FetchTransport = typeof globalThis.fetch;
+/** The type of your own Fetch function for the key GET and the POST. `globalThis.fetch` has this type too. */
+// Not `typeof globalThis.fetch`: the types of Bun add `preconnect` to it, so a function of the app would not compile.
+export type FetchTransport = (input: URL, init: RequestInit) => Promise<globalThis.Response>;
 
 /** The type of your own class for the outer WebSocket. */
 export type WebSocketTransport = new (url: string, protocols: string) => WebSocket;
