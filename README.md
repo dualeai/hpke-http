@@ -263,6 +263,19 @@ These rules are for each server, in any language:
     clear body. Set the [request body
     limit](https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits)
     of the library on the server: it is 1 GiB by default.
+  - Set a time limit for each request body, longer than your longest upload. Do not count the
+    time of the reply: a live SSE reply can be long.
+  - If your server replies before the end of a request body, it must then read the rest and
+    drop it, or close the connection. If it does neither, the next call on this connection
+    can wait, and then fail. If it closes while a client still sends, this client can lose
+    your reply. So read the rest, but set a time limit for it, for example 10 seconds: a
+    client with no PSK can send without end. If the body did not end by then, close the
+    connection, or on HTTP/2 and HTTP/3 only the stream. A size limit for the rest is
+    optional: with one, HTTPX, and browsers over HTTP/1.1, can lose the reply to a larger
+    upload.
+  - On ASGI, also with the Python middleware, only your ASGI server can do this. Some set no
+    time limit, for the rest or for the whole body: then use a proxy that reads the whole
+    request first, and limits its size.
   - Hypercorn up to 0.19.2 can [block the
     connection](https://github.com/pgjones/hypercorn/issues/431) after a reply before the end
     of a request body, and over HTTP/3 all clients. The Python middleware sends such a reply

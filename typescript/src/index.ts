@@ -185,6 +185,10 @@ export class HpkeError extends Error {
  * with status 200 and the type `RESPONSE_MEDIA_TYPE`; `status` is the status inside. For a socket, send `reply` as one
  * message, if there is one, and close the outer WebSocket with `closeCode`. `code` is for the log of the server: do not
  * send it.
+ *
+ * It can come before the end of an upload. After the reply, your HTTP server must then read the rest and drop it for a
+ * limited time, or close the connection: see "Resources" in the
+ * {@link https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties | server duties}.
  */
 export class RefusalError extends HpkeError {
   /** Status of the plain reply, or of the reply inside `reply`. */
@@ -822,7 +826,10 @@ export interface Admitted {
   readonly head: RequestHead & Required<Pick<RequestHead, "headers">>;
   /** Reads the body. */
   readonly reader: RequestReader;
-  /** Protects the reply. It does not need the body, so a refusal can come before the end of an upload. */
+  /**
+   * Protects the reply. It does not need the body, so a refusal can come before the end of an upload:
+   * {@link RefusalError} says what to do with the rest.
+   */
   readonly right: ResponseRight;
 }
 

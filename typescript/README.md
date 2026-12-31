@@ -520,9 +520,14 @@ const server = new Server(bPrivateKey, bKeyRecord, {}, [[aPrivateKey, aKeyRecord
 4. After the end of the HTTP body, loop over `reader.finish()`. Only then call the app
    with `head` and the stored body.
 
-If you reply before the end of the HTTP body, read the rest and drop it. If not, the next
-call on this connection can wait, and then fail. If you close the connection instead, the
-client can lose your reply.
+If you reply before the end of the HTTP body, send the reply first. Then read the rest and
+drop it, [for a limited
+time](https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties).
+In Node.js, you cannot read the rest after a `break`, a `return`, or an error leaves the loop
+`for await (const part of request)`. So from the first part on, loop over
+`request.iterator({ destroyOnReturn: false })` instead. On Bun, do not read the rest:
+`Bun.serve` drops it after you return the reply, and closes the connection after its
+`idleTimeout`.
 
 ### Write a reply
 

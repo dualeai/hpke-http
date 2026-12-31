@@ -23,6 +23,10 @@ A server does these steps:
 
 Steps 1 to 3 can raise :class:`RefusalError`. It has what you send to the
 client. To refuse a request in a later step, send ``right.protect(status)``.
+If you reply before the end of the outer body, your HTTP server must then read
+the rest and drop it for a limited time, or close the connection: see
+"Resources" in
+https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties.
 
 A socket is a protected WebSocket. It runs inside an outer WebSocket that you
 open. :meth:`Client.connect` gives the first message, and
@@ -200,6 +204,9 @@ class RefusalError(ProtocolError):
     If not, send ``reply`` as the body of an outer reply with status 200 and
     :data:`hpke_http.RESPONSE_MEDIA_TYPE`; ``status`` is the status inside.
     ``code`` is for the log of the server. Do not send it.
+
+    It can come before the end of the outer body: the docstring of
+    :mod:`hpke_http.protocol` says what to do with the rest.
 
     On a socket, send ``reply`` as a message, if there is one, and close the
     outer WebSocket with ``close_code``.
@@ -720,8 +727,9 @@ class ResponseRight:
     """The right to protect one reply to one request.
 
     It does not need the body, so a refusal can come before the end of an
-    upload. A reply that is not valid gives an error and keeps the right, so
-    you can send another one.
+    upload: the docstring of :mod:`hpke_http.protocol` says what to do with the
+    rest. A reply that is not valid gives an error and keeps the right, so you
+    can send another one.
     """
 
     __slots__ = ("_inner",)

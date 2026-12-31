@@ -193,6 +193,10 @@ class HPKEMiddleware:
     record of it, and also of a plain one. The levels, and the cases with no record,
     are in https://github.com/dualeai/hpke-http/blob/main/README.md#log-of-the-refusals.
 
+    A refusal can go out before the end of the upload. Only the ASGI server can then
+    read the rest and drop it, and some servers set no limit: see "Resources" in
+    https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties.
+
     If the ASGI server cancels the outer request, the middleware cancels the task
     of the app and waits until it ends. A task that the app starts must not use
     ``send`` or ``receive`` after the outer request ends. A ``send`` that starts

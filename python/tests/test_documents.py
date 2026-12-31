@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from aiohttp import web
 
 from hpke_http import Limits, Server, _native
 from hpke_http.middleware._client import DEFAULT_GET_TIMEOUT_S
@@ -131,6 +133,8 @@ def test_each_number_in_the_text_is_that_of_the_code() -> None:
     ping, pings = _native.SOCKET_PING_SECS, {3: ("third", "three")}[_native.SOCKET_PINGS]
     record = _native.MAX_KEY_RECORD_LEN
     get, wait = int(DEFAULT_GET_TIMEOUT_S), int(DEFAULT_OPEN_TIMEOUT_S)
+    # A default of aiohttp, not of this library: the guide relies on it to end a client that sends without end.
+    rest = int(inspect.signature(web.RequestHandler).parameters["lingering_time"].default)
     assert _constant("typescript/src/fetch.ts", "getTimeoutMs") == get * 1000
     assert _constant("typescript/src/websocket.ts", "openTimeoutMs") == wait * 1000
     assert _native.SOCKET_LIFETIME_SECS == 60 * 60
@@ -167,6 +171,7 @@ def test_each_number_in_the_text_is_that_of_the_code() -> None:
             f"more than {ping} seconds: each side sends a ping after {ping} quiet seconds",
             f"| {get} seconds |",
             f"| {wait} seconds, from",
+            f"aiohttp.web reads the rest for {rest} seconds after your handler returns",
         ),
         "typescript/README.md": (f"| {get} seconds", f"| {wait} seconds, from"),
     }

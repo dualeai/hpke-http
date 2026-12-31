@@ -683,9 +683,12 @@ async def handle_post(body):
    Put the clear bytes in temporary storage. Your code limits the memory that it uses.
 4. After the end of the HTTP body, loop over `reader.finish()`. Only then call the app.
 
-If you reply before the end of the HTTP body, read the rest and drop it. If not, the next
-call on this connection can wait, and then fail. If you close the connection instead, the
-client can lose your reply.
+If you reply before the end of the HTTP body, your server must then read the rest and drop
+it [for a limited time](https://github.com/dualeai/hpke-http/blob/main/README.md#server-duties),
+or close the connection. aiohttp.web reads the rest for 10 seconds after your handler
+returns, so do not read it yourself. An ASGI app cannot read it: after its reply,
+`receive()` gives `http.disconnect`. If your ASGI server sets no time limit, use a proxy that
+reads the whole request first.
 
 #### Write an SSE reply
 
