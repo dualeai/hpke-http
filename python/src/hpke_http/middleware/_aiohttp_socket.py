@@ -7,7 +7,7 @@ import json as json_module
 from collections.abc import Callable, Coroutine, Generator, Iterable
 from contextlib import AbstractAsyncContextManager, suppress
 from types import TracebackType
-from typing import Any, Generic, Self, TypeVar
+from typing import Any, Self, TypeVar
 
 import aiohttp
 from multidict import CIMultiDict, CIMultiDictProxy
@@ -279,11 +279,29 @@ class HPKEWebSocket:
         await self.close()
 
 
-class AwaitableContext(Generic[_OpenedT]):
-    """A reply or a socket that ``await`` gives, and that ``async with`` also closes, as in aiohttp."""
+class AwaitableContext(Coroutine[Any, Any, _OpenedT]):
+    """A reply or a socket that ``await`` gives, and that ``async with`` also closes, as in aiohttp.
+
+    It is a coroutine too, because ``asyncio.create_task()`` and ``asyncio.TaskGroup`` take nothing else. As with each
+    coroutine, use it one time.
+    """
 
     def __init__(self, coroutine: Coroutine[Any, Any, _OpenedT]) -> None:
         self._coroutine = coroutine
+
+    def send(self, value: Any) -> Any:
+        return self._coroutine.send(value)
+
+    def throw(self, *error: Any) -> Any:
+        try:
+            return self._coroutine.throw(*error)
+        finally:
+            # A cancel comes in here, and its error holds this frame. Without this line, the body of the call stays
+            # until the garbage collector runs: see run_native.
+            del error
+
+    def close(self) -> None:
+        self._coroutine.close()
 
     def __await__(self) -> Generator[Any, None, _OpenedT]:
         return self._coroutine.__await__()

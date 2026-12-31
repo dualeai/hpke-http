@@ -9,13 +9,15 @@ from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
     AsyncIterator,
-    Coroutine,
+    Awaitable,
+    Callable,
     Iterable,
     Mapping,
     Sequence,
 )
 from contextlib import aclosing, asynccontextmanager
 from email.message import Message
+from functools import partial
 from http import HTTPStatus
 from typing import Any, Self, cast
 from urllib.parse import urlencode
@@ -382,6 +384,9 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
     ) -> AwaitableContext[HPKEWebSocket]:
         """Open a protected socket: ``async with client.ws_connect(url) as socket``.
 
+        You can also use it with ``await`` or ``asyncio.create_task()``: then close the
+        socket yourself.
+
         The scheme is ``wss`` or ``https``. ``protocols`` and ``headers``, such
         as ``origin``, go to the app inside. ``open_timeout_s`` limits the time
         after the key GET until the answer of the app. The library does not
@@ -473,7 +478,7 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
         json: object = None,
         timeout: aiohttp.ClientTimeout | None = None,
     ) -> AwaitableContext[HPKEResponse]:
-        """Send one protected request. Use it with ``await`` or ``async with``.
+        """Send one protected request. Use it with ``await``, ``async with``, or ``asyncio.create_task()``.
 
         The URL must be absolute HTTPS, with no credentials in it. ``data`` is bytes,
         text, a form mapping, ``aiohttp.FormData``, or an async iterable of bytes.
@@ -489,10 +494,18 @@ class HPKEClientSession(ClientCore[HPKEEndpoint, str | URL, AwaitableContext[HPK
                 over its limit gives ``limit_exceeded``.
             StateError: If the client or the endpoint is closed, or the reply is SSE.
         """
-        opening = self._open_stream(
-            method, url, params=params, headers=headers, data=data, json=json, timeout=timeout, live=False
+        open_stream = partial(
+            self._open_stream,
+            method,
+            url,
+            params=params,
+            headers=headers,
+            data=data,
+            json=json,
+            timeout=timeout,
+            live=False,
         )
-        return AwaitableContext(_read_finite(opening))
+        return AwaitableContext(_read_finite(open_stream))
 
     async def _open_stream(
         self,
@@ -589,8 +602,10 @@ class HPKEStreamResponse(CheckedReply):
         self.method = method
 
 
-async def _read_finite(opening: Coroutine[Any, Any, HPKEStreamResponse]) -> HPKEResponse:
-    async with aclosing(await opening) as stream:
+async def _read_finite(open_stream: Callable[[], Awaitable[HPKEStreamResponse]]) -> HPKEResponse:
+    # The argument is a function, not a coroutine. Python warns about a coroutine that never starts, so a call that is
+    # cancelled before its start would give a warning.
+    async with aclosing(await open_stream()) as stream:
         if stream.mode == "sse":
             raise StateError("use stream() for an SSE reply")
         return HPKEResponse(

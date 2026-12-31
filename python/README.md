@@ -381,7 +381,8 @@ async with HPKEEndpoint(url, trusted_roots=[root]) as endpoint:
                 result = await response.read()
 ```
 
-The session returns an `HPKEResponse`: it has no live `.content` reader.
+The session returns an `HPKEResponse`: it has no live `.content` reader. As in aiohttp,
+`asyncio.create_task()` and `asyncio.TaskGroup` take a call of the session directly.
 
 For SSE, call `session.stream()` while the session is open:
 
