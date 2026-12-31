@@ -77,7 +77,8 @@ export type ResponsePart =
 export interface Limits {
   /**
    * Body bytes of a finite reply, one SSE event that the server writes, one received message of a socket, or a
-   * request body that the library holds whole: `Client.protect` and `readToEnd`.
+   * request body that the library holds whole: `Client.protect` and `readToEnd`. In a browser, the Fetch function sends
+   * a larger request body as a stream. If the browser cannot do this, the call fails with `request_too_large`.
    */
   readonly maxBodyLength?: number;
 

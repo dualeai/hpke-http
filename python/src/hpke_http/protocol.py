@@ -127,8 +127,9 @@ class Limits:
     request body that the library holds whole: ``Client.protect`` and
     ``read_to_end``. ``max_header_bytes`` and ``max_header_count`` are for all
     fields of one message. ``max_target_len`` is for the authority and the path
-    together, and ``max_request_bytes`` for the clear body of one request. A
-    client or a server refuses a value above its hard maximum: see
+    together, and ``max_request_bytes`` for the clear body of one request: it
+    must be at least one. A client or a server refuses a value above its hard
+    maximum: see
     https://github.com/dualeai/hpke-http/blob/main/PROTOCOL.md#current-engine-limits.
     """
 

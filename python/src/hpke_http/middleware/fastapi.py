@@ -163,6 +163,10 @@ class HPKEMiddleware:
     must have, with no scheme or path, such as ``api.example.test:8443``. Without
     it, they must have those of the outer ``Host`` field.
 
+    ``limits`` are those of this server: give your clients the same. A clear request
+    body over ``max_request_bytes`` gives 400. A whole reply of the app over
+    ``max_body_len`` gives 500, and an SSE event over it cuts the reply.
+
     The middleware closes itself after the app handled the ``lifespan.shutdown``
     event, also if the app fails there. If your ASGI server or your app does not use
     lifespan events, or if you mount this object in another app, call :meth:`close`

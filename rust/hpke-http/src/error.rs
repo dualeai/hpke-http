@@ -13,8 +13,8 @@ pub enum Error {
     /// [`Error::MalformedEnvelope`].
     #[error("invalid configuration")]
     InvalidConfiguration,
-    /// A value from the caller or from the peer is larger than a limit, or one key
-    /// reached its limit of chunks or bytes.
+    /// A value from the caller or from the peer is larger than a limit, a request body is
+    /// longer than its `content-length`, or one key reached its limit of chunks or bytes.
     #[error("limit exceeded")]
     LimitExceeded,
     /// A protected body, a socket message or a key record is cut, has bytes after its end, or

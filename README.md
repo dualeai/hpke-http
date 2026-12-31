@@ -398,7 +398,7 @@ all error types of
 | `replay_rejected`, `invalid_request_time` | Low-level servers: the replay or time check failed. |
 | `unsupported_method` | The app method is not one of the [supported methods](#supported-http-behavior). Write it in capitals. |
 | `invalid_configuration` | A setting, a key file, or a field of the app request is not valid, such as a path with `%2F`. Pass the text of a key file, not its path. The private key and its record or public key must belong together. Check the PSK, its ID, and the limits. |
-| `limit_exceeded` | A message, a field, or an app URL is over a limit. Set compatible limits on both sides. |
+| `limit_exceeded` | A message, a field, or an app URL is over a limit: set compatible limits on both sides. Or a request body is longer than its `Content-Length`. |
 | `state_consumed` | The object is closed or used, another call uses it, or the reader does not fit the reply. |
 | `clock_unavailable`, `entropy_unavailable`, `crypto_failure`, `native_error` | The platform or the native module failed. |
 | `initialization_failed` | TypeScript only: `initialize()` did not complete, or the native module is of another version. Check the WASM asset URL and the CSP. |
