@@ -329,6 +329,11 @@ For an older browser, use an `AbortController` with `setTimeout`.
 Call `close()` on each object that has it when you finish, also on the Fetch function and
 the WebSocket class. A second call has no effect. Do not rely on garbage collection.
 
+If a call ends during its upload, your body stream gets a cancel. A stream from an async
+generator then runs its `finally` block only after its current `await` ends. If that can
+take long, make a `ReadableStream` with a `cancel()` method. If the key GET fails, the call
+neither reads nor cancels your stream.
+
 `close()` clears only the copies of secrets that the library holds: clear your own secret
 `Uint8Array` values after use. JavaScript cannot erase text, such as a private key file:
 keep few copies of it.
