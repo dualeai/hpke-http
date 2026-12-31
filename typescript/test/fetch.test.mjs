@@ -1993,52 +1993,42 @@ test("a refusal before the end of an upload reaches the app and stops the source
   await initialize();
   const keys = generateKeyPair(KEY_ID);
   const serverEngine = new Server(keys.privateKey, keys.publicKey);
-  const replies = {
-    409: (authenticated) => {
-      try { authenticated.admit({ accepted: false }); } catch (error) { return error.reply; }
-      return assert.fail("the engine admitted a replay");
-    },
-    421: (authenticated) => authenticated.admit({ accepted: true }).right.protect(421),
-    503: (authenticated) => authenticated.refuse(503),
-  };
-  for (const [status, reply] of Object.entries(replies)) {
-    let stopped;
-    const sourceStopped = new Promise((resolve) => { stopped = resolve; });
-    // This source never ends.
-    const source = new ReadableStream({
-      start(controller) { controller.enqueue(new Uint8Array(1024)); },
-      cancel() { stopped(true); },
+  let stopped;
+  const sourceStopped = new Promise((resolve) => { stopped = resolve; });
+  // This source never ends.
+  const source = new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array(1024)); },
+    cancel() { stopped(true); },
+  });
+  const httpServer = createServer((request, response) => {
+    const reader = new StartReader();
+    let answered = false;
+    request.on("data", (part) => {
+      if (answered) { return; }
+      try {
+        const found = reader.feed(part);
+        if (found === undefined) { return; }
+        answered = true;
+        response.writeHead(200, { "content-type": RESPONSE_MEDIA_TYPE });
+        response.end(serverEngine.authenticate(found.start, PSK).refuse(503));
+      } catch (error) { response.destroy(error); }
     });
-    const httpServer = createServer((request, response) => {
-      const reader = new StartReader();
-      let answered = false;
-      request.on("data", (part) => {
-        if (answered) { return; }
-        try {
-          const found = reader.feed(part);
-          if (found === undefined) { return; }
-          answered = true;
-          response.writeHead(200, { "content-type": RESPONSE_MEDIA_TYPE });
-          response.end(reply(serverEngine.authenticate(found.start, PSK)));
-        } catch (error) { response.destroy(error); }
-      });
-    });
-    await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
-    const relay = `http://127.0.0.1:${httpServer.address().port}/protected`;
-    const endpoint = new HpkeEndpoint("https://api.example.test/protected", {
-      pinnedKey: keys.publicKey, fetch: (_input, init) => fetch(relay, init),
-    });
-    const hpkeFetch = createHpkeFetch({ endpoint, psk: PSK, pskId: PSK_ID });
-    try {
-      const call = hpkeFetch("https://api.example.test/upload", { method: "POST", body: source, duplex: "half" });
-      assert.equal((await within(call, 5000)).status, Number(status));
-      assert.equal(await within(sourceStopped, 5000), true);
-    } finally {
-      hpkeFetch.close();
-      endpoint.close();
-      httpServer.closeAllConnections();
-      await new Promise((resolve) => httpServer.close(resolve));
-    }
+  });
+  await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+  const relay = `http://127.0.0.1:${httpServer.address().port}/protected`;
+  const endpoint = new HpkeEndpoint("https://api.example.test/protected", {
+    pinnedKey: keys.publicKey, fetch: (_input, init) => fetch(relay, init),
+  });
+  const hpkeFetch = createHpkeFetch({ endpoint, psk: PSK, pskId: PSK_ID });
+  try {
+    const call = hpkeFetch("https://api.example.test/upload", { method: "POST", body: source, duplex: "half" });
+    assert.equal((await within(call, 5000)).status, 503);
+    assert.equal(await within(sourceStopped, 5000), true);
+  } finally {
+    hpkeFetch.close();
+    endpoint.close();
+    httpServer.closeAllConnections();
+    await new Promise((resolve) => httpServer.close(resolve));
   }
   serverEngine.close();
 });

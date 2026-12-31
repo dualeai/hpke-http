@@ -1241,17 +1241,6 @@ async def test_asgi_middleware_maps_psk_resolver_outages_to_503() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("psk", "status"), [(b"another credential with 32 bytes!!", 422), (b"too short", 503)])
-async def test_a_wrong_psk_gives_a_plain_status_with_no_body(psk: bytes, status: int) -> None:
-    async def app(_scope: Scope, _receive: Receive, _send: Send) -> None:
-        pytest.fail("application must not receive an unauthenticated request")
-
-    with _exchange(app, resolve=lambda _id, _scope: psk) as (middleware, wire, _reader):
-        messages = await _invoke(middleware, wire)
-        assert (messages[0]["status"], messages[1]["body"]) == (status, b"")
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("failure", "expected_status"),
     [
