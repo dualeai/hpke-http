@@ -582,6 +582,17 @@ async def test_a_small_call_needs_one_worker_job() -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_unknown_psk_id_needs_no_worker_job() -> None:
+    # Anybody can send such a request, with no PSK.
+    executor = _CountedJobs(max_workers=1)
+    asyncio.get_running_loop().set_default_executor(executor)
+    with _exchange(_no_app, resolve=_unknown_id) as (middleware, wire, _reader):
+        messages = await _invoke(middleware, wire)
+    assert (messages[0]["status"], messages[1]["body"]) == (422, b"")
+    assert executor.jobs == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("held", [b"", b"data: the start of an event, "], ids=["whole", "joined"])
 @pytest.mark.parametrize("wait", ["turn", "lock", "worker"])
 async def test_a_cancel_before_the_seal_of_an_event_breaks_the_reply(
@@ -1302,6 +1313,10 @@ def _source_fails(*_: object) -> NoReturn:
     raise ConnectionError("the source is down")
 
 
+def _unknown_id(*_: object) -> NoReturn:
+    raise LookupError
+
+
 def _gives(answer: object) -> Callable[..., Any]:
     def callback(*_: object) -> object:
         return answer
@@ -1401,12 +1416,13 @@ async def test_the_outer_fields_do_not_show_a_refusal() -> None:
         ({"resolve": _source_fails}, {}, 503, "ERROR", ConnectionError, "PSK callback"),
         ({"resolve": _gives(b"short")}, {}, 503, "ERROR", None, "invalid_credential"),
         ({"resolve": _gives(bytes(48))}, {}, 422, "INFO", None, "authentication_failed"),
+        ({"resolve": _unknown_id}, {}, 422, "INFO", None, "authentication_failed"),
         ({}, {"query_string": b"a=1"}, 400, "INFO", None, "query"),
         ({}, {"method": "PUT"}, 405, "INFO", None, "method"),
         ({}, {"headers": [(b"content-type", b"a/b")] * 2}, 400, "INFO", None, "header fields"),
         ({}, {"headers": [(b"content-type", b"a/b")]}, 415, "INFO", None, "content type"),
     ],
-    ids=["source", "short PSK", "wrong PSK", "query", "method", "fields", "type"],
+    ids=["source", "short PSK", "wrong PSK", "unknown PSK ID", "query", "method", "fields", "type"],
 )
 async def test_a_proxy_and_the_log_have_a_plain_refusal(
     options: dict[str, Any],
@@ -1434,7 +1450,7 @@ async def test_the_log_has_the_refusal_of_a_closed_middleware(caplog: pytest.Log
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("moment", ["start", "callback"])
+@pytest.mark.parametrize("moment", ["start", "callback", "callback for an unknown ID"])
 async def test_a_close_refuses_an_open_call_whose_psk_has_no_check_yet(
     moment: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1442,6 +1458,8 @@ async def test_a_close_refuses_an_open_call_whose_psk_has_no_check_yet(
         # After the close, the app can have closed its PSK source too.
         assert not middleware.closed
         middleware.close()
+        if moment == "callback for an unknown ID":
+            raise LookupError
         return PSK
 
     with _exchange(_no_app, resolve=resolve) as (middleware, wire, _reader):
@@ -1510,10 +1528,6 @@ async def test_no_frame_of_a_logged_error_holds_the_psk(
     text = "".join(traceback.TracebackException(kind, error, trace, capture_locals=True).format())
     assert "scope = " in text
     assert repr(PSK) not in text
-
-
-def _unknown_id(*_: object) -> NoReturn:
-    raise LookupError
 
 
 @pytest.mark.asyncio
