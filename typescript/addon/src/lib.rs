@@ -1,7 +1,7 @@
 //! Private Node-API boundary. The WASM module in `typescript/native` describes each
 //! function.
 //!
-//! The two have the same functions and errors.
+//! The two have the same functions and errors, but only this one has `seed_random`.
 //! `free` drops the content now, because JavaScript frees the object later.
 
 // Only the macros of napi and the `Uint8Array` conversion below have unsafe code.
@@ -17,13 +17,15 @@
 mod boundary;
 mod socket;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use boundary::{
     Fault, PartData, consumed_error, key_pairs, limits, parse_headers, read, request_head,
     serialize_headers, socket_head, text, unix_seconds,
 };
 use hpke_http as engine;
 use napi::{
-    Env,
+    Env, Task,
     bindgen_prelude::{Either, ToNapiValue, Uint8ArraySlice, Undefined},
     sys,
 };
@@ -85,6 +87,35 @@ fn take<T>(value: &mut Option<T>) -> Result<T> {
 #[napi]
 pub fn facts() -> String {
     boundary::facts()
+}
+
+/// Ask AWS-LC for one random byte, and drop it. The first call in a process waits about 20 ms for CPU jitter
+/// (`tree_drbg_jitter_entropy.c`): a thread of the pool of Node.js waits here, so that the first request does not.
+struct SeedRandom;
+
+impl Task for SeedRandom {
+    type Output = ();
+    type JsValue = ();
+
+    fn compute(&mut self) -> Result<()> {
+        // The first request asks again, and reports an error.
+        let _ = aws_lc_rs::rand::fill(&mut [0]);
+        Ok(())
+    }
+
+    fn resolve(&mut self, _env: Env, (): ()) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Start `SeedRandom`, one time for each process. Only a client needs it: a server takes no random bytes from AWS-LC.
+#[napi]
+pub fn seed_random(env: Env) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !STARTED.swap(true, Ordering::Relaxed) {
+        // Without the task, the first request waits.
+        let _ = env.spawn(SeedRandom);
+    }
 }
 
 #[napi]

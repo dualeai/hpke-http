@@ -214,8 +214,11 @@ export function stateError(): HpkeError {
   return new HpkeError("state_consumed", "the object is closed or already used");
 }
 
-/** What the WASM module and the Node add-on both have. */
-type NativeModule = Omit<typeof Native, "__napiBindingTarget">;
+/**
+ * What the WASM module and the Node add-on both have. Only the add-on has `seedRandom`: a client calls it early, so
+ * that its first request does not wait for the random source. See `seed_random` in `addon/src/lib.rs`.
+ */
+type NativeModule = Omit<typeof Native, "__napiBindingTarget" | "seedRandom"> & { seedRandom?(): void };
 
 /** Values of the Rust engine, see `facts` in `boundary.rs`. */
 interface Facts {
@@ -405,12 +408,15 @@ export class ServerKey {
    */
   public static pinned(publicKey: string): ServerKey {
     const module = requireNative();
+    module.seedRandom?.();
     return new ServerKey(callNative(() => module.ServerKey.pinned(text(publicKey, "publicKey"))));
   }
 }
 
 function nativeRoots(module: NativeModule, trustedRoots: readonly string[]): Native.TrustedRoots {
   const roots = textList(trustedRoots, "trustedRoots");
+  // Each client that has no pinned key comes here before its key GET, and a server never does.
+  module.seedRandom?.();
   return callNative(() => new module.TrustedRoots(roots));
 }
 
