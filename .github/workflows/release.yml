@@ -93,13 +93,19 @@ jobs:
           retention-days: 30
 
   build-python-wheels:
-    name: Python wheel / ${{ matrix.name }}
+    name: Python wheel / ${{ matrix.name }} / ${{ matrix.python }}
     needs: build-base
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      PYTHON_VERSION: ${{ matrix.python }}  # in place of the version of the workflow
     strategy:
       fail-fast: false
       matrix:
+        name: [linux-x86_64, linux-aarch64, macos-universal2]
+        # The abi3 wheel of the lowest version is for all later ones too. Free-threaded Python cannot load it, and
+        # needs a wheel for each version. PyO3 has no support for 3.13t.
+        python: ["3.11", "3.14t"]
         include:
           - name: linux-x86_64
             os: ubuntu-24.04
@@ -132,7 +138,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           target: ${{ matrix.rust-targets }}
-          cache-key: wheel-${{ matrix.name }}
+          cache-key: wheel-${{ matrix.name }}-${{ matrix.python }}
 
       - name: Write the tag version into the packages
         run: make set-version
@@ -161,7 +167,7 @@ jobs:
       - name: Upload the tested platform wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: python-wheel-${{ matrix.name }}-${{ github.sha }}
+          name: python-wheel-${{ matrix.name }}-${{ matrix.python }}-${{ github.sha }}
           path: dist/*.whl
           if-no-files-found: error
           overwrite: true

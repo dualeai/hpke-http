@@ -48,6 +48,9 @@ PyPy. Wheels cover Linux x86-64 and AArch64 with glibc 2.28 or newer
 (`manylinux_2_28`), and macOS universal2. Other Linux and macOS targets build from
 source, with Rust 1.100 or newer and a C compiler.
 
+The package also supports free-threaded CPython 3.14, but no other free-threaded version.
+It has wheels for the same targets.
+
 The clients and the middleware run on asyncio only, not on trio.
 
 ## App URLs and the endpoint

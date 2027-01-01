@@ -90,6 +90,7 @@ impl From<Refused> for PyErr {
 /// One state for a `frozen` class. The lock is held only to move a `Slot`: no Python code, no
 /// `py.detach`, no engine code and no drop of the state run under it. So it cannot deadlock with the
 /// GIL, and no panic can poison it. `close` from any thread never waits for a call and never fails.
+/// On free-threaded Python, only this lock keeps two threads apart.
 struct Shared<T> {
     slot: Mutex<Slot<T>>,
 }
@@ -776,6 +777,7 @@ const KEEP_GIL_LEN: usize = 16 * 1024;
 /// A Python thread that computes takes a free GIL at once, and gives it back only after the switch interval of 5 ms.
 /// The loop would wait that long for each SSE event. Other threads release the GIL for short work too: a worker that
 /// seals many events must let the loop run, and threads must be able to seal at the same time.
+/// Free-threaded Python has no GIL to wait for, so there the rule changes almost nothing.
 /// Source: <https://docs.python.org/3/library/sys.html#sys.setswitchinterval>
 fn run_engine<R: Send>(py: Python<'_>, len: usize, work: impl FnOnce() -> R + Send) -> R {
     if len <= KEEP_GIL_LEN && runs_event_loop(py).unwrap_or(false) {
@@ -889,6 +891,9 @@ fn continuation_consumed() -> PyErr {
     PyRuntimeError::new_err("the object is closed or already used")
 }
 
+// PyO3 tells free-threaded Python that a module works without the GIL, unless it has `gil_used = true`. Here that is
+// true: no method changes a `Client` or a `Server`, and each object with a state that changes has the lock of `Shared`.
+// Source: <https://pyo3.rs/v0.30.1/free-threading.html>
 #[pymodule]
 #[pyo3(name = "_native")]
 fn native_module(module: &Bound<'_, PyModule>) -> PyResult<()> {

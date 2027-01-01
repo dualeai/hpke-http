@@ -139,7 +139,7 @@ version 6 cannot talk to it.
 | Package | Supported runtime |
 | --- | --- |
 | Rust | Rust 1.100 or newer, and a C compiler. For `wasm32`, follow the [build notes](https://docs.rs/hpke-http/6/hpke_http/#c-code-and-aws-lc). Do not build a client with the `fips` feature of `aws-lc-rs`. |
-| Python | CPython 3.11–3.14 on Linux and macOS; see [platform and wheel support](https://github.com/dualeai/hpke-http/blob/main/python/README.md#runtime-support) |
+| Python | CPython 3.11–3.14 on Linux and macOS, also free-threaded 3.14; see [platform and wheel support](https://github.com/dualeai/hpke-http/blob/main/python/README.md#runtime-support) |
 | TypeScript | Node.js 24 and 26 on Linux and macOS, Bun 1.5 on Linux (glibc) and macOS, and browsers; see [browser requirements and entry points](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#runtime-support) |
 
 ## App URLs and the endpoint
