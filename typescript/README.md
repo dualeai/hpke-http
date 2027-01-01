@@ -518,7 +518,8 @@ const server = new Server(bPrivateKey, bKeyRecord, {}, [[aPrivateKey, aKeyRecord
 
 ### Receive a large body
 
-1. Pass each part of the HTTP body to `startReader.feed()` until it returns the start.
+1. Pass each part of the HTTP body to `startReader.feed()` until it returns the start. If the
+   body ends before that, call `startReader.finish()`: a short request gives it only there.
 2. Call `authenticate` and `admit`, and check the target, as in the example. You can
    refuse the request now, before the end of the upload.
 3. Loop over `reader.feed(rest)`, then over `reader.feed(part)` for each later part. Put

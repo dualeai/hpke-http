@@ -38,7 +38,8 @@
 //!
 //! The server:
 //!
-//! 1. [`StartReader`] reads the start of the request from body parts of any size.
+//! 1. [`StartReader`] reads the start of the request from body parts of any size. If the body ends before
+//!    [`StartReader::feed`] gives the start, call [`StartReader::finish`]: a short request gives it only there.
 //! 2. [`Server::authenticate`] checks it with the PSK that you find with [`RequestStart::psk_id`].
 //! 3. Reserve [`Authenticated::replay_id`] in your replay store, and give the answer to
 //!    [`Authenticated::admit`]. If the store fails, call [`Authenticated::refuse`] with 503. No clear
