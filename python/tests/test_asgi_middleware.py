@@ -12,7 +12,7 @@ import threading
 import time
 import traceback
 import weakref
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Awaitable, Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -1788,6 +1788,41 @@ async def test_the_middleware_closes_after_the_app_handled_the_shutdown(*, app_f
     assert read_reply(reader, during[1]["body"]).body == b"x"
     assert after[0]["status"] == 503
     assert sent == ["lifespan.startup.complete", "lifespan.shutdown.complete"][: 1 if app_fails else 2]
+
+
+@pytest.mark.asyncio
+async def test_the_middleware_closes_after_the_shutdown_of_the_last_worker() -> None:
+    # A reload of Granian on free-threaded Python does this: see _run_lifespan.
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            await _reply_of(200, b"x-logical", b"yes")(scope, receive, send)
+            return
+        while (kind := (await receive())["type"]) != "lifespan.shutdown":
+            await send({"type": f"{kind}.complete"})
+        await send({"type": f"{kind}.complete"})
+
+    async def start_worker() -> Callable[[], Awaitable[None]]:
+        """Start one lifespan, and return the function that stops it."""
+        events: asyncio.Queue[Message] = asyncio.Queue()
+        replies: asyncio.Queue[Message] = asyncio.Queue()
+        lifespan = asyncio.ensure_future(middleware({"type": "lifespan"}, events.get, replies.put))
+        events.put_nowait({"type": "lifespan.startup"})
+        assert await replies.get() == {"type": "lifespan.startup.complete"}
+
+        async def stop() -> None:
+            events.put_nowait({"type": "lifespan.shutdown"})
+            await lifespan
+
+        return stop
+
+    with _exchange(app) as (middleware, wire, reader):
+        stop_old, stop_new = await start_worker(), await start_worker()
+        await stop_old()
+        messages = await _invoke(middleware, wire)
+        assert messages[0]["status"] == 200
+        assert read_reply(reader, messages[1]["body"]).body == b"x"
+        await stop_new()
+        assert (await _invoke(middleware, wire))[0]["status"] == 503
 
 
 @pytest.mark.asyncio

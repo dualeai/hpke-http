@@ -230,7 +230,9 @@ Rules for your app:
   such as `scope["session"]`, for a protected call too. The clients [keep no
   cookies](https://github.com/dualeai/hpke-http/blob/main/README.md#supported-http-behavior):
   use a bearer token in place of a session cookie.
-- Shutdown: the middleware closes itself after your app handled the lifespan shutdown. Call
+- Shutdown: the middleware closes itself after your app handled the lifespan shutdown. If the
+  workers of your server are threads that share `protected_app`, as with Granian on
+  free-threaded Python, it closes after the shutdown of the last one. Call
   `protected_app.close()` after the last call if your server or your app does not use lifespan
   events, or if you mount `protected_app` in another app. The endpoint then refuses each new
   call, and each open call whose PSK it did not check yet. The other open calls go on.
