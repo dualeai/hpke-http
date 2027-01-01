@@ -36,7 +36,8 @@ PYTHON_WHEEL_ARGS = --release --locked --compatibility pypi --out $(PYTHON_WHEEL
 	package-typescript print-maturin-version print-python-wheel-args set-version \
 	smoke-python-sdist smoke-python-wheel \
 	smoke-typescript test test-func \
-	test-python test-rust test-static test-typescript upgrade
+	test-python test-rust test-rust-func test-rust-static test-static \
+	test-typescript upgrade
 
 # Write the version of the pushed tag, such as v6.0.0, into the packages. The repository holds 0.1.0.
 # maturin takes the Python version from Cargo.toml.
@@ -111,20 +112,26 @@ benchmark-typescript:
 
 test: test-rust test-python test-typescript
 
-test-rust:
+test-rust: test-rust-static test-rust-func
+
+test-rust-static:
 	cargo fmt --all -- --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --package hpke-http
+
+test-rust-func:
 	cargo test --locked --workspace --all-targets
 	cargo test --locked --doc --package hpke-http
-	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --package hpke-http
 
 test-python: test-static test-func
 
+# These checks read only the source, so they do not build the binding.
 test-static:
-	cd $(PYTHON_DIR) && uv run $(UV_RUN_FLAGS) ruff format --check .
-	cd $(PYTHON_DIR) && uv run $(UV_RUN_FLAGS) ruff check .
-	cd $(PYTHON_DIR) && uv run $(UV_RUN_FLAGS) pyright .
-	cd $(PYTHON_DIR) && uv run $(UV_RUN_FLAGS) -m vulture .
+	cd $(PYTHON_DIR) && uv sync $(UV_RUN_FLAGS) --inexact --no-install-project
+	cd $(PYTHON_DIR) && uv run --no-sync ruff format --check .
+	cd $(PYTHON_DIR) && uv run --no-sync ruff check .
+	cd $(PYTHON_DIR) && uv run --no-sync pyright .
+	cd $(PYTHON_DIR) && uv run --no-sync -m vulture .
 
 test-func: build-python
 	cd $(PYTHON_DIR) && uv run $(UV_RUN_FLAGS) pytest tests/

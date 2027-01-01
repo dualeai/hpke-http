@@ -528,7 +528,7 @@ fetches it, and a quantum computer could break its key exchange.
 
 You need:
 
-- A C compiler, `uv`, Node.js 24, and `yq` (mikefarah, version 4).
+- A C compiler, `uv`, Node.js 24 or 26, and `yq` (mikefarah, version 4).
 - Chrome or Chromium. Set `CHROME_BIN` if it is not in a standard path.
 - Rust from `rustup`, ahead of other Rust tools on your `PATH`.
 - For the WASM build of zstd: a clang with the `wasm32` target, and the `llvm-ar`
@@ -549,6 +549,8 @@ make test
 | `test-rust`, `test-python`, `test-typescript` | Check one language |
 | `package` | Write the crate to `target/package/`, and the other packages to `artifacts/` |
 | `smoke-python-wheel`, `smoke-python-sdist`, `smoke-typescript` | Check a package |
+
+To use another Python, set `UV_PYTHON`: for example, `UV_PYTHON=3.14t make test-python`.
 
 CI sets up each tool with an action in `.github/actions/`. The versions stand in the matrix or
 the `env` of each workflow, and the one of Rust in `rust-toolchain.toml`. Without a version,
