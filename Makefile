@@ -151,9 +151,10 @@ print-maturin-version:
 	$(call need,MATURIN_VERSION)
 	@printf '%s\n' '$(MATURIN_VERSION)'
 
+# Without --interpreter, maturin builds the abi3 wheel also on free-threaded Python, which cannot load it.
 package-python-wheel:
 	mkdir -p "$(PYTHON_WHEEL_OUT)"
-	uv run --project $(PYTHON_DIR) $(UV_RUN_FLAGS) maturin build $(PYTHON_WHEEL_ARGS)
+	uv run --project $(PYTHON_DIR) $(UV_RUN_FLAGS) maturin build $(PYTHON_WHEEL_ARGS) --interpreter python
 
 package-python-sdist:
 	mkdir -p "$(ARTIFACT_DIR)/python"
