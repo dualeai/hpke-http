@@ -550,6 +550,9 @@ make test
 | `package` | Write the crate to `target/package/`, and the other packages to `artifacts/` |
 | `smoke-python-wheel`, `smoke-python-sdist`, `smoke-typescript` | Check a package |
 
+The guides, `PROTOCOL.md`, and the TypeScript code repeat some values of the engine, such as
+limits, times, and error codes. If you change one, search for it in all of them.
+
 ### Repository layout
 
 ```text

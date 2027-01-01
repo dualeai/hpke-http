@@ -1,6 +1,9 @@
 import { Client, HpkeError, ServerKey, checkTrustedRoots, checkedBytes, maximumBodyLength, normalizeLimits, ownedBytes, requireFacts, stateError } from "./index.js";
 import type { Header, Limits, Method, RequestHead, Response, ResponsePart, ResponseReader } from "./index.js";
 
+// Copies of the engine, because `createHpkeFetch` works before `initialize()`. The browser test calls the Python server,
+// so it fails if a copy is wrong. The same is true for `SOCKET_PROTOCOL` in websocket.ts.
+
 /** Media type of the outer POST. */
 export const REQUEST_MEDIA_TYPE = "message/vnd.dualeai.hpke-http-req";
 
