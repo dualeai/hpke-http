@@ -48,6 +48,9 @@ PyPy. Wheels cover Linux x86-64 and AArch64 with glibc 2.28 or newer
 (`manylinux_2_28`), and macOS universal2. Other Linux and macOS targets build from
 source, with Rust 1.100 or newer and a C compiler.
 
+The package also supports free-threaded CPython 3.14, but no other free-threaded version.
+It has wheels for the same targets.
+
 The clients and the middleware run on asyncio only, not on trio.
 
 ## App URLs and the endpoint
@@ -230,7 +233,9 @@ Rules for your app:
   such as `scope["session"]`, for a protected call too. The clients [keep no
   cookies](https://github.com/dualeai/hpke-http/blob/main/README.md#supported-http-behavior):
   use a bearer token in place of a session cookie.
-- Shutdown: the middleware closes itself after your app handled the lifespan shutdown. Call
+- Shutdown: the middleware closes itself after your app handled the lifespan shutdown. If the
+  workers of your server are threads that share `protected_app`, as with Granian on
+  free-threaded Python, it closes after the shutdown of the last one. Call
   `protected_app.close()` after the last call if your server or your app does not use lifespan
   events, or if you mount `protected_app` in another app. The endpoint then refuses each new
   call, and each open call whose PSK it did not check yet. The other open calls go on.
@@ -302,6 +307,9 @@ uvicorn service:protected_app --ws-max-size 67485 --ws-per-message-deflate false
   route gets code 1006, and the ASGI server can keep the connection until the client leaves.
 - `max_body_len` limits each message of the client. A longer one ends the socket with
   code 1009.
+- If many messages wait, your route can take a lot of them before another task runs. If it
+  computes for each one, call `await asyncio.sleep(0)` after each. Without this, the replies
+  of the route, the other calls, and a cancel must wait.
 - The two callbacks run once for each socket, with its outer WebSocket scope.
 - A proxy must pass WebSockets on `transport_path`. Set its idle timeout to more than 20
   seconds: each side sends a ping after 20 quiet seconds.
@@ -698,7 +706,8 @@ async def handle_post(body):
 
 #### Receive a large body
 
-1. Pass each part of the HTTP body to `StartReader.feed()` until it gives the start.
+1. Pass each part of the HTTP body to `StartReader.feed()` until it gives the start. If the
+   body ends before that, call `StartReader.finish()`: a short request gives it only there.
 2. Call `authenticate()` and `admit()`, and check the target, as in the example. You can
    refuse the request now, before the end of the upload.
 3. Loop over `reader.feed()` with the bytes that are left, and then with each later part.

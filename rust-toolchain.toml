@@ -1,4 +1,4 @@
-# The one place of the toolchain: rustup, the workflows and maturin-action read it.
+# The one place of the pinned toolchain: rustup, .github/actions/setup-rust and maturin-action read it.
 [toolchain]
 channel = "1.100.1"
 profile = "minimal"

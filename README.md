@@ -139,7 +139,7 @@ version 6 cannot talk to it.
 | Package | Supported runtime |
 | --- | --- |
 | Rust | Rust 1.100 or newer, and a C compiler. For `wasm32`, follow the [build notes](https://docs.rs/hpke-http/6/hpke_http/#c-code-and-aws-lc). Do not build a client with the `fips` feature of `aws-lc-rs`. |
-| Python | CPython 3.11–3.14 on Linux and macOS; see [platform and wheel support](https://github.com/dualeai/hpke-http/blob/main/python/README.md#runtime-support) |
+| Python | CPython 3.11–3.14 on Linux and macOS, also free-threaded 3.14; see [platform and wheel support](https://github.com/dualeai/hpke-http/blob/main/python/README.md#runtime-support) |
 | TypeScript | Node.js 24 and 26 on Linux and macOS, Bun 1.5 on Linux (glibc) and macOS, and browsers; see [browser requirements and entry points](https://github.com/dualeai/hpke-http/blob/main/typescript/README.md#runtime-support) |
 
 ## App URLs and the endpoint
@@ -528,7 +528,7 @@ fetches it, and a quantum computer could break its key exchange.
 
 You need:
 
-- A C compiler, `uv`, Node.js 24, and `yq` (mikefarah, version 4).
+- A C compiler, `uv`, Node.js 24 or 26, and `yq` (mikefarah, version 4).
 - Chrome or Chromium. Set `CHROME_BIN` if it is not in a standard path.
 - Rust from `rustup`, ahead of other Rust tools on your `PATH`.
 - For the WASM build of zstd: a clang with the `wasm32` target, and the `llvm-ar`
@@ -550,12 +550,22 @@ make test
 | `package` | Write the crate to `target/package/`, and the other packages to `artifacts/` |
 | `smoke-python-wheel`, `smoke-python-sdist`, `smoke-typescript` | Check a package |
 
+To use another Python, set `UV_PYTHON`: for example, `UV_PYTHON=3.14t make test-python`.
+
+CI sets up each tool with an action in `.github/actions/`. The versions stand in the matrix or
+the `env` of each workflow, and the one of Rust in `rust-toolchain.toml`. Without a version,
+Python and Node.js get the lowest one that we support.
+
+The guides, `PROTOCOL.md`, and the TypeScript code repeat some values of the engine, such as
+limits, times, and error codes. If you change one, search for it in all of them.
+
 ### Repository layout
 
 ```text
 rust/hpke-http/      protocol engine, tests, and test vectors
 python/              Python API, PyO3 binding, and HTTP and WebSocket adapters
 typescript/          TypeScript API, Node.js add-on, WASM binding, and Fetch and WebSocket adapters
+.github/actions/     setup of each tool in CI
 ```
 
 ## Security

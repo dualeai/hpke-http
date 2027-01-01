@@ -109,6 +109,8 @@ export interface KeyPair {
   readonly publicKey: string;
 }
 
+// The codes of the engine come as text, so the compiler cannot check them. If rust/hpke-http/src/error.rs gets a new
+// code, add it here and to the table.
 /**
  * Each failure code of this package. See the
  * {@link https://github.com/dualeai/hpke-http/blob/main/README.md#error-codes | table of error codes}.

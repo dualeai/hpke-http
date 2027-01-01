@@ -1,0 +1,49 @@
+name: Set up Chrome
+description: Install one exact Chrome on Ubuntu for the browser tests, in place of the one of the runner image.
+
+inputs:
+  version:
+    description: Exact version of https://googlechromelabs.github.io/chrome-for-testing/, such as `159.0.8154.112`.
+    required: true
+  cache-scope:
+    description: Part of the cache key. It is `main` on the main branch, and `develop` on each other ref.
+    default: ${{ github.ref_name == 'main' && 'main' || 'develop' }}
+
+runs:
+  using: composite
+  steps:
+    - id: cache
+      if: github.ref_type != 'tag' # See setup-rust.
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/chrome
+        key: chrome-${{ inputs.cache-scope }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
+
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        PLATFORM: ${{ runner.arch == 'ARM64' && 'linux-arm64' || 'linux64' }}
+      run: |
+        curl -fsSLo "$RUNNER_TEMP/chrome.zip" \
+          "https://storage.googleapis.com/chrome-for-testing-public/$VERSION/$PLATFORM/chrome-$PLATFORM.zip"
+        unzip -q "$RUNNER_TEMP/chrome.zip" -d "$RUNNER_TEMP"
+        mkdir -p ~/.cache
+        mv "$RUNNER_TEMP/chrome-$PLATFORM" ~/.cache/chrome
+
+    # deb.deps is the list of the libraries that this Chrome needs. The ARM image does not have all of them.
+    - shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get satisfy -qy --no-install-recommends "$(paste -sd, ~/.cache/chrome/deb.deps)"
+
+    # Chrome needs a sandbox. Ubuntu 24.04 gives it only to a program with an AppArmor profile, and this one has none.
+    # Source: https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md
+    - shell: bash
+      run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+    # The tests take CHROME_BIN before each other Chrome.
+    - shell: bash
+      run: |
+        ~/.cache/chrome/chrome --version
+        echo "CHROME_BIN=$HOME/.cache/chrome/chrome" >> "$GITHUB_ENV"

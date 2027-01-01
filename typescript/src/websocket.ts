@@ -6,6 +6,7 @@ import type { SocketEvent, SocketHead, SocketOpening, SocketReader, SocketWriter
 /** Subprotocol of the outer WebSocket. */
 export const SOCKET_PROTOCOL = "hpke-http-6";
 
+// A copy of the engine. No test compares it: if it changes in rust/hpke-http/src/socket.rs, change it here too.
 /** Largest outer message of a client in bytes. Set it as the message limit of the WebSocket server that you use. */
 export const MAX_CLIENT_MESSAGE = 67_485;
 

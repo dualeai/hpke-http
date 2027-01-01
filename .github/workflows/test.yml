@@ -16,60 +16,162 @@ permissions:
   contents: read
 
 env:
-  PYTHON_VERSION: "3.11"
-  NODE_VERSION: "24"
+  CHROME_VERSION: "159.0.8154.112" # Change it in release.yml too.
 
 jobs:
-  core-and-bindings:
-    name: Rust + Python + TypeScript
+  # A new stable Rust has new lints, so these checks run on the pinned one only.
+  rust-static:
+    name: Rust static checks and crate
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out the candidate source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Check the format, the lints and the documentation
+        run: make test-rust-static
+
+      - name: Build the crate
+        run: make package-rust
+
+  rust:
+    name: Rust ${{ matrix.version || 'pinned' }}, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        version: ["", stable]
+
+    steps:
+      - name: Check out the candidate source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          version: ${{ matrix.version }}
+
+      - name: Test
+        run: make test-rust-func
+
+  python-static:
+    name: Python static checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
     steps:
       - name: Check out the candidate source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Set up Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        uses: ./.github/actions/setup-python
+
+      - name: Check the format, the lints, the types and unused code
+        run: make test-static
+
+  python:
+    name: Python ${{ matrix.version }}, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        version: ["3.11", "3.12", "3.13", "3.14", "3.14t"]
+
+    steps:
+      - name: Check out the candidate source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Set up Python
+        uses: ./.github/actions/setup-python
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
+          version: ${{ matrix.version }}
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
 
-      - name: Set up Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      - name: Build the binding and test
+        run: make test-func
+
+  python-packages:
+    name: Python packages, ${{ matrix.version }}, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        # The two kinds of wheel in a release: one for 3.11 and later, and one for free-threaded 3.14.
+        version: ["3.11", "3.14t"]
+
+    steps:
+      - name: Check out the candidate source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Set up Python
+        uses: ./.github/actions/setup-python
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: typescript/package-lock.json
+          version: ${{ matrix.version }}
 
-      - name: Set up the pinned Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
 
-      - name: Install pinned build tools and dependencies
-        run: make install-ci
+      - name: Build the wheel and the source distribution
+        run: make package-python-wheel package-python-sdist check-python-package
 
-      - name: Verify the Rust core and boundary crates
-        run: make test-rust package-rust
-
-      - name: Build and verify the Python binding
-        run: make test-python
-
-      - name: Build and verify the TypeScript package
-        run: make test-typescript
-
-      - name: Build the distributable Python and npm artifacts
-        run: make package-python-wheel package-python-sdist package-typescript check-python-package
-
-      - name: Smoke-test the exact Python wheel
+      - name: Smoke-test the exact wheel
         run: make smoke-python-wheel
 
-      - name: Smoke-test the exact Python source distribution
+      - name: Smoke-test the exact source distribution
         run: make smoke-python-sdist
 
-      - name: Smoke-test the exact npm tarball
-        run: make smoke-typescript
+  # node-addon.yml tests Bun, macOS and Alpine.
+  typescript:
+    name: TypeScript, Node.js ${{ matrix.version }}, ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        version: ["24", "26"]
+
+    steps:
+      - name: Check out the candidate source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Set up Node.js
+        uses: ./.github/actions/setup-node
+        with:
+          version: ${{ matrix.version }}
+
+      - name: Set up Python
+        uses: ./.github/actions/setup-python
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Set up Chrome
+        uses: ./.github/actions/setup-chrome
+        with:
+          version: ${{ env.CHROME_VERSION }}
+
+      - name: Install pinned build tools and dependencies
+        run: make install-wasm-bindgen install-ci-npm install-deps-typescript
+
+      # The browser test calls the Python server.
+      - name: Build the package and test on Node.js and in Chrome
+        run: make build-python test-typescript
+
+      - name: Build and smoke-test the npm tarball
+        run: make package-typescript smoke-typescript
 
   node-addon:
     name: Node add-on

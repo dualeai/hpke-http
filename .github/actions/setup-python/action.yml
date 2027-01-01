@@ -1,0 +1,23 @@
+name: Set up Python
+description: Install uv, and a Python with it. Each later uv command uses this Python.
+
+inputs:
+  version:
+    description: Python version, such as `3.14` or `3.14t`. The default is the lowest one that we support.
+    default: "3.11"
+  cache-scope:
+    description: Part of the cache key. It is `main` on the main branch, and `develop` on each other ref.
+    default: ${{ github.ref_name == 'main' && 'main' || 'develop' }}
+
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      with:
+        python-version: ${{ inputs.version }}
+        enable-cache: ${{ github.ref_type != 'tag' }} # See setup-rust.
+        cache-suffix: ${{ inputs.cache-scope }}
+
+    # uv downloads a missing Python by itself. But maturin-action looks for a command such as `python3.14t`.
+    - shell: bash
+      run: uv python install "$UV_PYTHON"

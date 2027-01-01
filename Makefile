@@ -3,7 +3,8 @@ TYPESCRIPT_DIR := typescript
 ARTIFACT_DIR ?= artifacts
 # These versions follow the manifest or the lock file that the build uses. The recipes that use one fail if it is empty.
 # jq reads JSON and yq (mikefarah, version 4) reads TOML. The GitHub runner images have both.
-PYTHON_VERSION ?= $(shell yq -p toml -o tsv '.project.requires-python | sub("^>=", "")' $(PYTHON_DIR)/pyproject.toml)
+# uv uses the Python of UV_PYTHON, which .github/actions/setup-python sets. Without it, this is the lowest version.
+PYTHON_VERSION ?= $(or $(UV_PYTHON),$(shell yq -p toml -o tsv '.project.requires-python | sub("^>=", "")' $(PYTHON_DIR)/pyproject.toml))
 NPM_VERSION = $(shell jq -r '.packageManager | ltrimstr("npm@")' $(TYPESCRIPT_DIR)/package.json)
 WASM_BINDGEN_VERSION = $(shell yq -p toml -o tsv '.dependencies.wasm-bindgen | sub("^=", "")' $(TYPESCRIPT_DIR)/native/Cargo.toml)
 MATURIN_VERSION = $(shell yq -p toml -o tsv '.package[] | select(.name == "maturin") | "v" + .version' $(PYTHON_DIR)/uv.lock)
@@ -18,8 +19,6 @@ PYTHON_WHEEL_OUT ?= $(ARTIFACT_DIR)/python
 PYTHON_WHEEL_INPUT ?= $(ARTIFACT_DIR)/python/*.whl
 PYTHON_SMOKE_DIR ?= .artifact-smoke/python
 NPM_SMOKE_DIR ?= .artifact-smoke/npm
-PLATFORM_WHEEL_DIR ?= dist
-PLATFORM_PYTHON ?= python
 # GitHub Actions sets CI=true. Local Python commands may update uv.lock.
 UV_RUN_FLAGS ?= $(if $(filter true 1,$(CI)),--frozen --all-extras,--all-extras)
 
@@ -35,9 +34,10 @@ PYTHON_WHEEL_ARGS = --release --locked --compatibility pypi --out $(PYTHON_WHEEL
 	install-wasm-bindgen install-zigbuild lint \
 	package package-python-sdist package-python-wheel package-rust \
 	package-typescript print-maturin-version print-python-wheel-args set-version \
-	smoke-python-platform-wheel smoke-python-sdist smoke-python-wheel \
+	smoke-python-sdist smoke-python-wheel \
 	smoke-typescript test test-func \
-	test-python test-rust test-static test-typescript upgrade
+	test-python test-rust test-rust-func test-rust-static test-static \
+	test-typescript upgrade
 
 # Write the version of the pushed tag, such as v6.0.0, into the packages. The repository holds 0.1.0.
 # maturin takes the Python version from Cargo.toml.
@@ -112,20 +112,26 @@ benchmark-typescript:
 
 test: test-rust test-python test-typescript
 
-test-rust:
+test-rust: test-rust-static test-rust-func
+
+test-rust-static:
 	cargo fmt --all -- --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --package hpke-http
+
+test-rust-func:
 	cargo test --locked --workspace --all-targets
 	cargo test --locked --doc --package hpke-http
-	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --package hpke-http
 
 test-python: test-static test-func
 
+# These checks read only the source, so they do not build the binding.
 test-static:
-	cd $(PYTHON_DIR) && uv run $(UV_RUN_FLAGS) ruff format --check .
-	cd $(PYTHON_DIR) && uv run $(UV_RUN_FLAGS) ruff check .
-	cd $(PYTHON_DIR) && uv run $(UV_RUN_FLAGS) pyright .
-	cd $(PYTHON_DIR) && uv run $(UV_RUN_FLAGS) -m vulture .
+	cd $(PYTHON_DIR) && uv sync $(UV_RUN_FLAGS) --inexact --no-install-project
+	cd $(PYTHON_DIR) && uv run --no-sync ruff format --check .
+	cd $(PYTHON_DIR) && uv run --no-sync ruff check .
+	cd $(PYTHON_DIR) && uv run --no-sync pyright .
+	cd $(PYTHON_DIR) && uv run --no-sync -m vulture .
 
 test-func: build-python
 	cd $(PYTHON_DIR) && uv run $(UV_RUN_FLAGS) pytest tests/
@@ -145,9 +151,10 @@ print-maturin-version:
 	$(call need,MATURIN_VERSION)
 	@printf '%s\n' '$(MATURIN_VERSION)'
 
+# Without --interpreter, maturin builds the abi3 wheel also on free-threaded Python, which cannot load it.
 package-python-wheel:
 	mkdir -p "$(PYTHON_WHEEL_OUT)"
-	uv run --project $(PYTHON_DIR) $(UV_RUN_FLAGS) maturin build $(PYTHON_WHEEL_ARGS)
+	uv run --project $(PYTHON_DIR) $(UV_RUN_FLAGS) maturin build $(PYTHON_WHEEL_ARGS) --interpreter python
 
 package-python-sdist:
 	mkdir -p "$(ARTIFACT_DIR)/python"
@@ -169,11 +176,6 @@ smoke-python-wheel:
 		uv pip install --python $(PYTHON_SMOKE_DIR)/bin/python \
 		"$$1[fastapi,aiohttp,httpx2]"
 	$(PYTHON_SMOKE_DIR)/bin/python $(PYTHON_DIR)/tests/artifact_smoke.py $(if $(EXPECTED_VERSION),"$(EXPECTED_VERSION)")
-
-smoke-python-platform-wheel:
-	$(PLATFORM_PYTHON) -c "import pathlib; wheels = list(pathlib.Path('$(PLATFORM_WHEEL_DIR)').glob('*.whl')); assert len(wheels) == 1, f'expected one wheel, got {len(wheels)}'"
-	$(PLATFORM_PYTHON) -m pip install --disable-pip-version-check "$(wildcard $(PLATFORM_WHEEL_DIR)/*.whl)[fastapi,aiohttp,httpx2]"
-	$(PLATFORM_PYTHON) $(PYTHON_DIR)/tests/artifact_smoke.py $(if $(EXPECTED_VERSION),"$(EXPECTED_VERSION)")
 
 smoke-python-sdist:
 	$(call need,PYTHON_VERSION)

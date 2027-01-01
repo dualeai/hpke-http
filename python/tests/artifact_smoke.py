@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import sysconfig
 from importlib.metadata import version as distribution_version
 
 from exchange import open_request, read_reply
@@ -30,6 +31,9 @@ def main() -> None:
     expected_version = sys.argv[1] if len(sys.argv) > 1 else distribution_version("hpke_http")
     if expected_version != PACKAGE_VERSION or expected_version != distribution_version("hpke_http"):
         raise RuntimeError("installed Python package version does not match the release candidate")
+    # Free-threaded Python turns the GIL on if an extension does not say that it can work without it.
+    if sysconfig.get_config_var("Py_GIL_DISABLED") and getattr(sys, "_is_gil_enabled", lambda: False)():
+        raise RuntimeError("installed Python package turned the GIL on")
 
     keys = make_local_keys(KEY_ID)
     with (

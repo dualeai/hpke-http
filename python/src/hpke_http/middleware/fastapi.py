@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import tempfile
+import threading
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
 from typing import Protocol, TypeVar
@@ -168,9 +169,10 @@ class HPKEMiddleware:
     ``max_body_len`` gives 500, and an SSE event over it cuts the reply.
 
     The middleware closes itself after the app handled the ``lifespan.shutdown``
-    event, also if the app fails there. If your ASGI server or your app does not use
-    lifespan events, or if you mount this object in another app, call :meth:`close`
-    after the last call.
+    event, also if the app fails there. If the workers of the server are threads that
+    share this object, it closes after the last one stops. If your ASGI server or your
+    app does not use lifespan events, or if you mount this object in another app, call
+    :meth:`close` after the last call.
 
     A protected request is checked to its last chunk and the end of the outer body
     before the app starts. A body above 256 KiB moves to a temporary file, which
@@ -237,6 +239,9 @@ class HPKEMiddleware:
         self._transport_path = transport_path
         self._expected_authority = expected_authority
         self._max_response_body_len = limits.max_body_len
+        # The lifespans that run now, one for each worker. Workers that are threads share it: see _run_lifespan.
+        self._lifespans = 0
+        self._lifespans_lock = threading.Lock()
 
     def close(self) -> None:
         """Close the middleware and release its private keys.
@@ -307,6 +312,9 @@ class HPKEMiddleware:
         # An app with no lifespan support raises or returns here, and the host continues to send requests.
         # So only a shutdown event ends the middleware.
         # Source: https://asgi.readthedocs.io/en/latest/specs/lifespan.html#scope
+        # NOTE: On free-threaded Python, the workers of Granian are threads that share this object, and each runs its
+        # own lifespan. A reload stops an old worker after the start of a new one. So only the last shutdown closes.
+        # Source: https://github.com/emmett-framework/granian#free-threaded-python
         stopping = False
 
         async def watched_receive() -> Message:
@@ -315,10 +323,15 @@ class HPKEMiddleware:
             stopping = stopping or message["type"] == "lifespan.shutdown"
             return message
 
+        with self._lifespans_lock:
+            self._lifespans += 1
         try:
             await self.app(scope, watched_receive, send)
         finally:
-            if stopping:
+            with self._lifespans_lock:
+                self._lifespans -= 1
+                last = self._lifespans == 0
+            if stopping and last:
                 self.close()
 
     async def _run_request(self, scope: Scope, receive: Receive, send: Send) -> None:

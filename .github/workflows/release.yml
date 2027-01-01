@@ -12,8 +12,7 @@ permissions:
   contents: read
 
 env:
-  PYTHON_VERSION: "3.11"
-  NODE_VERSION: "24"
+  CHROME_VERSION: "159.0.8154.112" # Change it in test.yml too.
 
 jobs:
   test:
@@ -33,22 +32,18 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        uses: ./.github/actions/setup-python
 
       - name: Set up Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: typescript/package-lock.json
+        uses: ./.github/actions/setup-node
 
-      - name: Set up the pinned Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Set up Chrome
+        uses: ./.github/actions/setup-chrome
+        with:
+          version: ${{ env.CHROME_VERSION }}
 
       - name: Write the tag version into the packages
         run: make set-version
@@ -93,13 +88,17 @@ jobs:
           retention-days: 30
 
   build-python-wheels:
-    name: Python wheel / ${{ matrix.name }}
+    name: Python wheel / ${{ matrix.name }} / ${{ matrix.python }}
     needs: build-base
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        name: [linux-x86_64, linux-aarch64, macos-universal2]
+        # The abi3 wheel of the lowest version is for all later ones too. Free-threaded Python cannot load it, and
+        # needs a wheel for each version. PyO3 has no support for 3.13t.
+        python: ["3.11", "3.14t"]
         include:
           - name: linux-x86_64
             os: ubuntu-24.04
@@ -124,15 +123,14 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        uses: ./.github/actions/setup-python
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
+          version: ${{ matrix.python }}
 
-      - name: Set up the pinned Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
         with:
           target: ${{ matrix.rust-targets }}
-          cache-key: wheel-${{ matrix.name }}
 
       - name: Write the tag version into the packages
         run: make set-version
@@ -152,16 +150,15 @@ jobs:
           manylinux: ${{ matrix.manylinux }}
           args: >-
             ${{ steps.wheel.outputs.args }}
-            --interpreter python${{ env.PYTHON_VERSION }}
+            --interpreter python${{ matrix.python }}
 
       - name: Smoke-test the exact platform wheel
-        shell: bash
-        run: make smoke-python-platform-wheel EXPECTED_VERSION="${GITHUB_REF_NAME#v}"
+        run: make smoke-python-wheel PYTHON_WHEEL_INPUT='dist/*.whl' EXPECTED_VERSION="${GITHUB_REF_NAME#v}"
 
       - name: Upload the tested platform wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: python-wheel-${{ matrix.name }}-${{ github.sha }}
+          name: python-wheel-${{ matrix.name }}-${{ matrix.python }}-${{ github.sha }}
           path: dist/*.whl
           if-no-files-found: error
           overwrite: true
@@ -270,10 +267,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up the pinned Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
-        with:
-          cache-save-if: false
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
 
       - name: Write the tag version into the packages
         run: make set-version
@@ -425,9 +420,8 @@ jobs:
           path: release/
 
       - name: Set up Node.js for trusted publishing
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        uses: ./.github/actions/setup-node
         with:
-          node-version: ${{ env.NODE_VERSION }}
           registry-url: https://registry.npmjs.org
 
       - name: Install the trusted-publishing npm client
