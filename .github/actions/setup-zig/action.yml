@@ -1,0 +1,19 @@
+name: Set up Zig
+description: Install Zig, the C compiler and linker of the Alpine builds, and restore its cache.
+
+inputs:
+  version:
+    description: Exact Zig version, such as `0.17.1`.
+    required: true
+  cache-scope:
+    description: Part of the cache key. It is `main` on the main branch, and `develop` on each other ref.
+    default: ${{ github.ref_name == 'main' && 'main' || 'develop' }}
+
+runs:
+  using: composite
+  steps:
+    - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      with:
+        version: ${{ inputs.version }}
+        use-cache: ${{ github.ref_type != 'tag' }} # See setup-rust.
+        cache-key: ${{ inputs.cache-scope }}

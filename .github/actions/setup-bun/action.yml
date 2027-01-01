@@ -1,0 +1,25 @@
+name: Set up Bun
+description: Install Bun, and keep it in the cache.
+
+inputs:
+  version:
+    description: Exact Bun version, such as `1.5.0`.
+    required: true
+  cache-scope:
+    description: Part of the cache key. It is `main` on the main branch, and `develop` on each other ref.
+    default: ${{ github.ref_name == 'main' && 'main' || 'develop' }}
+
+runs:
+  using: composite
+  steps:
+    # setup-bun has a cache too, but its key cannot hold a scope. It downloads nothing if this version is there already.
+    - if: github.ref_type != 'tag' # See setup-rust.
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.bun/bin/bun
+        key: bun-${{ inputs.cache-scope }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}
+
+    - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      with:
+        bun-version: ${{ inputs.version }}
+        no-cache: true

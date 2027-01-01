@@ -1,0 +1,28 @@
+name: Set up Node.js
+description: Install Node.js, and restore the npm cache.
+
+inputs:
+  version:
+    description: Node.js version, such as `24` or `24.24.0`. The default is the lowest one that we support.
+    default: "24"
+  cache-scope:
+    description: Part of the cache key. It is `main` on the main branch, and `develop` on each other ref.
+    default: ${{ github.ref_name == 'main' && 'main' || 'develop' }}
+  registry-url:
+    description: Registry for `npm publish`. Only the job that publishes needs it.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      with:
+        node-version: ${{ inputs.version }}
+        registry-url: ${{ inputs.registry-url }}
+
+    # setup-node has an npm cache too, but its key cannot hold a scope.
+    - if: github.ref_type != 'tag' # See setup-rust.
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.npm
+        key: npm-${{ inputs.cache-scope }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('typescript/package-lock.json') }}

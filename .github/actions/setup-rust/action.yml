@@ -1,0 +1,30 @@
+name: Set up Rust
+description: Install a Rust toolchain, and restore the build cache.
+
+inputs:
+  version:
+    description: Toolchain, such as `stable`. The default is the one of rust-toolchain.toml.
+    default: ""
+  cache-scope:
+    description: Part of the cache key. It is `main` on the main branch, and `develop` on each other ref.
+    default: ${{ github.ref_name == 'main' && 'main' || 'develop' }}
+  target:
+    description: Targets to add, with a comma between them.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+      with:
+        toolchain: ${{ inputs.version }}
+        target: ${{ inputs.target }}
+        # A newer toolchain can have new warnings, and they must not stop the tests.
+        build-warnings: ${{ inputs.version && 'allow' || 'deny' }}
+        # No cache for a release tag. GitHub lets it read only its own caches and those of main, so it never finds one
+        # with the scope `develop`, and no other run can read what it saves.
+        # Source: https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching
+        cache: ${{ github.ref_type != 'tag' }}
+        # The action adds the job ID, the system, the CPU and the toolchain. Jobs of two workflows can have all of them
+        # in common, and so can two jobs of one matrix that build for different targets.
+        cache-key: ${{ inputs.cache-scope }}-${{ github.workflow }}${{ inputs.target && format('-{0}', inputs.target) }}

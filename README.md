@@ -550,6 +550,10 @@ make test
 | `package` | Write the crate to `target/package/`, and the other packages to `artifacts/` |
 | `smoke-python-wheel`, `smoke-python-sdist`, `smoke-typescript` | Check a package |
 
+CI sets up each tool with an action in `.github/actions/`. The versions stand in the matrix or
+the `env` of each workflow, and the one of Rust in `rust-toolchain.toml`. Without a version,
+Python and Node.js get the lowest one that we support.
+
 The guides, `PROTOCOL.md`, and the TypeScript code repeat some values of the engine, such as
 limits, times, and error codes. If you change one, search for it in all of them.
 
@@ -559,6 +563,7 @@ limits, times, and error codes. If you change one, search for it in all of them.
 rust/hpke-http/      protocol engine, tests, and test vectors
 python/              Python API, PyO3 binding, and HTTP and WebSocket adapters
 typescript/          TypeScript API, Node.js add-on, WASM binding, and Fetch and WebSocket adapters
+.github/actions/     setup of each tool in CI
 ```
 
 ## Security
