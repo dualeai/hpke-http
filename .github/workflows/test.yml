@@ -15,6 +15,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CHROME_VERSION: "159.0.8154.112" # Change it in release.yml too.
+
 jobs:
   core-and-bindings:
     name: Rust + Python + TypeScript
@@ -33,6 +36,11 @@ jobs:
 
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
+
+      - name: Set up Chrome
+        uses: ./.github/actions/setup-chrome
+        with:
+          version: ${{ env.CHROME_VERSION }}
 
       - name: Install pinned build tools and dependencies
         run: make install-ci

@@ -11,6 +11,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CHROME_VERSION: "159.0.8154.112" # Change it in test.yml too.
+
 jobs:
   test:
     name: Test
@@ -36,6 +39,11 @@ jobs:
 
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
+
+      - name: Set up Chrome
+        uses: ./.github/actions/setup-chrome
+        with:
+          version: ${{ env.CHROME_VERSION }}
 
       - name: Write the tag version into the packages
         run: make set-version
